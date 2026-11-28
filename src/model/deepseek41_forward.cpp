@@ -68,6 +68,15 @@ inline float bf16f(uint16_t h) { const uint32_t b = uint32_t(h) << 16; float f; 
 }
 }  // namespace
 
+namespace {
+// the router lookahead prefetch (IE_DS41_PREFETCH): its switches and its per-card buffers
+struct Ds41PfBuf { float* lg = nullptr; float* w = nullptr; int32_t* i = nullptr; int32_t* h = nullptr; };
+std::array<Ds41PfBuf, 16>& ds41_pf_bufs() { static std::array<Ds41PfBuf, 16> b; return b; }
+uint32_t ds41_pf_env(const char* name, int lo, int hi, int dflt) { const char* v = std::getenv(name); return uint32_t(v && *v ? std::clamp(std::atoi(v), lo, hi) : dflt); }
+uint32_t ds41_pf_cap()  { static const uint32_t v = ds41_pf_env("IE_DS41_PREFETCH", 0, 8, 0); return v; }        // uploads per layer; 0 = off
+uint32_t ds41_pf_lead() { static const uint32_t v = ds41_pf_env("IE_DS41_PREFETCH_LEAD", 1, 4, 1); return v; }   // layers ahead
+uint32_t ds41_pf_top()  { static const uint32_t v = ds41_pf_env("IE_DS41_PREFETCH_TOP", 1, 16, 6); return v; }   // how many of the lookahead's picks are candidates
+}
 std::string Ds41Forward::init(sycl::queue& q, const DeepSeek41Model& m, const Ds41EngramTables& tables) {
     m_ = &m; tb_ = &tables;
     if (tables.layer_ids.size() != m.config().engram_layer_ids.size())
@@ -311,11 +320,23 @@ std::string Ds41Forward::init_resident(const std::vector<sycl::queue*>& qs, cons
                                         ? uint64_t(fwd_cap_) * ((nc_max + c.candidate_block_size - 1) / c.candidate_block_size)
                                           + strip * ((nc_max + c.candidate_block_size - 1) / c.candidate_block_size) * 4ull : 0ull;
             const uint64_t nc_scratch = strip * nc_max * 4ull * 3ull + cand_bytes;
-            const uint64_t reserve  = std::max<uint64_t>(opt.vram_reserve, batch_ws + scratch + nc_scratch);
+            // What the card takes AFTER this budget (2026-11-28; seen 10-24 and 11-27). The old floor was one forward's
+            // scratch alone, yet tier.init then allocates the batch workspace AND the elastic block (below: at least
+            // opt.elastic_bytes, which a big forward borrows as its scratch) inside it, and the serving run adds its
+            // own state on top: with --vram-reserve-gib 0 at ctx 265000 the load left -0.35 GiB, the driver did not
+            // refuse but EVICTED (3.4 GiB of card 0's buffers in system memory, one eviction per GPU page fault), and
+            // a request sat 14 minutes with both cards idle. The run-time part is measured, not derived: 1.64 GiB on
+            // card 0 and 1.06 on card 1 at ctx 265000, one lane (reserve 6.0: 6.0 - 1.07 - 3.0 = 1.93 free at the
+            // load, 0.29 / 0.85 free while serving). 1.9 GiB keeps the floor under the 6.0 default at that context,
+            // so a reserve-6 load is unchanged.
+            const uint64_t big_fwd  = opt.elastic_bytes ? std::max<uint64_t>(opt.elastic_bytes, scratch + nc_scratch) : scratch + nc_scratch;
+            const uint64_t run_time = uint64_t(1.9 * 1073741824.0);
+            const uint64_t reserve  = std::max<uint64_t>(opt.vram_reserve, batch_ws + big_fwd + run_time);
             if (reserve > opt.vram_reserve)
-                std::fprintf(stderr, "[ds41 forward] card %zu: keeping %.2f GiB free for one %u-token forward (batch workspace %.2f + scratch %.2f + context-scaled %.2f at strip %llu)\n",
-                             ci, double(reserve) / 1073741824.0, fwd_cap_, double(batch_ws) / 1073741824.0, double(scratch) / 1073741824.0,
-                             double(nc_scratch) / 1073741824.0, (unsigned long long)strip);
+                std::fprintf(stderr, "[ds41 forward] card %zu: keeping %.2f GiB free (asked: %.2f), what the card takes after the experts: batch workspace %.2f + %s %.2f (one %u-token forward: scratch %.2f + context-scaled %.2f at strip %llu) + serving %.2f\n",
+                             ci, double(reserve) / 1073741824.0, double(opt.vram_reserve) / 1073741824.0, double(batch_ws) / 1073741824.0,
+                             opt.elastic_bytes ? "the elastic block" : "the forward's scratch", double(big_fwd) / 1073741824.0, fwd_cap_,
+                             double(scratch) / 1073741824.0, double(nc_scratch) / 1073741824.0, (unsigned long long)strip, double(run_time) / 1073741824.0);
             // Queues that share a device (IE_DS41_LOGICAL_CARDS, deepseek41_cards.hpp) split its free VRAM: each keeps its own
             // reserve, the earlier ones' reserves are not free for a later one, and the rest is shared out among this queue
             // and the later ones on the device. One queue per device: (free_now - reserve) / 1, as before.
@@ -1007,7 +1028,7 @@ std::string Ds41Forward::forward_impl(const int32_t* ids, uint32_t T, uint32_t p
     auto& stats_ = (tp_ && ci) ? tp_stats_[ci] : this->stats_;
     auto& profile_ = (tp_ && ci) ? tp_no_profile_ : this->profile_;
     uint32_t& sh_topk_w = tp_ ? tp_sh_topk_w[ci] : *sh_topk_w_carry;
-    std::vector<int32_t> h_idx(size_t(T) * TK); std::vector<float> h_w(size_t(T) * TK);
+    std::vector<int32_t> h_idx(size_t(T) * TK); std::vector<float> h_w(size_t(T) * TK); std::vector<int32_t> h_rb(size_t(T) * TK + 16);   // the pick readback (+ the lookahead prefetch's picks)
     // the oneDNN projections named for the kernel profiler (oneDNN submits internally, so ie::ps
     // cannot wrap them; the event is pushed instead -- inert unless a tool set ie::g_profiler)
     auto pe = [](const char* name, sycl::event e) { if (ie::g_profiler) [[unlikely]] ie::g_profiler->push(name, e); return e; };
@@ -1194,7 +1215,7 @@ std::string Ds41Forward::forward_impl(const int32_t* ids, uint32_t T, uint32_t p
     float *mwin = S32(size_t(T) * NKW), *mcomp = S32(size_t(STRIP) * NCMAX), *mask = S32(size_t(STRIP) * NKVMAX);
     float *wkeys = cont ? S32(NKW * HD) : nullptr;                        // Phase 24: the dense window segment
     float *moe = S32(size_t(T) * H), *shg = S32(size_t(T) * EF), *shu = S32(size_t(T) * EF), *shh = S32(size_t(T) * H);
-    float *r_logits = S32(size_t(T) * E), *r_w = S32(size_t(T) * TK); int32_t* r_i = SI(size_t(T) * TK);
+    float *r_logits = S32(size_t(T) * E), *r_w = S32(size_t(T) * TK); int32_t* r_i = SI(size_t(T) * TK + 16);   // + 16: the lookahead prefetch's picks
     float *ekv = S32(size_t(T) * EOUT), *keyc = S32(size_t(T) * HC * H), *valc = S32(size_t(T) * H), *egate = S32(size_t(T) * HC);
     float* hcs = decode ? S32(size_t(T) * ds41_hc_mixes_scratch_floats(HC)) : nullptr;   // Phase 11: the mixes' decode shape (partials), T rows (P2)
     float* zero_bias = S32(size_t(2) * HD); q.memset(zero_bias, 0, size_t(2) * HD * 4).wait();
@@ -1706,14 +1727,83 @@ std::string Ds41Forward::forward_impl(const int32_t* ids, uint32_t T, uint32_t p
         }
 
         // ---- hyper-connection, FFN site; then the MoE ---------------------------------------
+        bool pf_now = false;   // this layer issues a lookahead prefetch after its own experts
         const auto tf = std::chrono::steady_clock::now();
         ds41_hc_mixes(q, h, f_fn, f_bs, f_sc, f_pre, f_post, f_comb, Tl, H, HC, c.hc_sinkhorn_iters, c.norm_eps, c.hc_eps, {}, hcs);
         ds41_hc_collapse(q, h, a_pre, xf, Tl, H, HC);
         W(ds4_rms_norm(q, xf, n_ff, xfn, Tl, H, c.norm_eps));
 
         W(ds4_router_topk(q, xfn, g_w, g_b, r_logits, r_w, r_i, Tl, H, E, TK, c.route_scale));   // the readback below waits
+        // Router lookahead prefetch (2026-11-28, IE_DS41_PREFETCH=<uploads per layer>, off by default). The residual
+        // stream changes little per layer: layer L+d's router applied NOW to this layer's FFN input names 67 % (d = 1)
+        // / 59 % (d = 2) of the experts L+d then picks, and 57 % / 49 % of its MISSES (measured, docs/research/
+        // 2026-11-28-ds41-expert-prediction.md). So its top picks that are off the card start uploading after this
+        // layer's own experts, d layers before they are needed. Its readback rides the wait below: no extra sync.
+        if (ds41_pf_cap() && decode && Tl == 1 && resident_ && !tp_ && !ep_ && ci < ds41_pf_bufs().size() && L + ds41_pf_lead() < card.L1) {
+            const Ds41LayerDense* rn = card.cache.layer(L + ds41_pf_lead());
+            Ds41PfBuf& b = ds41_pf_bufs()[ci];
+            if (rn && rn->g_w && !b.lg) { b.lg = sycl::malloc_device<float>(E, q); b.w = sycl::malloc_device<float>(16, q); }
+            if (rn && rn->g_w && b.lg && b.w) {   // its indices go behind this row's own picks in r_i: ONE readback
+                ds4_router_topk(q, xfn, rn->g_w, rn->g_b, b.lg, b.w, r_i + TK, 1, H, E, ds41_pf_top(), c.route_scale);
+                pf_now = true;
+            }
+        }
         if (resident_) card.tier.stage_x(q, xfn, Tl);   // 2026-10-20: the CPU leg's copy of xfn rides the readback's wait
-        q.memcpy(h_idx.data(), r_i, size_t(Tl) * TK * 4); q.memcpy(h_w.data(), r_w, size_t(Tl) * TK * 4).wait();   // Tl rows: the rest of h_idx is stale
+        q.memcpy(h_rb.data(), r_i, (size_t(Tl) * TK + (pf_now ? ds41_pf_top() : 0u)) * 4); q.memcpy(h_w.data(), r_w, size_t(Tl) * TK * 4).wait();   // Tl rows: the rest of h_idx is stale
+        std::copy_n(h_rb.data(), size_t(Tl) * TK, h_idx.data());
+        // IE_DS41_LOOKAHEAD_PROBE=1 (2026-11-28, a MEASUREMENT, inert otherwise): does a later layer's router, applied
+        // EARLY to this layer's FFN input, name the experts that layer then picks? The residual stream changes little
+        // per layer, so router[L+d](xfn of layer L) may predict layer L+d's picks d layers ahead -- the lead time a
+        // prefetch of the missing experts needs (an upload is ~0.8 ms, a layer ~1.4 ms). One-row decode steps only,
+        // within a card; every ~2,000 steps one line: the share of the real picks found in the predicted top 6/8/12/16.
+        if (static const bool la_probe = [] { const char* v = std::getenv("IE_DS41_LOOKAHEAD_PROBE"); return v && *v && *v != '0'; }(); la_probe && decode && Tl == 1) {
+            constexpr uint32_t K2 = 16, D = 3;
+            static std::array<std::array<std::vector<int32_t>, D + 1>, 128> pred;       // [layer][lead d] = the top-K2 named d layers earlier
+            static std::array<std::vector<int32_t>, 128> prev_tok;                      // the previous token's picks at this layer
+            static std::atomic<uint64_t> n_pick{0}, n_prev{0}, hit[D + 1][4] = {};
+            static std::atomic<uint64_t> n_d[D + 1] = {};
+            static const uint32_t cut[4] = {6, 8, 12, 16};
+            const int32_t* act = h_idx.data();
+            auto in = [&](const std::vector<int32_t>& v, uint32_t k, int32_t e) { for (uint32_t i = 0; i < std::min<size_t>(k, v.size()); ++i) if (v[i] == e) return true; return false; };
+            static std::array<std::array<std::vector<uint8_t>, D + 1>, 128> pred_off;   // was that named expert OFF the card when it was named?
+            static std::atomic<uint64_t> n_miss[D + 1] = {}, miss_hit[D + 1][4] = {}, n_pf[D + 1][2] = {}, pf_hit[D + 1][2] = {};
+            for (uint32_t d = 1; d <= D; ++d) if (!pred[L][d].empty()) {
+                for (uint32_t j = 0; j < TK; ++j) for (int ci2 = 0; ci2 < 4; ++ci2) if (in(pred[L][d], cut[ci2], act[j])) ++hit[d][ci2];
+                for (uint32_t j = 0; j < TK; ++j) if (!card.tier.on_card(L, uint32_t(act[j]))) {      // a real miss of this step
+                    ++n_miss[d]; for (int ci2 = 0; ci2 < 4; ++ci2) if (in(pred[L][d], cut[ci2], act[j])) ++miss_hit[d][ci2];
+                }
+                for (uint32_t i = 0; i < 12 && i < pred[L][d].size(); ++i) if (pred_off[L][d][i]) {   // what a prefetch would have uploaded
+                    const bool used = std::find(act, act + TK, pred[L][d][i]) != act + TK;
+                    if (i < 6) { ++n_pf[d][0]; pf_hit[d][0] += used; }
+                    ++n_pf[d][1]; pf_hit[d][1] += used;
+                }
+                n_d[d] += TK; pred[L][d].clear();
+            }
+            if (!prev_tok[L].empty()) { for (uint32_t j = 0; j < TK; ++j) if (in(prev_tok[L], TK, act[j])) ++n_prev; }
+            prev_tok[L].assign(act, act + TK);
+            const uint64_t np = (n_pick += TK);
+            float* pl = sycl::malloc_device<float>(E, q); float* pw = sycl::malloc_device<float>(K2, q); int32_t* pi = sycl::malloc_device<int32_t>(K2, q);
+            for (uint32_t d = 1; d <= D && L + d < card.L1; ++d) {
+                const Ds41LayerDense* rn = resident_ ? card.cache.layer(L + d) : nullptr;
+                if (!rn || !rn->g_w || !pl || !pw || !pi) break;
+                ds4_router_topk(q, xfn, rn->g_w, rn->g_b, pl, pw, pi, 1, H, E, K2, c.route_scale).wait();
+                pred[L + d][d].resize(K2); q.memcpy(pred[L + d][d].data(), pi, K2 * 4).wait();
+                pred_off[L + d][d].resize(K2);
+                for (uint32_t i = 0; i < K2; ++i) pred_off[L + d][d][i] = !card.tier.on_card(L + d, uint32_t(pred[L + d][d][i]));
+            }
+            sycl::free(pl, q); sycl::free(pw, q); sycl::free(pi, q);
+            if (np % (uint64_t(TK) * 40 * 2000) == 0) {
+                std::fprintf(stderr, "[ds41 lookahead probe] %llu picks; same as the previous token at that layer: %.1f %%\n", (unsigned long long)np, 100.0 * double(n_prev) / double(np));
+                for (uint32_t d = 1; d <= D; ++d) if (n_d[d])
+                    std::fprintf(stderr, "[ds41 lookahead probe]   the router of layer L+%u applied %u layer(s) early: of the real picks, in its top 6 / 8 / 12 / 16: %.1f / %.1f / %.1f / %.1f %%\n", d, d,
+                                 100.0 * double(hit[d][0]) / double(n_d[d]), 100.0 * double(hit[d][1]) / double(n_d[d]), 100.0 * double(hit[d][2]) / double(n_d[d]), 100.0 * double(hit[d][3]) / double(n_d[d]));
+                const double tok = double(np) / (double(TK) * 40.0);
+                for (uint32_t d = 1; d <= D; ++d) if (n_miss[d])
+                    std::fprintf(stderr, "[ds41 lookahead probe]   %u early, MISSES only (%.1f per token): named in the top 6 / 8 / 12 / 16: %.1f / %.1f / %.1f / %.1f %%; a prefetch of the named experts that were off the card: top 6 = %.1f uploads per token, %.1f %% then used; top 12 = %.1f uploads, %.1f %% used\n", d,
+                                 double(n_miss[d]) / tok, 100.0 * double(miss_hit[d][0]) / double(n_miss[d]), 100.0 * double(miss_hit[d][1]) / double(n_miss[d]), 100.0 * double(miss_hit[d][2]) / double(n_miss[d]), 100.0 * double(miss_hit[d][3]) / double(n_miss[d]),
+                                 double(n_pf[d][0]) / tok, 100.0 * double(pf_hit[d][0]) / std::max(1.0, double(n_pf[d][0])), double(n_pf[d][1]) / tok, 100.0 * double(pf_hit[d][1]) / std::max(1.0, double(n_pf[d][1])));
+            }
+        }
         if (const auto runs = image_runs(Tl); !runs.empty()) {
             // image-span tokens select by their own bias (training's noaux_tc_for_vl); the weights stay the unbiased
             // scores'. Second pass with that bias, its rows taken at the image positions, device and host kept equal.
@@ -1881,9 +1971,11 @@ std::string Ds41Forward::forward_impl(const int32_t* ids, uint32_t T, uint32_t p
             // own q* is back on every exit (a stage error keeps the pipe's later steps and the serial path on it)
             struct QstarRestore { Ds41ExpertTier& t; float q; ~QstarRestore() { t.set_qstar(q); } } qstar_restore{card.tier, card.tier.qstar()};
             card.tier.set_qstar(ds41_step_qstar(qstar_restore.q, qstar_lanes_, decode ? Tl : 0u, stage ? stage->busy : 0u));
+            if (pf_now) card.tier.request_prefetch(L + ds41_pf_lead(), h_rb.data() + TK, ds41_pf_top(), ds41_pf_cap());   // Tl == 1: the lookahead's picks sit behind the row's own
             const std::string own = card.tier.moe(q, L, xfn, h_idx.data(), h_w.data(), Tl, moe, c.swiglu_limit);
             card.tier.set_ep_import({}); card.tier.set_pre_groups({});
             for (auto& t : helpers) t.join(); wait_posted();
+
             if (!own.empty()) return "layer " + std::to_string(L) + " tier: " + own;
             for (size_t r = 0; r < cards_.size(); ++r) if (!herr[r].empty()) return "layer " + std::to_string(L) + " tier (card " + std::to_string(r) + "): " + herr[r];
             stats_[L].moe_call_ms = ms_from(tm); stats_[L].ep_xfer_ms = xfer_ms;

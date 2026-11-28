@@ -886,7 +886,7 @@ sycl::event Qwen35MoeSplitModel::sgemv(uint32_t dev, const sycl::half* A, const 
         if (prefill_dt_[dev]) {
             q8_scales_kb_major(q, w.q8_d, prefill_dt_[dev], N, K / 32u);
             sycl::event e;
-            const uint32_t M = sgemv_pad_ ? std::min<uint32_t>((T + kAttnGemmRowStep - 1) / kAttnGemmRowStep * kAttnGemmRowStep,
+            const uint32_t M = sgemv_pad_[dev & 3u] ? std::min<uint32_t>((T + kAttnGemmRowStep - 1) / kAttnGemmRowStep * kAttnGemmRowStep,
                                                                ws_[dev].T) : T;
             if (gemm_nt_s8_f16_onednn(q, A, w.q8_qs, prefill_dt_[dev], out, M, N, K, 32, &e)) return e;
             static bool said = false;
@@ -1126,7 +1126,7 @@ void Qwen35MoeSplitModel::run_layers(uint32_t dev, uint32_t T, uint32_t start_po
         bool& f;
         explicit PadGuard(bool& x) : f(x) { f = true; }
         ~PadGuard() { f = false; }
-    } pad_guard(sgemv_pad_);
+    } pad_guard(sgemv_pad_[dev & 3u]);
 
     // P4 B70: a layer's residual add (x += moe_y) is folded into the NEXT layer's norm on this card (one launch, the same
     // bits: residual_add_rms_norm_exact); the card's last layer adds it after the loop

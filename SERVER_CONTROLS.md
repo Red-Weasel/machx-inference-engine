@@ -340,6 +340,9 @@ Each is on by default and read once per process; `=0` restores the previous path
 | `IE_QWEN35_S8_PREFILL`, `IE_Q35MOE_S8_PREFILL`, `IE_Q4E_S8_PREFILL` | Q8_0 projections read in place by the prefill matmul |
 | `IE_QWEN35_DN_SCAN`, `IE_Q35MOE_DN_SCAN`, `IE_Q4E_DN_SCAN` | the register-resident DeltaNet scan for prefill chunks |
 | `IE_QWEN35_SPEC_STEP` | with `--spec` on the 27B split: speculation as a step of the normal decode loop (any sampler, the prompt cache, any prompt length); `=0` = the greedy-only path with its 4,096-token limit |
+| `IE_QWEN35_TP` | v0.2.48, the 27B on two cards: `=1` runs both cards on every layer (half of each weight matrix per card) instead of the layer split; decode with `--spec` 46 against 31 tok/s, a new prompt read at 1,504 against 2,467 tok/s. Off by default |
+| `IE_INKLING2_PASSES`, `IE_INKLING2_GATE` | v0.2.48, variable-loop Inkling models: the pass count of the repeated block; a probability threshold under which the remaining passes run (greedy replies identical to full depth; off by default) |
+| `IE_DS41_PREFETCH`, `IE_DS41_LOOKAHEAD_PROBE` | v0.2.48, DeepSeek-V4.1: fetch the experts the next layer's router names one layer early (off; not faster); print how often that guess is right |
 | `IE_QWEN35_SPEC_ROWS` | the speculative verify rows' attention in one pass |
 | `IE_QWEN35_LANES_MTP`, `IE_QWEN35_LANES_MTP_MAX` | v0.2.27, with `--spec --parallel N` on the 27B split: the request lanes' MTP draft rounds (a lane checks the head's `--spec-k - 1` drafts in one step while at most `IE_QWEN35_LANES_MTP_MAX` lanes decode, default the card count; more decoding lanes run in row groups); `IE_QWEN35_LANES_MTP=0` = the lanes without drafts |
 | `IE_Q4E_PLE_PREFETCH` | Flash-Next reads its per-layer token table into RAM in the background at load; `=wait` makes the load wait for it |

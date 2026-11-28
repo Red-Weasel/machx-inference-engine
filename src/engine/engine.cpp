@@ -5368,6 +5368,23 @@ public:
     // request would land on it and a second request on a pipe lane could not overlap with it -- measured 33 tok/s for the
     // pair against ~53 for two pipe lanes; it is still the lane for a prompt beyond the pipe lanes' context.)
     bool lane_warm(uint32_t lane) const override { return lane != 0 && m_.lane_ready(lane); }
+    // (lanes_serve.hpp) a lane created on its first request needs its KV / DeltaNet state and round buffers on BOTH cards;
+    // the prompt cache gives its memory back to a filling lane, so what it holds counts as free
+    // (1 GiB stays free for a first request's working buffers). 2026-11-28: at ctx 222222 / 8 lanes of 60000 eight at once filled both cards to the
+    // last MiB and every lane stalled.
+    bool lane_usable(uint32_t lane) const override {
+        if (lane == 0 || m_.lane_ready(lane)) return true;
+        const uint64_t fr = free_vram_min();
+        if (!fr) return true;                                   // a card that does not report its free memory: as before
+        uint64_t need = 0;
+        for (uint32_t d = 0; d < m_.n_devices(); ++d) need = std::max(need, m_.lane_bytes(d) + m_.lane_mtp_bytes(d));
+        const bool ok = fr + (cache_ ? cache_->held_bytes_max() : 0) >= need + (uint64_t(1) << 30);
+        static std::atomic<bool> said{false};
+        if (!ok && !said.exchange(true))
+            std::fprintf(stderr, "[lanes] lane %u is not created: the cards have %.2f GiB free and a lane takes %.2f GiB (1 GiB stays free). "
+                                 "Requests beyond the lanes already in use wait for one of them.\n", lane, fr / 1073741824.0, need / 1073741824.0);
+        return ok;
+    }
     // the smallest free memory over the cards, now (0 when a card does not report it)
     uint64_t free_vram_min() const {
         uint64_t mn = UINT64_MAX;

@@ -291,7 +291,8 @@ std::string server_capabilities_json(const std::string& model_path) {
     if (glm || arch == ModelArch::kQwen4Exp) j["max_gpus"] = 2;
     if (arch == ModelArch::kGemma4) j["max_gpus"] = 1;
     if (generic || glm) j["load"].push_back("threads");
-    if (generic || arch == ModelArch::kQwen35Dense) j["load"].push_back("slot_ctx");
+    // Inkling 2: --slot-ctx sizes the sub-agents' lanes (card 1+) beside the full-context main lane (card 0)
+    if (generic || arch == ModelArch::kQwen35Dense || arch == ModelArch::kInkling2) j["load"].push_back("slot_ctx");
     if(cache) j["load"].push_back("prompt_cache");
     if(spec) {
         j["load"].push_back("spec");

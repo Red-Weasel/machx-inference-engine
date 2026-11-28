@@ -892,6 +892,24 @@ void Ds41ExpertTier::stage_x(sycl::queue& q, const float* x, uint32_t T) {
     cpu_.x_staged = x; cpu_.x_staged_rows = T;
 }
 
+void Ds41ExpertTier::prefetch(uint32_t L, const int32_t* ids, uint32_t n, uint32_t cap) {
+    if (!ready_ || empty_ || L < L0_ || L >= L0_ + nL_ || !n || !cap) return;
+    const uint32_t l = L - L0_;
+    if (pf_pending_.size() != nL_) { pf_pending_.assign(nL_, 0); pf_ev_.assign(nL_, sycl::event{}); }
+    if (pf_pending_[l]) return;                       // the last one was never consumed (no moe(L) since): leave it
+    int32_t want[16]; uint32_t slots[16]; uint32_t m = 0;
+    cap = std::min<uint32_t>({cap, 16u, cache_.stream_slots() / 2});   // never more than half the stream partition on guesses
+    for (uint32_t i = 0; i < n && m < cap; ++i) {
+        const int32_t e = ids[i];
+        if (e >= 0 && uint32_t(e) < E_ && tier_[l][e] == 1 && arena_.slot(l, uint32_t(e)) && !cache_.is_resident(l, uint32_t(e))) want[m++] = e;
+    }
+    if (!m) return;
+    std::fill(slots, slots + m, kDs4NoSlot);
+    pf_ev_[l] = cache_.acquire(l, want, m, slots);    // H2D on the transfer queue, not waited
+    cache_.acquire(l, nullptr, 0, nullptr);           // nothing reads these slots yet: drop the in-use marks (as prewarm does)
+    pf_pending_[l] = 1; pf_issued_ += m;
+}
+
 std::string Ds41ExpertTier::moe(sycl::queue& q, uint32_t L, const float* x, const int32_t* ridx, const float* rw,
                                 uint32_t T, float* y, float swiglu_limit) {
     const bool x_on_host = cpu_.x_staged == x && cpu_.x_staged_rows == T && x;   // stage_x ran for this call (and a wait followed)
@@ -901,6 +919,7 @@ std::string Ds41ExpertTier::moe(sycl::queue& q, uint32_t L, const float* x, cons
     if (empty_) { st_ = Ds41TierStats{}; ep_rows_.clear(); if (pre_groups_) pre_groups_(); if (!ep_export_ && y) q.memset(y, 0, size_t(T) * H_ * 4).wait(); return {}; }   // nothing to serve (the caller's pre-groups work still runs: gate 18 finding 3)
     if (T > bws_.max_tokens) return "tier: T exceeds the batch workspace";
     if (L - L0_ < xchg_pending_.size() && xchg_pending_[L - L0_]) { xchg_ev_[L - L0_].wait(); xchg_pending_[L - L0_] = 0; }   // this layer's last exchange has landed (issued a token ago)
+    if (L - L0_ < pf_pending_.size() && pf_pending_[L - L0_]) { pf_ev_[L - L0_].wait(); pf_pending_[L - L0_] = 0; }           // ... and so has its lookahead prefetch
     const auto t0 = std::chrono::steady_clock::now();
     const uint64_t fetched0 = cache_.stats().bytes_fetched;   // the pinned tier's H2D bytes, counted at the cache's misses
     const uint64_t shits0 = cache_.stats().stream_hits;       // ... and the pinned experts a stream slot already held
@@ -1252,6 +1271,7 @@ std::string Ds41ExpertTier::moe(sycl::queue& q, uint32_t L, const float* x, cons
         if (!pipe && g + 1 < NG) issue(g + 1);
     }
     st_.ms_groups = ms_since(t2);
+    if (pf_req_n_) { prefetch(pf_req_L_, pf_req_ids_, pf_req_n_, pf_req_cap_); pf_req_n_ = 0; }   // behind this layer's own uploads
 
     // ---- the mmap group: after the fill has landed (the reader waited on its own queue) ----
     const auto tj = std::chrono::steady_clock::now();

@@ -100,6 +100,9 @@ struct Inkling2LoadOptions {
     // rounded to bf16 after decoding, and the NVFP4 factor from bf16(amax) / bf16(denominator) (SPEC 9, trap 24).
     // For comparing single calls with the goldens below their bf16 noise; NOT the engine's arithmetic.
     bool ref_bf16 = false;
+    // Run the looped layers this many times instead of the checkpoint's num_passes (0 = the checkpoint's; the
+    // IE_INKLING2_PASSES switch, per instance). For variable-loop checkpoints (loop_config.is_varloop).
+    uint32_t passes = 0;
     // Largest chunk forward() runs at once (prompts are split): sets the scratch size and the sliding rings' slack.
     uint32_t max_chunk = 256;
     // How far truncate() can rewind behind the furthest position ever written (0 = max_chunk; never less than
@@ -185,6 +188,16 @@ public:
     std::string fill_zero_context_for_benchmark(uint32_t n);
     // One decode step: feed `id` at position n_pos() and return the softcapped logits [vocab_unpadded].
     std::string decode_step(int32_t id, std::vector<float>& logits);
+    // Confidence-gated depth (2026-11-28; a looped model at >= 2 passes, one card, one conversation): like decode_step,
+    // but a token whose 1-pass result has top probability >= th stops there (*deep = false) and its later passes are
+    // run later, together with the next uncertain token's, as one multi-row chunk (*deep = true: exact full-depth logits).
+    std::string gated_step(int32_t id, double th, std::vector<float>& logits, bool* deep = nullptr);
+    std::string gated_flush();                           // run what is pending; forward() does it by itself
+    // The lossless form (greedy): every token a 1-pass result decided is checked by the next fill; *rollback = how many
+    // of the last fed tokens were wrong and are gone from the cache (then `logits` are the full-depth logits to pick the
+    // right one from); *checked = a fill ran, everything still in the cache is confirmed. See the definition.
+    std::string gated_step_verified(int32_t id, double th, uint32_t max_pending, bool force, std::vector<float>& logits,
+                                    uint32_t* rollback, bool* checked = nullptr);
     std::string reserve(uint32_t ctx);                   // size the global entries for ctx positions now
     // Replace the ablation set (nullptr = none: the unmodified forward). Takes effect at the next forward; the cached
     // state is NOT recomputed (reset_state() before comparing). "" on success.

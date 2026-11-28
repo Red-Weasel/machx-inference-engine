@@ -933,8 +933,8 @@ int LanesServe::choose(const std::vector<int32_t>& ids, uint32_t max_tokens) con
     std::vector<LanesLaneView> v(lanes_.size());
     for (uint32_t li = 0; li < lanes_.size(); ++li) {
         const Lane& l = lanes_[li];
-        v[li].idle = !l.busy; v[li].cap = l.cap; v[li].tick = l.tick;
-        if (l.busy) continue;
+        v[li].idle = !l.busy && m_.lane_usable(li); v[li].cap = l.cap; v[li].tick = l.tick;
+        if (!v[li].idle) continue;
         v[li].occupied = m_.occupied(li);
         v[li].last_end = m_.last_end(li);
         v[li].warm = m_.lane_warm(li);
@@ -1000,7 +1000,7 @@ LanesResult LanesServe::run(const LanesRequest& rq, const LanesTokenFn& on_token
     Ds41NgramIndex look_idx;
     if (look_on) look_idx.reset(ids);
     auto alive = [&] { return !on_token || on_token(std::string_view{}); };   // the server's liveness probe (an empty piece)
-    auto fits = [&] { for (const auto& l : lanes_) if (!l.busy && l.cap > T) return true; return false; };
+    auto fits = [&] { for (uint32_t i = 0; i < lanes_.size(); ++i) if (!lanes_[i].busy && lanes_[i].cap > T && m_.lane_usable(i)) return true; return false; };
 
     std::unique_lock<std::mutex> lk(mu_);
     // 1. a lane, chosen under the serial turn; a prompt only the big lane holds waits for it

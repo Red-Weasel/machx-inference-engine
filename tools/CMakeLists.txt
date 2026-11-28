@@ -405,6 +405,11 @@ add_executable(ie_batched_equiv_test ie_batched_equiv_test.cpp)
 target_link_libraries(ie_batched_equiv_test PRIVATE ie_core ie_sycl_flags)
 set_target_properties(ie_batched_equiv_test PROPERTIES OUTPUT_NAME "ie-batched-equiv-test")
 
+# 2026-11-28: perplexity / KL of a 27B GGUF on the serving path (the split model, two cards, tensor parallel or layer split)
+add_executable(q27_ppl q27_ppl.cpp)
+target_link_libraries(q27_ppl PRIVATE ie_core ie_sycl_flags)
+set_target_properties(q27_ppl PROPERTIES OUTPUT_NAME "ie-q27-ppl")
+
 # P4 B18: the 27B split's request-lane steps (forward_stage pieces, forward_stage_rows groups of every size) against
 # --parallel 1's forward / forward_pipelined, bit for bit (GPU; the host rules are tests/unit/q27_lanes_test.cpp).
 add_executable(ie_q27_lanes_equiv q27_lanes_equiv_test.cpp)
@@ -678,6 +683,11 @@ set_target_properties(ie_inkling_run PROPERTIES OUTPUT_NAME "ie-inkling-run")
 add_executable(ie_inkling2_run ie_inkling2_run.cpp)
 target_link_libraries(ie_inkling2_run PRIVATE ie_core ie_sycl_flags)
 set_target_properties(ie_inkling2_run PROPERTIES OUTPUT_NAME "ie-inkling2-run")
+
+# 2026-11-28: confidence-gated depth as a two-instance cascade (1 pass on one card, 3 passes on the other)
+add_executable(ie_inkling2_cascade ie_inkling2_cascade.cpp)
+target_link_libraries(ie_inkling2_cascade PRIVATE ie_core ie_sycl_flags)
+set_target_properties(ie_inkling2_cascade PROPERTIES OUTPUT_NAME "ie-inkling2-cascade")
 
 add_executable(ie_ds41_expert_file ds41_expert_file.cpp)
 target_link_libraries(ie_ds41_expert_file PRIVATE ie_core ie_sycl_flags)

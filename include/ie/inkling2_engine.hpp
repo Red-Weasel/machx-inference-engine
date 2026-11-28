@@ -105,6 +105,10 @@ public:
     size_t n_calls() const { return calls_.size(); }
     const std::string& truncated_call() const { return truncated_; }   // finish(false) inside a call: its name
     bool in_block() const { return kind_ != kNone; }
+    // inside a tool call (its name header or its JSON body): the repetition / presence / frequency penalties are off
+    // there -- JSON repeats quotes, colons and key names by nature, and penalising them made the model close every string
+    // at once ({"path": ""}: Dream 2026-11-26, frequency 0.3 + repetition 1.05 blanked 2 of 6 calls, 0 of 6 without)
+    bool in_call() const { return kind_ == kCall || kind_ == kHeader; }
 private:
     enum Kind { kNone, kHeader, kReason, kAnswer, kCall };
     void close_block();

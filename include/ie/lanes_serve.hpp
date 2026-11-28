@@ -175,6 +175,10 @@ public:
     virtual bool occupied(uint32_t lane) const = 0;
     virtual uint32_t last_end(uint32_t lane) const = 0;         // the end of the last prompt the lane holds (0: none)
     virtual bool lane_warm(uint32_t lane) const { (void)lane; return true; }   // 2026-10-22: its state is allocated (lazy lanes)
+    // 2026-11-28: can a request be put on this idle lane NOW -- its state is allocated, or the cards have the memory to
+    // allocate it. A lane that is neither is passed over (the request takes another idle lane or waits for one), so a load
+    // that asks for more lanes than fit runs the lanes that do fit and queues the rest instead of over-filling the cards.
+    virtual bool lane_usable(uint32_t lane) const { (void)lane; return true; }
     virtual uint32_t min_match_tokens() const { return 1024; }  // a smaller own match does not beat an empty lane (V4.1: min_slot_tokens)
     // the serial turn: select the lane and serve what its cache can ([0, reused)); reused == 0 leaves the lane reset (a new
     // sequence). `source` names what served it ("" = cache off).

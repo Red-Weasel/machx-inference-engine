@@ -882,7 +882,7 @@ sycl::event Qwen35SplitModel::sgemv(uint32_t dev, const sycl::half* A, const Spl
             q8_scales_kb_major(q, w.q8_d, prefill_dt_[dev], N, K / 32u);
             g_pf27.mark(dev, q, PfProf27::kExpand);
             sycl::event e;
-            const uint32_t M = sgemv_pad_ ? std::min<uint32_t>((T + kAttnGemmRowStep - 1) / kAttnGemmRowStep * kAttnGemmRowStep,
+            const uint32_t M = sgemv_pad_[dev & 3u] ? std::min<uint32_t>((T + kAttnGemmRowStep - 1) / kAttnGemmRowStep * kAttnGemmRowStep,
                                                                ws_[dev].T) : T;
             if (gemm_nt_s8_f16_onednn(q, A, w.q8_qs, prefill_dt_[dev], out, M, N, K, 32, &e)) {
                 g_pf27.mark(dev, q, PfProf27::kGemm);
@@ -1356,7 +1356,7 @@ std::string Qwen35SplitModel::forward(const int32_t* input_ids, uint32_t T,
     }
 
     // device-by-device: copy residual in from prior card, run this card's layers.
-    sgemv_pad_ = true;   // P4 B48: the layer loops' operands are workspace buffers (cleared before the head)
+    for (bool& b : sgemv_pad_) b = true;   // P4 B48: the layer loops' operands are workspace buffers (cleared before the head)
     // P4 B48: the verify rows' partials / table, allocated at the first verify (in owned_)
     auto vrows_alloc = [&](uint32_t dev) {
         Workspace& w = ws_[dev];
@@ -1387,7 +1387,7 @@ std::string Qwen35SplitModel::forward(const int32_t* input_ids, uint32_t T,
             fleet_->dev(dev).queue().wait();
             return {};
         };
-        if (auto e = tp_each(walk); !e.empty()) { sgemv_pad_ = false; return "tensor parallel: " + e; }
+        if (auto e = tp_each(walk); !e.empty()) { for (bool& b : sgemv_pad_) b = false; return "tensor parallel: " + e; }
     } else
     for (uint32_t dev = 0; dev < n_dev_; ++dev) {
         Workspace& w = ws_[dev];
@@ -1408,7 +1408,7 @@ std::string Qwen35SplitModel::forward(const int32_t* input_ids, uint32_t T,
         g_dp27.sync(dev);
     }
 
-    sgemv_pad_ = false;
+    for (bool& b : sgemv_pad_) b = false;
     // final norm + lm_head on head_dev → last token's logits → host.
     {
         const uint32_t hd = plan_.head_dev;
@@ -2492,7 +2492,16 @@ std::string Qwen35SplitModel::lane_round_keep(uint32_t lane, uint32_t kept) {
 // in turn: the other card can only push sum s + 2 after this card's add of sum s (it waits for this card's push of
 // s + 1, queued after that add).
 void Qwen35SplitModel::tp_ar(uint32_t dev, sycl::half* buf, uint64_t n) {
-    if (!tp_) return;
+    static const bool tr = std::getenv("IE_QWEN35_TRACE") != nullptr;   // debug: each block's last row, per card, in call order
+    static std::atomic<uint32_t> trn[2] = {{0}, {0}};
+    auto trace = [&] {
+        if (!tr) return;
+        const uint32_t H = cfg_.dense.hidden; std::vector<sycl::half> hb(H);
+        fleet_->dev(dev).queue().memcpy(hb.data(), buf + (n - H), uint64_t(H) * 2).wait();
+        double sm = 0; for (auto v : hb) sm += std::abs(double(float(v)));
+        std::fprintf(stderr, "[trace] dev %u call %u rows %llu block %.4f %g %g\n", dev, trn[dev]++, (unsigned long long)(n / H), sm, double(float(hb[0])), double(float(hb[7])));
+    };
+    if (!tp_) { trace(); return; }
     auto& q = fleet_->dev(dev).queue();
     const uint64_t s = tp_n_[dev]++;
     const uint32_t k = uint32_t(s & 1), peer = dev ^ 1u;
@@ -2504,16 +2513,18 @@ void Qwen35SplitModel::tp_ar(uint32_t dev, sycl::half* buf, uint64_t n) {
     }
     const sycl::event got = tp_ev_[peer][k];
     const sycl::half* rx = ws_[dev].tp_rx[k];
-    q.submit([&](sycl::handler& h) {
-        h.depends_on(got);
-        h.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { buf[i] = sycl::half(float(buf[i]) + float(rx[i])); });
-    });
+    // The other card's push is an event of ANOTHER device's queue, and neither handler::depends_on nor a barrier on it
+    // held this card's add back (2026-11-28, the first run on the cards: card 0's FFN sum read its receive buffer before
+    // the push had landed -- its own half alone -- and every layer after it was garbage). So this card's THREAD waits
+    // for the push; the add then goes into its in-order queue behind the kernels that made its own half.
+    sycl::event(got).wait();
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { buf[i] = sycl::half(float(buf[i]) + float(rx[i])); });    trace();
 }
 
 void Qwen35SplitModel::tp_bcast_x(uint32_t T) {
     const uint64_t b = uint64_t(T) * cfg_.dense.hidden * sizeof(sycl::half);
     const sycl::event e = fleet_->dev(0).queue().memcpy(ws_[1].x, ws_[0].x, b);   // a push from card 0
-    fleet_->dev(1).queue().submit([&](sycl::handler& h) { h.depends_on(e); h.single_task([] {}); });
+    sycl::event(e).wait();                                    // (a host wait, as in tp_ar: the push is another queue's event)
 }
 
 std::string Qwen35SplitModel::tp_each(const std::function<std::string(uint32_t)>& fn) {
@@ -2613,7 +2624,7 @@ void Qwen35SplitModel::stage_card_prefill(uint32_t dev, uint32_t T, uint32_t sta
         uint64_t(n_kv) * (kv_at(dev).ready() ? kv_at(dev).config().max_ctx : 0u) * HD;
 
     g_pf27.start(dev, q);
-    sgemv_pad_ = true;
+    sgemv_pad_[dev & 3u] = true;    // (this card's walk only: the header's note)
     for (uint32_t L = 0; L < n_layers; ++L) {
         if (!on_dev(L, dev)) continue;
         const LayerW& w_l = lay(dev, L);
@@ -2717,7 +2728,7 @@ void Qwen35SplitModel::stage_card_prefill(uint32_t dev, uint32_t T, uint32_t sta
         residual_add(q, w.x, w.attn_block, w.x, uint64_t(T) * H);
         g_pf27.mark(dev, q, PfProf27::kElem);
     }
-    sgemv_pad_ = false;
+    sgemv_pad_[dev & 3u] = false;
     g_pf27.stop(dev);
 }
 

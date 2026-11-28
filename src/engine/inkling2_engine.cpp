@@ -407,6 +407,26 @@ void ink2_chunk_images(const Ink2Images* im, uint32_t at, uint32_t n, std::vecto
     if (!pos.empty()) { ro.image_rows = &rows; ro.image_at = &pos; }
 }
 
+// A reply caught in a loop (2026-11-26: one Dream reply repeated itself for 60,000 tokens / 24 minutes, and the harness
+// fed all of it back into the conversation, which then looped every turn): the last max(512, 8 p) ids of the reply repeat
+// with a period p of 1..256 tokens (98 % of them equal to the id p before). Checked every 32 ids; ends the reply as
+// "repetition" (the server's existing value: the request is kept under ~/.cache/machx-ie/repetition) with a log line.
+// IE_INKLING2_LOOP_STOP=0: off.
+static uint32_t ink2_loop_period(const std::vector<int32_t>& g) {
+    static const bool on = [] { const char* e = std::getenv("IE_INKLING2_LOOP_STOP"); return !(e && *e == '0'); }();
+    const size_t n = g.size();
+    if (!on || n < 512 + 1 || n % 32) return 0;
+    for (uint32_t p = 1; p <= 256; ++p) {
+        const size_t span = std::max<size_t>(512, size_t(8) * p);
+        if (n < span + p) break;
+        size_t bad = 0, lim = span / 50;
+        size_t i = n - span;
+        for (; i < n && bad <= lim; ++i) bad += g[i] != g[i - p];
+        if (bad <= lim) return p;
+    }
+    return 0;
+}
+
 // Prefill (reusing the live sequence's longest common prefix) + sampling loop. chat: the reply is parsed (parser) and the
 // stream is the parser's translation; raw generate: the decoded text as it comes.
 GenerateResult inkling2_run(Inkling2Bundle& b, const std::vector<int32_t>& ids, const SamplingParams& sp, const TokenCallback& on_token,
@@ -472,6 +492,10 @@ GenerateResult inkling2_run(Inkling2Bundle& b, const std::vector<int32_t>& ids, 
     const bool pf_pen = (sp.presence_penalty != 0.f || sp.frequency_penalty != 0.f) && window > 0;
     std::unordered_map<int32_t, uint32_t> counts;
     auto pick = [&](std::vector<float>& lg) {
+        if (parser && parser->in_call()) {                    // a tool call's JSON: no penalties (Inkling2ReplyParser::in_call)
+            Ds41SampleParams q = p; q.repeat_penalty = 1.f;
+            return Ds41Generator::sample(lg, recent, q, rng);
+        }
         if (pf_pen) {                                         // presence / frequency over the penalty window (llama.cpp's rule)
             counts.clear();
             for (int32_t t : recent) ++counts[t];
@@ -490,33 +514,106 @@ GenerateResult inkling2_run(Inkling2Bundle& b, const std::vector<int32_t>& ids, 
         pending.erase(0, done);
         return !on_token || on_token(piece);
     };
+    // IE_INKLING2_GATE=<0..1> (2026-11-28, off by default): confidence-gated depth for a looped model on one card. A token
+    // whose 1-pass result has top probability >= the value stops after pass 1; the skipped passes are run later in one
+    // multi-row chunk, so every uncertain token is computed from the full model's exact state. For variable-loop
+    // checkpoints (TML-d24-varloop-research); Inkling 2 Mini's 1-pass result agrees too rarely to be worth it.
+    static double gate_th = [] { const char* v = std::getenv("IE_INKLING2_GATE"); const double x = v && *v ? std::atof(v) : 0.0; return x > 0.0 && x <= 1.0 ? x : 0.0; }();
+    uint32_t gate_fast = 0, gate_deep = 0;
     const auto t_dec = std::chrono::steady_clock::now();
     r.finish_reason = "length";
     bool complete = false;
     if (!finite(res.last_logits)) return fail("non-finite logits at position " + std::to_string(ids.size() - 1));
     int32_t id = pick(res.last_logits);
+    std::vector<int32_t> gen;                                 // the reply's ids (the loop stop reads them)
     std::vector<int32_t> head;                                // the reply's first ids (IE_INKLING2_LOG_HEAD=1 prints them)
     static const bool log_head = [] { const char* v = std::getenv("IE_INKLING2_LOG_HEAD"); return v && *v == '1'; }();
-    for (uint32_t k = 0;;) {
-        if (log_head && head.size() < 12) head.push_back(id);
-        if (!sp.ignore_eos && std::find(b.stop.begin(), b.stop.end(), id) != b.stop.end()) {
+    uint32_t k = 0;
+    auto is_stop = [&](int32_t t) { return !sp.ignore_eos && std::find(b.stop.begin(), b.stop.end(), t) != b.stop.end(); };
+    // One token of the reply, everything but the model step; true = the reply ends at this token (which is not fed).
+    auto emit = [&](int32_t t) -> bool {
+        if (log_head && head.size() < 12) head.push_back(t);
+        if (is_stop(t)) {
             r.finish_reason = "stop"; complete = true;
-            if (parser) parser->feed(b.mark_of(id));
-            break;
+            if (parser) parser->feed(b.mark_of(t));
+            return true;
         }
         ++r.completion_tokens;
-        recent.push_back(id);
+        recent.push_back(t);
         if (recent.size() > window) recent.erase(recent.begin());
-        const Ink2Mark mk = b.mark_of(id);
-        const std::string piece = (mk == Ink2Mark::kNone || !parser) ? b.tok.decode(std::vector<int32_t>{id}) : std::string();
+        const Ink2Mark mk = b.mark_of(t);
+        const std::string piece = (mk == Ink2Mark::kNone || !parser) ? b.tok.decode(std::vector<int32_t>{t}) : std::string();
         r.text += parser ? std::string() : piece;
         pending += parser ? parser->feed(mk, piece) : piece;
-        if (!flush()) { r.finish_reason = "abort"; break; }
-        if (++k == max_new) break;
-        if (auto e = b.model.forward({id}, ro, res); !e.empty()) return fail("decode: " + e);
+        if (!flush()) { r.finish_reason = "abort"; return true; }
+        if (++k == max_new) return true;
+        gen.push_back(t);
+        if (const uint32_t lp = ink2_loop_period(gen)) {
+            std::fprintf(stderr, "[inkling2] the reply repeats itself (a %u-token pattern over its last %zu tokens): stopped at %zu tokens\n",
+                         lp, std::max<size_t>(512, size_t(8) * lp), gen.size());
+            r.finish_reason = "repetition";
+            return true;
+        }
+        return false;
+    };
+    // The LOSSLESS gate (a greedy request without penalties, unless IE_INKLING2_GATE_UNCHECKED=1): a token is processed
+    // (stop check, parser, stream) only once a fill has confirmed it, so the reply is the plain full-depth reply token
+    // for token; at most IE_INKLING2_GATE_HOLD (16) tokens wait. A wrong token is dropped here and in the cache.
+    static const bool gate_unchecked = [] { const char* v = std::getenv("IE_INKLING2_GATE_UNCHECKED"); return v && *v == '1'; }();
+    static const uint32_t gate_hold = [] { const char* v = std::getenv("IE_INKLING2_GATE_HOLD"); return uint32_t(std::clamp(v && *v ? std::atoi(v) : 16, 2, 64)); }();
+    uint32_t gate_back = 0;
+    bool reply_done = false;
+    if (gate_th > 0.0 && !gate_unchecked && sp.temperature <= 0.f && sp.repeat_penalty == 1.f && !pf_pen) {
+        std::vector<int32_t> hold;                            // fed to the model, not confirmed yet
+        for (;;) {
+            if (hold.empty() && is_stop(id)) { emit(id); reply_done = true; break; }   // a confirmed end token: not fed
+            hold.push_back(id);
+            const bool force = is_stop(id) || k + hold.size() >= max_new;
+            uint32_t rb = 0; bool chk = false;
+            if (auto e = b.model.gated_step_verified(id, gate_th, gate_hold, force, res.last_logits, &rb, &chk); !e.empty()) {
+                if (e.rfind("gated depth:", 0) != 0 || hold.size() != 1 || gate_fast + gate_deep) return fail("decode: " + e);
+                std::fprintf(stderr, "[inkling2] IE_INKLING2_GATE is off for this load (%s)\n", e.c_str());
+                gate_th = 0.0;                                // refused before anything ran: the plain loop below takes `id`
+                break;
+            }
+            b.live.push_back(id);
+            (chk ? gate_deep : gate_fast)++;
+            if (rb) { hold.resize(hold.size() - rb); b.live.resize(b.live.size() - rb); gate_back += rb; }
+            if (chk) {
+                size_t j = 0;
+                for (; j < hold.size(); ++j) if (emit(hold[j])) { reply_done = true; break; }
+                if (reply_done) {                             // the plain path never feeds the token it stops at, nor any after
+                    const uint32_t cut = uint32_t(hold.size() - j);
+                    std::string terr;
+                    if (!ink2_truncate(b.model, uint32_t(b.live.size() - cut), terr)) return fail("decode: gated depth: " + terr);
+                    b.live.resize(b.live.size() - cut);
+                    break;
+                }
+                hold.clear();
+            }
+            if (!finite(res.last_logits)) return fail("non-finite logits at position " + std::to_string(b.live.size() - 1));
+            id = pick(res.last_logits);
+        }
+    }
+    while (!reply_done) {
+        if (emit(id)) break;
+        if (gate_th > 0.0) {                                  // the unchecked gate (IE_INKLING2_GATE, see gate_th above)
+            bool deep = false;
+            if (auto e = b.model.gated_step(id, gate_th, res.last_logits, &deep); !e.empty()) {
+                if (e.rfind("gated depth:", 0) != 0) return fail("decode: " + e);
+                std::fprintf(stderr, "[inkling2] IE_INKLING2_GATE is off for this load (%s)\n", e.c_str());
+                gate_th = 0.0;
+                if (auto e2 = b.model.forward({id}, ro, res); !e2.empty()) return fail("decode: " + e2);
+            } else (deep ? gate_deep : gate_fast)++;
+        } else if (auto e = b.model.forward({id}, ro, res); !e.empty()) return fail("decode: " + e);
         b.live.push_back(id);
         if (!finite(res.last_logits)) return fail("non-finite logits at position " + std::to_string(b.live.size() - 1));
         id = pick(res.last_logits);
+    }
+    if (gate_fast + gate_deep) {                              // leave the cache exact for whatever reads it next
+        if (auto e = b.model.gated_flush(); !e.empty()) return fail("decode: " + e);
+        std::fprintf(stderr, "[inkling2] gated depth (threshold %.2f%s): %u of %u steps stopped after pass 1, %u token(s) taken back\n", gate_th,
+                     (!gate_unchecked && sp.temperature <= 0.f && sp.repeat_penalty == 1.f && !pf_pen) ? ", checked: the plain reply exactly" : ", unchecked", gate_fast, gate_fast + gate_deep, gate_back);
     }
     if (parser) parser->finish(complete);
     if (log_head) {
@@ -555,6 +652,7 @@ struct Ink2Job {
     size_t   window = 0;
     bool     pf_pen = false, complete = false;
     std::vector<int32_t> recent;
+    std::vector<int32_t> gen;                     // the reply's ids (the loop stop reads them)
     std::unordered_map<int32_t, uint32_t> counts;
     std::string pending;
     std::chrono::steady_clock::time_point t_pf, t_dec;
@@ -650,6 +748,10 @@ void Ink2Card::loop() {
     // the draw alone (touches only this request's state and row: several rows may draw at once); -1: non-finite logits
     auto pick = [&](Ink2Job& j, float* lgp) -> int32_t {
         if (!finite(lgp, V)) return -1;
+        if (j.parser && j.parser->in_call()) {         // a tool call's JSON: no penalties (Inkling2ReplyParser::in_call)
+            Ds41SampleParams q = j.p; q.repeat_penalty = 1.f;
+            return Ds41Generator::sample_row(lgp, V, j.recent, q, j.rng);
+        }
         if (j.pf_pen) {                                 // in place: the row is this request's alone
             j.counts.clear();
             for (int32_t t : j.recent) ++j.counts[t];
@@ -676,6 +778,12 @@ void Ink2Card::loop() {
         j.pending += j.parser ? j.parser->feed(mk, piece) : piece;
         deliver(j, false);
         if (++j.k == j.max_new) { finish(j, "length"); return; }
+        j.gen.push_back(id);
+        if (const uint32_t lp = ink2_loop_period(j.gen)) {
+            std::fprintf(stderr, "[inkling2] %s slot %u: the reply repeats itself (a %u-token pattern over its last %zu tokens): "
+                                 "stopped at %zu tokens\n", name.c_str(), j.slot, lp, std::max<size_t>(512, size_t(8) * lp), j.gen.size());
+            finish(j, "repetition"); return;
+        }
         j.next = id;
     };
 
@@ -829,13 +937,14 @@ void Ink2Card::loop() {
                     Ink2Job& j = *dec[i];
                     I2SampleRow& w = srows[i];
                     w.temp = j.p.temperature; w.top_k = j.p.top_k; w.top_p = j.p.top_p; w.min_p = j.p.min_p;
-                    w.rep = j.p.repeat_window ? j.p.repeat_penalty : 1.f;
+                    const bool raw = j.parser && j.parser->in_call();   // a tool call's JSON: no penalties
+                    w.rep = j.p.repeat_window && !raw ? j.p.repeat_penalty : 1.f;
                     if (w.rep != 1.f) {
                         const size_t from = j.recent.size() > j.p.repeat_window ? j.recent.size() - j.p.repeat_window : 0;
                         w.rec_off = uint32_t(srec.size()); w.rec_n = uint32_t(j.recent.size() - from);
                         srec.insert(srec.end(), j.recent.begin() + std::ptrdiff_t(from), j.recent.end());
                     }
-                    if (j.pf_pen) {
+                    if (j.pf_pen && !raw) {
                         j.counts.clear();
                         for (int32_t t : j.recent) ++j.counts[t];
                         w.pf_off = uint32_t(spfi.size()); w.pf_n = uint32_t(j.counts.size());

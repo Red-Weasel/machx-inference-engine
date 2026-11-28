@@ -248,6 +248,22 @@ public:
     uint32_t tier_of(uint32_t L, uint32_t e) const {
         return ready_ && L >= L0_ && L < L0_ + nL_ && e < E_ ? tier_[L - L0_][e] : 2u;
     }
+    // Router lookahead prefetch (2026-11-28, IE_DS41_PREFETCH): start the uploads of up to `cap` of `ids` (model layer
+    // L's experts, most likely first) that live in pinned RAM and are not on the card, into L's stream slots, WITHOUT
+    // waiting. moe(L) waits for them before it reads a slot, so a wrong guess costs link time and a stream slot,
+    // never a wrong value. One pending prefetch per layer.
+    void prefetch(uint32_t L, const int32_t* ids, uint32_t n, uint32_t cap);
+    // ... asked for BEFORE moe(): moe issues it right after its own uploads, so the guesses ride the link while this
+    // layer's experts compute and never delay a real miss or the next layer's pick readback more than they must.
+    void request_prefetch(uint32_t L, const int32_t* ids, uint32_t n, uint32_t cap) {
+        pf_req_n_ = std::min<uint32_t>(n, 16); pf_req_L_ = L; pf_req_cap_ = cap; std::copy_n(ids, pf_req_n_, pf_req_ids_);
+    }
+    uint64_t prefetch_issued() const { return pf_issued_; }
+    // is model layer L's expert e in VRAM right now (the fixed set, or a stream slot)? Read-only (the lookahead probe).
+    bool on_card(uint32_t L, uint32_t e) const {
+        if (!ready_ || L < L0_ || L >= L0_ + nL_ || e >= E_) return false;
+        return tier_[L - L0_][e] == 0 || (tier_[L - L0_][e] != 3 && cache_.is_resident(L - L0_, e));
+    }
 
 private:
     Ds41ExpertSource src_;
@@ -289,6 +305,8 @@ private:
     uint8_t* mm_dev_ = nullptr; size_t mm_dev_cap_ = 0;
     int32_t* row_shift_ = nullptr;   // Ds41ExpertSource::f16_rescale: per packed row, the power of two its SwiGLU row was stored at
     std::vector<std::vector<uint8_t>> tier_;   // [layer][expert]: 0 static, 1 pinned, 2 mmap, 3 not this part
+    std::vector<sycl::event> pf_ev_; std::vector<uint8_t> pf_pending_; uint64_t pf_issued_ = 0;   // the lookahead prefetch, per layer
+    uint32_t pf_req_n_ = 0, pf_req_L_ = 0, pf_req_cap_ = 0; int32_t pf_req_ids_[16] = {};
     bool ep_export_ = false;                   // expert parallel: leave the packed rows, skip the scatter
     std::function<std::string(sycl::queue&, sycl::half*, uint32_t)> ep_import_;   // ... or import the other tier's rows before it
     std::function<void()> pre_groups_;                                             // Phase 18: the owner's shared expert, under the first fetch

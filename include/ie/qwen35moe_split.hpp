@@ -311,7 +311,8 @@ private:
     // round the row count up to kAttnGemmRowStep).
     std::vector<sycl::half*> prefill_dt_;
     std::vector<uint64_t>    prefill_dt_cap_;
-    bool sgemv_pad_ = false;
+    bool sgemv_pad_[4] = {false, false, false, false};   // per CARD (2026-11-28: as ONE flag the 27B split's other card read it and a
+                                                         // 3-row head product wrote 64 rows over the weights behind its buffer)
     static bool attn_gemm_on();                       // on; IE_Q35MOE_ATTN_GEMM=0 = the tile / naive kernels
     static bool s8_prefill_on();                      // on; IE_Q35MOE_S8_PREFILL=0 = the expand-to-fp16 route
     static bool dn_scan_on();                         // on; IE_Q35MOE_DN_SCAN=0 = deltanet_recurrence

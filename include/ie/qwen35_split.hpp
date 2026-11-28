@@ -464,7 +464,12 @@ private:
     // P4 B48: set while a layer loop runs (forward(), stage_card_prefill): sgemv's operands are then workspace buffers
     // of ws_[dev].T rows, so its in-place Q8_0 matmul may round the row count up to kAttnGemmRowStep (a primitive per
     // rounded shape instead of one per prompt length).
-    bool sgemv_pad_ = false;
+    // Per CARD, not one flag (2026-11-28). The padded product writes up to 64 rows, so it may only run inside a layer walk,
+    // whose operands are the card's workspace buffers. As ONE flag for the model it was read by the other card's thread:
+    // with the layer split, card 0 walking a prompt piece set it while card 1 ran a lane's 3-row draft round, the round's
+    // head product (vocab 248,320 wide, a 3-row buffer) was padded to 64 rows and wrote 30 MB past its 1.5 MB buffer, over
+    // the small weight buffers of layers 53-55 allocated behind it -- every lane wrote garbage from then on.
+    bool sgemv_pad_[4] = {false, false, false, false};
 
     // Q8_0-SoA aware GEMV: out[T,N] = A[T,K] @ W. Decode (T==1) int-dot; prefill
     // dequant-to-fp16 + gemm; non-Q8_0 → dense::gemv_q_T. Runs on dev's queue.

@@ -60,6 +60,17 @@ std::string inkling2_parse_config(const std::string& json_text, Inkling2Config& 
         c.loop_start = lc.at("core_start").get<uint32_t>(); c.loop_end = lc.at("core_end").get<uint32_t>();
         c.passes = lc.at("num_passes").get<uint32_t>(); c.gate_rank = lc.at("gate_rank").get<uint32_t>();
     } catch (const std::exception& e) { return std::string("config: loop_config: ") + e.what(); }
+    // IE_INKLING2_PASSES=N (2026-11-28): run the looped layers N times instead of the checkpoint's count. Meant for
+    // thinkingmachines/TML-d24-varloop-research (loop_config.is_varloop, trained at 1..5 passes; the same tensors as
+    // Inkling 2 Mini, no per-pass weights). On a fixed-loop checkpoint it is an experiment: that model saw 3 only.
+    if (const char* v = std::getenv("IE_INKLING2_PASSES"); v && *v) {
+        const int n = std::atoi(v);
+        if (n < 1 || n > 8) return "config: IE_INKLING2_PASSES must be 1..8";
+        const bool var = lc.value("is_varloop", false);
+        std::fprintf(stderr, "[inkling2] IE_INKLING2_PASSES=%d: the looped layers run %d time(s) (the checkpoint says %u%s)\n", n, n, c.passes,
+                     var ? "; a variable-loop model" : "; NOT a variable-loop model, it was trained at that count only");
+        c.passes = uint32_t(n);
+    }
 
     // What this runtime implements; anything else is refused rather than run wrongly.
     auto str_or = [&](const char* k, const char* d) { return t.contains(k) && t[k].is_string() ? t[k].get<std::string>() : std::string(d); };
@@ -394,6 +405,12 @@ struct Inkling2Model::Impl {
     }
     int32_t             *brpos = nullptr, *brslot = nullptr;
     bool                 bm = false;                            // a batched step is running
+    // Confidence-gated depth (2026-11-28, Inkling2Model::gated_step). stage 1 = a decode step that runs the layers before
+    // the loop, pass 1 and the closing layers only (the 1-pass model's schedule, into the closing layers' own entries)
+    // and keeps what the later passes need; stage 2 = the fill: passes 2.. and the closing layers for the n pending
+    // positions f .. f + n - 1 as ONE multi-row chunk, after which every entry is exactly the full model's.
+    struct Gate { int stage = 0; uint32_t f = 0, n = 0, cap = 0; float *x0 = nullptr, *h5 = nullptr, *h11 = nullptr, *h17 = nullptr;
+                  std::vector<int32_t> ids; } gd;                 // ids: the token fed at each pending position (the verified mode)
     uint32_t             bmaxpos = 0;                           // the largest position among its rows
     std::vector<int32_t> bpos_host;                             // its rows' positions
 
@@ -1021,7 +1038,8 @@ struct Inkling2Model::Impl {
     // of SPEC 5.1, then (last chunk only) the head of SPEC 8. Appends to every entry and advances npos.
     std::string chunk(const int32_t* ids, uint32_t T, uint32_t off, const Inkling2RunOptions& opt, Inkling2Result& res,
                       bool last) {
-        const uint32_t H = c.hidden, pos0 = bm ? 0 : npos;
+        const bool gfast = gd.stage == 1, gfill = gd.stage == 2;
+        const uint32_t H = c.hidden, pos0 = bm ? 0 : (gfill ? gd.f : npos);
         const uint64_t TH = uint64_t(T) * H;
         std::vector<int32_t> qp(T);
         for (uint32_t t = 0; t < T; ++t) qp[t] = bm ? bpos_host[t] : int32_t(pos0 + t);
@@ -1029,20 +1047,22 @@ struct Inkling2Model::Impl {
         ink_log_scaling_tau(*q, s.qpos, s.tau, T, c.log_alpha, c.log_n_floor);          // P1's kernel
 
         // SPEC 2: x0 = rmsnorm(embed[id]; embed_norm), embedding rows gathered on the host
-        std::vector<float> e(TH);
-        for (uint32_t t = 0; t < T; ++t) {
+        std::vector<float> e(gfill ? 0 : TH);                          // a fill reads no ids: its rows' inputs were kept
+        for (uint32_t t = 0; t < T && !gfill; ++t) {
             const uint8_t* row = embed->data + uint64_t(ids[t]) * H * 2;
             for (uint32_t i = 0; i < H; ++i) { uint16_t b; std::memcpy(&b, row + 2 * i, 2); e[uint64_t(t) * H + i] = i2_bf16_to_f32(b); }
         }
+        if (!gfill) {
         q->memcpy(s.x0raw, e.data(), e.size() * 4);
         i2_rmsnorm(*q, s.x0raw, T, H, embed_norm, c.eps, s.x0, H, R);
+        }
         if (opt.image_rows && opt.image_at && !bm)                      // image features over their placeholders
             for (size_t k = 0; k < opt.image_at->size(); ++k) {
                 const uint32_t at = (*opt.image_at)[k];
                 if (at >= off && at < off + T) q->memcpy(s.x0 + uint64_t(at - off) * H, opt.image_rows->data() + k * H, uint64_t(H) * 4);
             }
-        if (abl_emb.k) i2_ablate_add(*q, nullptr, s.x0, T, H, abl_emb.d, abl_emb.k, abl_emb.s, s.x0, abl_emb.keep_norm);
-        if (add_emb) i2_add_rows(*q, s.x0, T, H, add_emb, s.x0);
+        if (abl_emb.k && !gfill) i2_ablate_add(*q, nullptr, s.x0, T, H, abl_emb.d, abl_emb.k, abl_emb.s, s.x0, abl_emb.keep_norm);
+        if (add_emb && !gfill) i2_add_rows(*q, s.x0, T, H, add_emb, s.x0);
 
         uint32_t call = 0;
         const bool feat = opt.features && opt.feature_visits && !bm;
@@ -1067,20 +1087,33 @@ struct Inkling2Model::Impl {
         // SPEC 5.1
         const float* h = s.x0;
         std::vector<const float*> BS;
-        for (uint32_t L = 0; L < c.loop_start; ++L) {
-            const float* nh = run(L, 1, h, BS, nullptr);
-            if (c.is_boundary(L)) BS.push_back(h);
-            h = nh;
+        const float* pre_h = nullptr;
+        std::vector<const float*> pre_BS;
+        size_t npre = 0;
+        if (!gfill) {
+            for (uint32_t L = 0; L < c.loop_start; ++L) {
+                const float* nh = run(L, 1, h, BS, nullptr);
+                if (c.is_boundary(L)) BS.push_back(h);
+                h = nh;
+            }
+            pre_h = h; pre_BS = BS; npre = pre_BS.size();
+            for (uint32_t L = c.loop_start; L < c.loop_end; ++L) {          // pass 1
+                const float* nh = run(L, 1, h, BS, nullptr);
+                if (c.is_boundary(L)) BS.push_back(h);
+                h = nh;
+            }
+            if (gfast) {                                                    // keep what passes 2.. will need for this position
+                if (T != 1 || npre != 1 || BS.size() != npre + 2) return "gated depth: this model's block states are not the expected three";
+                const uint64_t r = uint64_t(pos0 - gd.f) * H;
+                q->memcpy(gd.x0 + r, pre_BS[0], uint64_t(H) * 4); q->memcpy(gd.h5 + r, pre_h, uint64_t(H) * 4);
+                q->memcpy(gd.h11 + r, BS[npre + 1], uint64_t(H) * 4); q->memcpy(gd.h17 + r, h, uint64_t(H) * 4);
+            }
+        } else {                                                            // the fill: pass 1 ran when each row was decoded
+            pre_BS = {gd.x0}; npre = 1; pre_h = gd.h5;
+            BS = {gd.x0, gd.h5, gd.h11}; h = gd.h17;
+            call = c.loop_end;
         }
-        const float* pre_h = h;
-        const std::vector<const float*> pre_BS = BS;
-        const size_t npre = pre_BS.size();
-        for (uint32_t L = c.loop_start; L < c.loop_end; ++L) {              // pass 1
-            const float* nh = run(L, 1, h, BS, nullptr);
-            if (c.is_boundary(L)) BS.push_back(h);
-            h = nh;
-        }
-        for (uint32_t p = 2; p <= c.passes; ++p) {                          // passes 2..: restart from the pre-loop state
+        for (uint32_t p = 2; p <= (gfast ? 1u : c.passes); ++p) {           // passes 2..: restart from the pre-loop state
             if (BS.size() != npre + 2) return "internal: unexpected block-state count after a loop pass";
             const float* Cp = BS[npre + 1];                                 // BS[npre + 1:] (trap 5)
             const float* Dp = h;
@@ -1095,6 +1128,7 @@ struct Inkling2Model::Impl {
                 h = nh;
             }
         }
+        if (gfast) call = c.loop_start + (c.loop_end - c.loop_start) * c.passes;   // the closing layers keep their call numbers
         for (uint32_t L = c.loop_end; L < c.n_layers; ++L) {
             const float* nh = run(L, 1, h, BS, nullptr);
             if (c.is_boundary(L)) BS.push_back(h);
@@ -1137,11 +1171,21 @@ struct Inkling2Model::Impl {
                 if (!all_buf) { all_cap = 0; return "all_logits: device allocation failed"; }
                 all_cap = need;
             }
+            if (gfill) {                                                // the last row with the plain head's own arithmetic
+                i2_rmsnorm(*q, s.F, T, H, final_norm, c.eps, s.x0raw, H, R);
+                i2_linear_bf16(*q, s.x0raw, T, H, unembed, c.vocab_unpadded, all_buf, R, !R);
+            } else {
             i2_rmsnorm(*q, s.F, T, H, final_norm, c.eps, s.x0raw, H, false);
             i2_linear_bf16(*q, s.x0raw, T, H, unembed, c.vocab_unpadded, all_buf, false, false);
+            }
             i2_softcap(*q, all_buf, need, c.final_softcap);
             res.all_logits.resize(need);
             q->memcpy(res.all_logits.data(), all_buf, need * 4);
+        }
+        if (gfill && opt.all_logits && tp_n == 1) {                     // a verified fill: the rows above are all it needs --
+            q->wait();                                                  // one pass over the unembedding
+            res.last_logits.assign(res.all_logits.end() - c.vocab_unpadded, res.all_logits.end());
+            return {};
         }
         i2_rmsnorm(*q, s.F + uint64_t(T - 1) * H, 1, H, final_norm, c.eps, s.fn, H, R);
         if (tp_n > 1) {                                                 // each rank its half of the vocabulary rows
@@ -1517,6 +1561,8 @@ std::string Inkling2Model::load(const std::string& dir, sycl::queue& q, const In
     Impl& m = *p_;
     if (m.q) return "already loaded";
     if (auto e = inkling2_read_config(dir, m.c); !e.empty()) return e;
+    if (opt.passes > 8) return "passes must be 0..8";
+    if (opt.passes) m.c.passes = opt.passes;
     if (opt.max_chunk == 0 || opt.max_chunk > 4096) return "max_chunk must be 1..4096";
     if (auto e = m.st.open(dir); !e.empty()) return e;
     m.q = &q;
@@ -1599,6 +1645,7 @@ void Inkling2Model::reset_state() {
     if (m.tp_peer) m.tp_peer->reset_state();
     m.npos = 0;
     m.hw = 0;                                                   // positions < 0 read as zero: nothing to clear
+    m.gd.n = 0;
 }
 
 uint32_t Inkling2Model::earliest_restorable() const {
@@ -1615,6 +1662,7 @@ std::string Inkling2Model::truncate(uint32_t n) {
     if (n < earliest_restorable())
         return "truncate: position " + std::to_string(n) + " is no longer restorable (earliest " +
                std::to_string(earliest_restorable()) + "; rollback " + std::to_string(m.rollback) + ")";
+    if (m.gd.n) m.gd.n = n > m.gd.f ? n - m.gd.f : 0;      // gated depth: the pending positions that remain
     m.npos = n;
     return {};
 }
@@ -1645,6 +1693,126 @@ std::string Inkling2Model::decode_step(int32_t id, std::vector<float>& logits) {
     Inkling2Result r;
     if (auto e = forward({id}, ro, r); !e.empty()) return e;
     logits = std::move(r.last_logits);
+    return {};
+}
+
+// Confidence-gated depth. Feeds `id` at the next position like decode_step, but runs the 1-pass schedule first; when the
+// top probability of that result is at least `th` its logits are returned (*deep = false) and the position is left
+// pending. Otherwise the pending positions' later passes and closing layers run as one multi-row chunk, the cache is
+// then exactly the full model's, and the last row's logits are returned (*deep = true).
+std::string Inkling2Model::gated_step(int32_t id, double th, std::vector<float>& logits, bool* deep) {
+    Impl& m = *p_;
+    if (!m.q) return "not loaded";
+    if (m.tp_peer || m.tp_n > 1 || m.bm) return "gated depth: one card, one conversation";
+    const Inkling2Config& c = m.c;
+    if (c.passes < 2 || c.loop_end <= c.loop_start) return "gated depth: needs a looped model at 2 or more passes";
+    if (id < 0 || uint32_t(id) >= c.vocab) return "token id out of range: " + std::to_string(id);
+    const uint32_t H = c.hidden, NC = c.n_calls();
+    struct StageGuard { Impl& m; ~StageGuard() { m.gd.stage = 0; } } guard{m};
+    try {
+        if (!m.gd.x0) {
+            m.gd.cap = std::min(m.rollback, m.max_chunk);
+            const uint64_t nfl = uint64_t(m.gd.cap) * H;
+            m.gd.x0 = sycl::malloc_device<float>(nfl, *m.q); m.gd.h5 = sycl::malloc_device<float>(nfl, *m.q);
+            m.gd.h11 = sycl::malloc_device<float>(nfl, *m.q); m.gd.h17 = sycl::malloc_device<float>(nfl, *m.q);
+            if (!m.gd.x0 || !m.gd.h5 || !m.gd.h11 || !m.gd.h17) { m.gd.x0 = nullptr; return "gated depth: device allocation failed"; }
+        }
+        if (m.npos + 1 > m.cap) m.grow_global(std::max(m.npos + 1, m.cap ? 2 * m.cap : 1024u));
+        Inkling2RunOptions ro; ro.record_routes = false;
+        Inkling2Result res;
+        auto fresh = [&] { res = Inkling2Result{}; res.own_routes.assign(NC, {}); res.used_routes.assign(NC, {}); res.route_margin.assign(NC, {}); m.rec = nullptr; };
+        if (m.gd.n == 0) m.gd.f = m.npos;
+        fresh(); m.gd.stage = 1;
+        if (auto e = m.chunk(&id, 1, 0, ro, res, true); !e.empty()) return e;
+        m.gd.stage = 0; ++m.gd.n;
+        size_t b = 0; const auto& lg = res.last_logits;
+        for (size_t i = 1; i < lg.size(); ++i) if (lg[i] > lg[b]) b = i;
+        double z = 0; for (float v : lg) z += std::exp(double(v) - double(lg[b]));
+        if (1.0 / z >= th && m.gd.n + 1 < m.gd.cap) { logits = std::move(res.last_logits); if (deep) *deep = false; return {}; }
+        fresh(); m.gd.stage = 2;
+        if (auto e = m.chunk(nullptr, m.gd.n, 0, ro, res, true); !e.empty()) return e;
+        m.gd.stage = 0; m.gd.n = 0;
+        logits = std::move(res.last_logits); if (deep) *deep = true;
+    } catch (const sycl::exception& e) { return std::string("inkling2 gated step: SYCL: ") + e.what();
+    } catch (const std::exception& e) { return std::string("inkling2 gated step: ") + e.what(); }
+    return {};
+}
+
+// The LOSSLESS form (greedy). Like gated_step, but nothing a 1-pass result decided is final until a fill has checked
+// it: the fill returns every pending row's full-depth logits, and row i's top token must be the token that was fed at
+// the next position. At the first row where it is not, the cache is cut back to that row, *rollback tells the caller
+// how many of the tokens it fed last were wrong (drop them, do not feed them again) and `logits` are that row's
+// full-depth logits, from which the caller picks the right token. A fill is forced when `force` is set or
+// `max_pending` positions are waiting, so the caller can bound how long its output stays unconfirmed; it should hold
+// back the tokens fed since the last *checked = true. The text is the plain full-depth greedy text, token for token.
+std::string Inkling2Model::gated_step_verified(int32_t id, double th, uint32_t max_pending, bool force,
+                                               std::vector<float>& logits, uint32_t* rollback, bool* checked) {
+    Impl& m = *p_;
+    if (rollback) *rollback = 0;
+    if (checked) *checked = false;
+    if (!m.q) return "not loaded";
+    if (m.tp_peer || m.tp_n > 1 || m.bm) return "gated depth: one card, one conversation";
+    const Inkling2Config& c = m.c;
+    if (c.passes < 2 || c.loop_end <= c.loop_start) return "gated depth: needs a looped model at 2 or more passes";
+    if (id < 0 || uint32_t(id) >= c.vocab) return "token id out of range: " + std::to_string(id);
+    const uint32_t H = c.hidden, NC = c.n_calls(), V = c.vocab_unpadded;
+    struct StageGuard { Impl& m; ~StageGuard() { m.gd.stage = 0; } } guard{m};
+    try {
+        if (!m.gd.x0) {
+            m.gd.cap = std::min(m.rollback, m.max_chunk);
+            const uint64_t nfl = uint64_t(m.gd.cap) * H;
+            m.gd.x0 = sycl::malloc_device<float>(nfl, *m.q); m.gd.h5 = sycl::malloc_device<float>(nfl, *m.q);
+            m.gd.h11 = sycl::malloc_device<float>(nfl, *m.q); m.gd.h17 = sycl::malloc_device<float>(nfl, *m.q);
+            if (!m.gd.x0 || !m.gd.h5 || !m.gd.h11 || !m.gd.h17) { m.gd.x0 = nullptr; return "gated depth: device allocation failed"; }
+        }
+        if (m.npos + 1 > m.cap) m.grow_global(std::max(m.npos + 1, m.cap ? 2 * m.cap : 1024u));
+        Inkling2RunOptions ro; ro.record_routes = false;
+        Inkling2Result res;
+        auto fresh = [&] { res = Inkling2Result{}; res.own_routes.assign(NC, {}); res.used_routes.assign(NC, {}); res.route_margin.assign(NC, {}); m.rec = nullptr; };
+        if (m.gd.n == 0) { m.gd.f = m.npos; m.gd.ids.clear(); }
+        if (m.gd.ids.size() != m.gd.n) return "gated depth: the verified and the plain gated steps were mixed";
+        fresh(); m.gd.stage = 1;
+        if (auto e = m.chunk(&id, 1, 0, ro, res, true); !e.empty()) return e;
+        m.gd.stage = 0; ++m.gd.n; m.gd.ids.push_back(id);
+        size_t b = 0; const auto& lg = res.last_logits;
+        for (size_t i = 1; i < lg.size(); ++i) if (lg[i] > lg[b]) b = i;
+        double z = 0; for (float v : lg) z += std::exp(double(v) - double(lg[b]));
+        const uint32_t lim = std::min<uint32_t>(std::max<uint32_t>(max_pending, 1), m.gd.cap - 1);
+        if (!force && 1.0 / z >= th && m.gd.n < lim) { logits = std::move(res.last_logits); return {}; }
+        const uint32_t n = m.gd.n;
+        fresh(); ro.all_logits = n > 1; m.gd.stage = 2;
+        if (auto e = m.chunk(nullptr, n, 0, ro, res, true); !e.empty()) return e;
+        m.gd.stage = 0; m.gd.n = 0;
+        if (checked) *checked = true;
+        for (uint32_t i = 0; i + 1 < n; ++i) {                              // row i decides the token fed at position f + i + 1
+            const float* row = res.all_logits.data() + uint64_t(i) * V;
+            uint32_t t = 0; for (uint32_t v = 1; v < V; ++v) if (row[v] > row[t]) t = v;
+            if (int32_t(t) == m.gd.ids[i + 1]) continue;
+            m.npos = m.gd.f + i + 1;                                        // positions beyond row i held a wrong token
+            if (rollback) *rollback = n - 1 - i;
+            logits.assign(row, row + V); m.gd.ids.clear();
+            return {};
+        }
+        m.gd.ids.clear();
+        logits = std::move(res.last_logits);
+    } catch (const sycl::exception& e) { return std::string("inkling2 gated step: SYCL: ") + e.what();
+    } catch (const std::exception& e) { return std::string("inkling2 gated step: ") + e.what(); }
+    return {};
+}
+
+// Brings every entry to the full model's state (the pending positions' later passes). A no-op when nothing is pending.
+std::string Inkling2Model::gated_flush() {
+    Impl& m = *p_;
+    if (!m.q || !m.gd.n) return {};
+    struct StageGuard { Impl& m; ~StageGuard() { m.gd.stage = 0; } } guard{m};
+    try {
+        Inkling2RunOptions ro; ro.record_routes = false;
+        Inkling2Result res; const uint32_t NC = m.c.n_calls();
+        res.own_routes.assign(NC, {}); res.used_routes.assign(NC, {}); res.route_margin.assign(NC, {}); m.rec = nullptr;
+        m.gd.stage = 2;
+        if (auto e = m.chunk(nullptr, m.gd.n, 0, ro, res, true); !e.empty()) return e;
+        m.gd.n = 0;
+    } catch (const std::exception& e) { return std::string("inkling2 gated flush: ") + e.what(); }
     return {};
 }
 
@@ -1685,6 +1853,7 @@ std::string Inkling2Model::forward(const std::vector<int32_t>& ids, const Inklin
         }
         return {};
     }
+    if (m.gd.n) if (auto e = gated_flush(); !e.empty()) return e;   // gated depth: the pending positions first
     const Inkling2Config& c = m.c;
     const uint32_t Ttot = uint32_t(ids.size()), H = c.hidden, NC = c.n_calls(), K = c.top_k;
     if (Ttot == 0) return "no ids";
