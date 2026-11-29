@@ -813,6 +813,7 @@ struct Ink2Job {
     Ink2Guard* guard = nullptr;                        // the tool-call guard (owned by the request's thread); null: none
     // the worker's (only the card's worker touches these after submission)
     uint32_t slot = 0, at = 0, k = 0, max_new = 0;
+    bool     for_main = false;                         // routed to its card's main lane (set by the router, before submission)
     int      phase = 0;                                // 0 waiting, 1 reading the prompt, 2 decoding
     int32_t  next = -1;                                // the id to feed at the next step
     Ds41SampleParams p;
@@ -840,6 +841,13 @@ struct Ink2Card {
     std::unique_ptr<sycl::queue> own_q;                // card 1+: its own queue and model (card 0 uses the bundle's)
     std::unique_ptr<Inkling2Model> own_model;
     uint32_t idx = 0, slots = 0, ctx = 0, chunk = 256;
+    // 2026-11-29: the main lane is ONE slot of its card (the last), beside sub-agent lanes of `ctx` positions when they
+    // fit: -1 = no main lane on this card. A card whose only slot is the main lane has ctx == main_ctx and no small lane.
+    int      main_slot = -1;
+    uint32_t main_ctx = 0;
+    std::atomic<uint32_t> main_load{0};                // requests routed to the main lane (waiting + running)
+    uint32_t n_small() const { return main_slot >= 0 ? slots - 1 : slots; }
+    uint32_t slot_ctx(uint32_t s) const { return int(s) == main_slot ? main_ctx : ctx; }
     std::string name;
     std::vector<std::vector<int32_t>> live;            // per slot: the tokens its state holds
     std::vector<Ink2Job*> owner;                       // per slot: the request using it (null: free)
@@ -911,6 +919,7 @@ void Ink2Card::loop() {
             owner[j.slot] = nullptr;
         }
         active.fetch_sub(1); load.fetch_sub(1);
+        if (j.for_main) main_load.fetch_sub(1);
         std::lock_guard<std::mutex> lk(j.mu);
         j.done = true;
         j.cv.notify_all();
@@ -1004,16 +1013,19 @@ void Ink2Card::loop() {
                 return;
             }
             // admit: each waiting request (in order) to the free slot sharing the longest prefix, else the least recently used
-            while (!waiting.empty()) {
+            // (a request routed to the main lane takes only it, any other only a sub-agent lane; one that cannot be placed
+            // yet does not hold back the ones behind it)
+            for (auto wi = waiting.begin(); wi != waiting.end();) {
+                Ink2Job* j = *wi;
                 int best = -1; uint32_t bl = 0;
-                for (uint32_t s = 0; s < slots; ++s) {
-                    if (owner[s]) continue;
-                    const uint32_t L = ink2_lcp(live[s], waiting.front()->keyed);
+                if (j->for_main) { if (main_slot >= 0 && !owner[uint32_t(main_slot)]) best = main_slot; }
+                else for (uint32_t s = 0; s < slots; ++s) {
+                    if (int(s) == main_slot || owner[s]) continue;
+                    const uint32_t L = ink2_lcp(live[s], j->keyed);
                     if (best < 0 || L > bl || (L == bl && used_at[s] < used_at[uint32_t(best)])) { best = int(s); bl = L; }
                 }
-                if (best < 0) break;
-                Ink2Job* j = waiting.front();
-                waiting.pop_front();
+                if (best < 0) { ++wi; continue; }
+                wi = waiting.erase(wi);
                 owner[uint32_t(best)] = j;
                 used_at[uint32_t(best)] = ++tick;
                 j->slot = uint32_t(best);
@@ -1058,8 +1070,8 @@ void Ink2Card::loop() {
                 j.r.cached_tokens = L;
                 j.r.cache_source = !b->reuse ? "" : L ? "live" : "none";
                 j.r.lane = idx * 1000 + j.slot;
-                j.r.lane_ctx = ctx;
-                const uint32_t room = ctx - uint32_t(j.ids.size());
+                j.r.lane_ctx = slot_ctx(j.slot);
+                const uint32_t room = slot_ctx(j.slot) - uint32_t(j.ids.size());
                 j.max_new = (j.sp.max_tokens == 0 || j.sp.max_tokens == kMaxTokensUnlimited) ? room : std::min(j.sp.max_tokens, room);
                 j.p.temperature = j.sp.temperature; j.p.top_k = j.sp.top_k; j.p.top_p = j.sp.top_p; j.p.min_p = j.sp.min_p;
                 j.p.repeat_penalty = j.sp.repeat_penalty; j.p.repeat_window = std::min<uint32_t>(j.sp.repeat_window, 512);
@@ -1183,7 +1195,7 @@ GenerateResult ink2_serve_run(Inkling2Bundle& b, std::vector<int32_t> ids, const
     r0.prompt_tokens = uint32_t(ids.size());
     if (ids.empty()) { r0.finish_reason = "error: empty prompt"; return r0; }
     uint32_t ctx = 0;
-    for (const auto& c : sv.cards) ctx = std::max(ctx, c->ctx);
+    for (const auto& c : sv.cards) ctx = std::max({ctx, c->ctx, c->main_ctx});
     if (ids.size() >= ctx) { r0.finish_reason = "context_length_exceeded"; return r0; }
     auto job = std::make_unique<Ink2Job>();
     job->keyed = ink2_keyed(ids, im);
@@ -1193,38 +1205,49 @@ GenerateResult ink2_serve_run(Inkling2Bundle& b, std::vector<int32_t> ids, const
     job->parser = parser;
     job->guard = guard;
     Ink2Card* card = nullptr;
-    {   // the card: the one holding the longest common prefix in a free slot (>= 64 tokens), else the less loaded one.
-        // Main lane: "ie_lane": "main" always goes to card 0's full-context lane; any other request to card 1+ (the
-        // sub-agents' lanes), unless its prompt does not fit their context, then to the main lane too
+    {   // the card: the one holding the longest common prefix in a free sub-agent lane (>= 64 tokens), else one with a free
+        // lane, the less loaded first. Main lane: "ie_lane": "main" goes to the main lane (a second "main" conversation
+        // takes a free sub-agent lane meanwhile); any other request to a sub-agent lane on ANY card -- the main lane's
+        // card holds some too when they fit -- unless its prompt fits none of them, then to the main lane. Until a
+        // request has claimed the main lane it also serves unmarked requests when every sub-agent lane is busy.
         std::lock_guard<std::mutex> rl(sv.route_mu);
-        auto eligible = [&](const Ink2Card& c) {
-            if (!sv.main_lane) return c.ctx > ids_size_of(*job);
-            if (sp.lane == "main") {   // the main lane; a second "main" conversation takes a free sub-agent lane meanwhile
-                sv.main_claimed.store(true);
-                const Ink2Card& m = *sv.cards[0];
-                const bool main_busy = m.load.load() >= m.slots;
-                return c.idx == 0 || (main_busy && c.ctx > ids_size_of(*job) && c.load.load() < c.slots);
-            }
-            bool small_fits = false;
-            for (const auto& o : sv.cards) small_fits |= o->idx != 0 && o->ctx > ids_size_of(*job);
-            if (!small_fits) return c.idx == 0;
-            if (c.idx == 0) return !sv.main_claimed.load() && c.load.load() < c.slots;   // (unclaimed and free: the note at main_claimed)
-            return c.ctx > ids_size_of(*job);
+        const uint32_t n = ids_size_of(*job);
+        Ink2Card* mc = nullptr;
+        for (auto& c : sv.cards) if (c->main_slot >= 0) mc = c.get();
+        auto small_fits = [&](const Ink2Card& c) { return c.n_small() > 0 && c.ctx > n; };
+        auto small_free = [](const Ink2Card& c) {
+            const uint32_t l = c.load.load(), ml = c.main_load.load(), sl = l > ml ? l - ml : 0u;
+            return sl < c.n_small() ? c.n_small() - sl : 0u;
         };
-        uint32_t best = 0;
-        for (auto& c : sv.cards) {
-            if (!eligible(*c)) continue;
-            std::lock_guard<std::mutex> lk(c->mu);
-            for (uint32_t s = 0; s < c->slots; ++s) {
-                if (c->owner[s]) continue;
-                const uint32_t L = ink2_lcp(c->live[s], job->keyed);
-                if (L > best) { best = L; card = c.get(); }
-            }
+        bool to_main = false;
+        if (mc) {
+            bool any_small = false, any_free = false;
+            for (auto& c : sv.cards) { any_small |= small_fits(*c); any_free |= small_fits(*c) && small_free(*c) > 0; }
+            const bool main_fits = mc->main_ctx > n, main_idle = mc->main_load.load() == 0;
+            if (sp.lane == "main") {
+                sv.main_claimed.store(true);
+                to_main = main_fits && (main_idle || !any_free);
+            } else if (!any_small) to_main = main_fits;
+            else to_main = main_fits && !any_free && main_idle && !sv.main_claimed.load();
         }
-        if (best < 64) {
-            card = nullptr;
-            for (auto& c : sv.cards)
-                if (eligible(*c) && (!card || c->load.load() < card->load.load())) card = c.get();
+        if (to_main) { card = mc; job->for_main = true; mc->main_load.fetch_add(1); }
+        else {
+            uint32_t best = 0;
+            for (auto& c : sv.cards) {
+                if (!small_fits(*c)) continue;
+                std::lock_guard<std::mutex> lk(c->mu);
+                for (uint32_t s = 0; s < c->slots; ++s) {
+                    if (int(s) == c->main_slot || c->owner[s]) continue;
+                    const uint32_t L = ink2_lcp(c->live[s], job->keyed);
+                    if (L > best) { best = L; card = c.get(); }
+                }
+            }
+            if (best < 64) {
+                card = nullptr;
+                auto cost = [&](const Ink2Card& c) { return (small_free(c) ? 0u : 1000u) + c.load.load(); };
+                for (auto& c : sv.cards)
+                    if (small_fits(*c) && (!card || cost(*c) < cost(*card))) card = c.get();
+            }
         }
         if (!card) { r0.finish_reason = "context_length_exceeded"; return r0; }
         card->load.fetch_add(1);
@@ -1286,6 +1309,9 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
     const size_t per_big = Inkling2Model::batch_slot_bytes(c, sctx, big, b.model.batch_kv_bf16());
     const uint64_t margin = 1ull << 30;
     total = 0;
+    uint32_t small0 = 0;                                   // sub-agent lanes placed beside the main lane on card 0
+    uint32_t sub_pick = 0;                                 // their context when --slot-ctx is not given (the other cards' lanes take it too)
+    const char* mcl = std::getenv("IE_INKLING2_MAIN_CARD_LANES");   // "0": card 0 holds the main lane only, as before 2026-11-29
     for (uint32_t k = 0; k < n_cards; ++k) {
         auto cd = std::make_unique<Ink2Card>();
         cd->b = &b; cd->idx = k; cd->ctx = sctx; cd->chunk = chunk;
@@ -1299,15 +1325,63 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
         }
         cd->name = "card " + std::to_string(k);
         const sycl::device dv = cd->q->get_device();
+        if (main_lane && k == 0 && dv.has(sycl::aspect::ext_intel_free_memory) && !(mcl && std::string(mcl) == "0")) {
+            // 2026-11-29: card 0 = the main lane at the most positions up to --ctx that fit, THEN sub-agent lanes of the
+            // sub-agent context in what is left (its share of the asked lanes at most), so both cards serve sub-agents.
+            // The main lane is the card's last slot (Inkling2Model::batch_begin's big_ctx).
+            const uint64_t fr = dv.get_info<sycl::ext::intel::info::device::free_memory>();
+            const bool bf = b.model.batch_kv_bf16();
+            const uint32_t share = (asked - 1) / n_cards, rest_lanes = asked - 1;
+            uint32_t ch = big, got = 0, n0 = 0, S = 0;
+            // the lanes' prompt chunk: the main lane's larger one when it costs no lane, else 256
+            for (uint32_t c2 : {chunk_set ? chunk : (b.chunk0 > big ? b.chunk0 : big), chunk_set ? chunk : big}) {
+                uint32_t g2 = 0, n2 = 0, s2 = 0;
+                for (uint32_t t = max_ctx & ~1023u; t >= 4096 && !g2; t -= 1024)
+                    if (Inkling2Model::batch_slot_bytes(c, t, c2, bf) + margin <= fr) g2 = t;
+                if (g2 && share) {
+                    const uint64_t left = fr - margin - Inkling2Model::batch_slot_bytes(c, g2, c2, bf);
+                    auto fit0 = [&](uint32_t t) { return uint32_t(std::min<uint64_t>(share, left / Inkling2Model::batch_slot_bytes(c, t, c2, bf, g2))); };
+                    if (slot_ctx_opt) { s2 = std::min(sctx, g2 - 1); n2 = fit0(s2); }
+                    else   // no --slot-ctx: the largest context at which every asked lane fits (this card's free memory stands for the others')
+                        for (uint32_t t = std::min(max_ctx, g2 - 1) & ~1023u; t >= 8192 && !n2; t -= 1024) {
+                            const uint32_t a0 = fit0(t);
+                            const uint64_t per1 = Inkling2Model::batch_slot_bytes(c, t, big, bf);
+                            const uint64_t a1 = (n_cards - 1) * std::min<uint64_t>((fr - margin) / per1, rest_lanes);
+                            if (a0 && a0 + a1 >= rest_lanes) { n2 = a0; s2 = t; }
+                        }
+                }
+                if (!got || n2 > n0) { ch = c2; got = g2; n0 = n2; S = s2; }
+                if (n0) break;
+            }
+            if (n0 && !slot_ctx_opt) sub_pick = S;
+            const uint32_t sctx0 = S;
+            if (n0) {
+                if (auto e = cd->model->batch_begin(n0 + 1, sctx0, ch, got); !e.empty()) return "inkling2 " + cd->name + ": " + e;
+                cd->ctx = sctx0; cd->chunk = ch; cd->main_slot = int(n0); cd->main_ctx = got; cd->slots = n0 + 1;
+                cd->live.assign(n0 + 1, {});
+                cd->owner.assign(n0 + 1, nullptr);
+                cd->used_at.assign(n0 + 1, 0);
+                total += n0 + 1;
+                small0 = n0;
+                std::fprintf(stderr, "[inkling2] %s (%s): the MAIN lane x %u positions (requests with \"ie_lane\": \"main\", and any prompt too "
+                                     "long for the others) + %u sub-agent lanes x %u positions (%zu MiB each; keys / values %s, prompt chunk %u, "
+                                     "%.2f GiB on the card, %llu MiB free before the lanes)\n", cd->name.c_str(),
+                             dv.get_info<sycl::info::device::name>().c_str(), got, n0, sctx0,
+                             Inkling2Model::batch_slot_bytes(c, sctx0, ch, bf, got) >> 20, bf ? "bf16" : "fp32", ch,
+                             cd->model->device_bytes() / 1073741824.0, (unsigned long long)(fr >> 20));
+                sv->cards.push_back(std::move(cd));
+                continue;
+            }
+        }
         uint32_t want = asked / n_cards + (k < asked % n_cards ? 1u : 0u);
         if (main_lane) {   // card 0: the main lane; cards 1+: the other asked - 1 lanes, spread
-            const uint32_t rest = asked - 1, others = n_cards - 1;
+            const uint32_t rest = asked - 1 - small0, others = n_cards - 1;
             want = k == 0 ? 1u : rest / others + (k - 1 < rest % others ? 1u : 0u);
             if (dv.has(sycl::aspect::ext_intel_free_memory)) {
                 const uint64_t fr = dv.get_info<sycl::ext::intel::info::device::free_memory>();
                 const uint32_t ch = chunk_set ? chunk : (k == 0 && b.chunk0 > big ? b.chunk0 : big);   // (card 0: the main lane's larger chunk)
                 uint32_t got = 0;                                         // the most positions (1024 steps) that fit `want` lanes
-                const uint32_t top = (k > 0 && slot_ctx_opt) ? std::min(slot_ctx_opt, max_ctx) : max_ctx;   // sub-agents: --slot-ctx
+                const uint32_t top = (k > 0 && slot_ctx_opt) ? std::min(slot_ctx_opt, max_ctx) : (k > 0 && sub_pick ? sub_pick : max_ctx);   // sub-agents: --slot-ctx
                 for (uint32_t t = top & ~1023u; t >= 4096 && !got; t -= 1024)
                     if (uint64_t(want) * Inkling2Model::batch_slot_bytes(c, t, ch, b.model.batch_kv_bf16()) + margin <= fr) got = t;
                 if (got && k > 0 && slot_ctx_opt && got < (top & ~1023u))
@@ -1341,6 +1415,7 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
                          cd->name.c_str(), want, cctx, cper0 >> 20, why.c_str(), fit);
         if (auto e = cd->model->batch_begin(fit, cctx, cd->chunk); !e.empty()) return "inkling2 " + cd->name + ": " + e;
         cd->slots = fit;
+        if (main_lane && k == 0) { cd->main_slot = 0; cd->main_ctx = cctx; }   // (the card's only slot)
         cd->live.assign(fit, {});
         cd->owner.assign(fit, nullptr);
         cd->used_at.assign(fit, 0);
@@ -1354,7 +1429,7 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
     }
     for (auto& cd : sv->cards) cd->th = std::thread([p = cd.get()] { p->loop(); });
     slot_ctx_out = 0;
-    for (const auto& cd : sv->cards) slot_ctx_out = std::max(slot_ctx_out, cd->ctx);   // the main lane's, when there is one
+    for (const auto& cd : sv->cards) slot_ctx_out = std::max({slot_ctx_out, cd->ctx, cd->main_ctx});   // the main lane's, when there is one
     b.serve = std::move(sv);
     return {};
 }
@@ -1563,7 +1638,7 @@ std::string Engine::inkling2_load(const std::string& dir) {
         lane_ctx_ = sctx;                                   // /props slot_ctx: the sub-agents' lanes (Dream sizes sub-agents by it)
         if (b->serve && b->serve->main_lane) {
             uint32_t sub_ctx = 0;
-            for (const auto& cd : b->serve->cards) if (cd->idx != 0) sub_ctx = sub_ctx ? std::min(sub_ctx, cd->ctx) : cd->ctx;
+            for (const auto& cd : b->serve->cards) if (cd->n_small()) sub_ctx = sub_ctx ? std::min(sub_ctx, cd->ctx) : cd->ctx;
             if (sub_ctx) lane_ctx_ = sub_ctx;
         }
         b->ctx = sctx;

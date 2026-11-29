@@ -390,6 +390,11 @@ struct Inkling2Model::Impl {
     std::vector<void*>   batch_allocs;
     size_t               batch_bytes = 0;
     uint32_t             bcap = 0;                              // global rows per slot
+    // 2026-11-29: the LAST slot may hold more global rows than the others (a main conversation's lane beside the
+    // sub-agents' on one card). Every global entry is one buffer of slots * bcap + (bbig - bcap) rows and slot s starts
+    // at s * bcap as before, so the kernels' uniform slot stride is unchanged: the last slot simply runs on to the end.
+    uint32_t             bbig = 0;
+    uint32_t slot_cap(size_t s) const { return bbig > bcap && s + 1 == bslots.size() ? bbig : bcap; }
     uint32_t             bchunk = 64, broll = 64, bcrow = 67;   // the slots' prefill chunk, rewind reach, conv ring rows
     float               *bpart = nullptr, *bfn = nullptr, *bvocab = nullptr;
     // sampling on the card (batch_step_sample): device copies of the rows' parameters / ids, the candidate scratch
@@ -1299,12 +1304,12 @@ static uint64_t i2_batch_part_floats(const Inkling2Config& c, uint32_t slots, ui
     return uint64_t(slots) * c.n_heads * ns * (c.head_dim + 2);
 }
 
-size_t Inkling2Model::batch_slot_bytes(const Inkling2Config& c, uint32_t ctx, uint32_t max_chunk, bool kv_bf16) {
+size_t Inkling2Model::batch_slot_bytes(const Inkling2Config& c, uint32_t ctx, uint32_t max_chunk, bool kv_bf16, uint32_t part_ctx) {
     return state_bytes_for(c, ctx, max_chunk, max_chunk, kv_bf16) + 4 * (uint64_t(c.vocab_unpadded) + c.hidden + 2) +
-           4 * i2_batch_part_floats(c, 1, ctx, 128, Impl::kPartFloats);
+           4 * i2_batch_part_floats(c, 1, std::max(ctx, part_ctx), 128, Impl::kPartFloats);
 }
 
-std::string Inkling2Model::batch_begin(uint32_t slots, uint32_t ctx, uint32_t chunk) {
+std::string Inkling2Model::batch_begin(uint32_t slots, uint32_t ctx, uint32_t chunk, uint32_t big_ctx) {
     if (p_->tp_n > 1) return "batch: not with two cards on one conversation (tp_queue)";
     Impl& m = *p_;
     if (!m.q) return "not loaded";
@@ -1319,6 +1324,8 @@ std::string Inkling2Model::batch_begin(uint32_t slots, uint32_t ctx, uint32_t ch
         const uint64_t KD = uint64_t(c.n_kv_heads) * c.head_dim, H = c.hidden, NC = c.n_calls();
         m.kv16 = m.kv16_batch;                                          // kvdev / the slot offsets below
         m.bcap = ctx;
+        m.bbig = big_ctx > ctx ? big_ctx : 0;
+        const uint64_t more = m.bbig ? uint64_t(m.bbig - ctx) * KD : 0;   // the last slot's extra global rows
         m.bchunk = std::max<uint32_t>(1, std::min(chunk ? chunk : m.max_chunk, m.max_chunk));
         m.broll = m.bchunk;                                             // a slot rewinds within one prefill chunk
         m.bcrow = m.broll + 3;
@@ -1330,8 +1337,8 @@ std::string Inkling2Model::batch_begin(uint32_t slots, uint32_t ctx, uint32_t ch
             const uint64_t kvper = uint64_t(ring ? ring : ctx) * KD, cper = uint64_t(m.bcrow) * KD, hper = uint64_t(m.bcrow) * H;
             I2Entry b;
             b.ring = ring;
-            b.k = m.kvdev(m.batch_allocs, m.batch_bytes, slots * kvper);
-            b.v = m.kvdev(m.batch_allocs, m.batch_bytes, slots * kvper);
+            b.k = m.kvdev(m.batch_allocs, m.batch_bytes, slots * kvper + (ring ? 0 : more));
+            b.v = m.kvdev(m.batch_allocs, m.batch_bytes, slots * kvper + (ring ? 0 : more));
             b.ck = m.dev<float>(m.batch_allocs, m.batch_bytes, slots * cper);
             b.cv = m.dev<float>(m.batch_allocs, m.batch_bytes, slots * cper);
             b.ca = m.dev<float>(m.batch_allocs, m.batch_bytes, slots * hper);
@@ -1349,7 +1356,7 @@ std::string Inkling2Model::batch_begin(uint32_t slots, uint32_t ctx, uint32_t ch
             }
         }
         m.bpart = m.dev<float>(m.batch_allocs, m.batch_bytes,
-                               i2_batch_part_floats(c, slots, ctx, Impl::attn_min_keys(), Impl::kPartFloats));
+                               i2_batch_part_floats(c, slots, std::max(ctx, big_ctx), Impl::attn_min_keys(), Impl::kPartFloats));
         m.bfn = m.dev<float>(m.batch_allocs, m.batch_bytes, uint64_t(slots) * H);
         m.bvocab = m.dev<float>(m.batch_allocs, m.batch_bytes, uint64_t(slots) * c.vocab_unpadded);
         m.brpos = m.dev<int32_t>(m.batch_allocs, m.batch_bytes, slots);
@@ -1421,18 +1428,19 @@ void Inkling2Model::batch_end() {
     m.free_list(m.batch_allocs);
     m.batch_bytes = 0;
     m.bslots.clear(); m.bbase.clear();
-    m.bcap = 0;
+    m.bcap = 0; m.bbig = 0;
     m.bpart = m.bfn = m.bvocab = nullptr;
     m.brpos = m.brslot = nullptr;
 }
 
 uint32_t Inkling2Model::batch_slots() const { return uint32_t(p_->bslots.size()); }
 uint32_t Inkling2Model::batch_ctx() const { return p_->bcap; }
+uint32_t Inkling2Model::batch_slot_ctx(uint32_t slot) const { return p_->slot_cap(slot); }
 
 std::string Inkling2Model::batch_fill_zero_for_benchmark(uint32_t slot, uint32_t n) {
     Impl& m = *p_;
     if (slot >= m.bslots.size()) return "batch: no slot " + std::to_string(slot);
-    if (n >= m.bcap) return "batch: " + std::to_string(n) + " positions do not fit the slots' context";
+    if (n >= m.slot_cap(slot)) return "batch: " + std::to_string(n) + " positions do not fit the slots' context";
     const uint64_t KD = uint64_t(m.c.n_kv_heads) * m.c.head_dim, H = m.c.hidden;
     for (const auto& e : m.bslots[slot].e) {
         const uint64_t rows = e.ring ? e.ring : n;
@@ -1474,12 +1482,12 @@ std::string Inkling2Model::batch_forward(uint32_t slot, const std::vector<int32_
                                          Inkling2Result& out) {
     Impl& m = *p_;
     if (slot >= m.bslots.size()) return "batch: no slot " + std::to_string(slot);
-    if (uint64_t(m.bslots[slot].npos) + ids.size() > m.bcap)
-        return "batch: " + std::to_string(m.bslots[slot].npos + ids.size()) + " positions exceed the slots' context " + std::to_string(m.bcap);
+    if (uint64_t(m.bslots[slot].npos) + ids.size() > m.slot_cap(slot))
+        return "batch: " + std::to_string(m.bslots[slot].npos + ids.size()) + " positions exceed the slot's context " + std::to_string(m.slot_cap(slot));
     // the single state's fields, put back below; the slot's rings are window + chunk rows: its chunks are at most that
     const uint32_t npos0 = m.npos, hw0 = m.hw, cap0 = m.cap, crow0 = m.crow, roll0 = m.rollback;
     std::swap(m.entries, m.bslots[slot].e);
-    m.npos = m.bslots[slot].npos; m.hw = m.bslots[slot].hw; m.cap = m.bcap; m.crow = m.bcrow; m.rollback = m.broll;
+    m.npos = m.bslots[slot].npos; m.hw = m.bslots[slot].hw; m.cap = m.slot_cap(slot); m.crow = m.bcrow; m.rollback = m.broll;
     m.kv16 = m.kv16_batch;
     Inkling2RunOptions o = opt;
     o.chunk = std::min(opt.chunk ? opt.chunk : m.bchunk, m.bchunk);
@@ -1515,7 +1523,7 @@ std::string Inkling2Model::batch_step(const std::vector<uint32_t>& slots, const 
         if (slots[i] >= m.bslots.size()) return "batch: no slot " + std::to_string(slots[i]);
         if (seen[slots[i]]++) return "batch: slot " + std::to_string(slots[i]) + " listed twice";
         if (ids[i] < 0 || uint32_t(ids[i]) >= c.vocab) return "token id out of range: " + std::to_string(ids[i]);
-        if (m.bslots[slots[i]].npos + 1 > m.bcap) return "batch: slot " + std::to_string(slots[i]) + " is full";
+        if (m.bslots[slots[i]].npos + 1 > m.slot_cap(slots[i])) return "batch: slot " + std::to_string(slots[i]) + " is full";
         pos[i] = int32_t(m.bslots[slots[i]].npos);
         sl[i] = int32_t(slots[i]);
     }

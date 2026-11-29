@@ -221,7 +221,8 @@ public:
     // path (not ref_bf16) and ablation groups of at most 4 directions.
     // Allocate the slots' state for up to ctx positions each (replaces an earlier batch). "" on success. chunk: the
     // slots' prefill chunk, which is also how far a slot can rewind (batch_truncate): its rings are window + chunk rows.
-    std::string batch_begin(uint32_t slots, uint32_t ctx, uint32_t chunk = 64);
+    // big_ctx > ctx: the LAST slot holds big_ctx positions (a main conversation's lane beside the others on one card).
+    std::string batch_begin(uint32_t slots, uint32_t ctx, uint32_t chunk = 64, uint32_t big_ctx = 0);
     // Reset slot s and run `ids` through it as forward() would on a fresh state (opt's recorder applies).
     std::string batch_prefill(uint32_t slot, const std::vector<int32_t>& ids, const Inkling2RunOptions& opt, Inkling2Result& out);
     // Append `ids` to slot s (as forward() on its state); out.last_logits = the last position's.
@@ -231,6 +232,7 @@ public:
     uint32_t batch_earliest_restorable(uint32_t slot) const;
     uint32_t batch_slots() const;
     uint32_t batch_ctx() const;
+    uint32_t batch_slot_ctx(uint32_t slot) const;        // positions slot holds (the last slot's may be larger)
     // One token per listed slot (distinct; ids[i] for slots[i]) at that slot's next position, all in one pass.
     // logits: [slots.size()][vocab_unpadded], softcapped.
     std::string batch_step(const std::vector<uint32_t>& slots, const std::vector<int32_t>& ids, std::vector<float>& logits);
@@ -244,7 +246,9 @@ public:
     std::string batch_fill_zero_for_benchmark(uint32_t slot, uint32_t n);
     void     batch_end();                                 // free the slots' state
     // Device bytes one slot needs at ctx positions (its state, partials, logits), rollback = max_chunk.
-    static size_t batch_slot_bytes(const Inkling2Config& c, uint32_t ctx, uint32_t max_chunk, bool kv_bf16 = true);
+    // part_ctx: the largest slot's context on the card when the slots differ (batch_begin's big_ctx): the attention's
+    // partial buffer is sized for it on every slot
+    static size_t batch_slot_bytes(const Inkling2Config& c, uint32_t ctx, uint32_t max_chunk, bool kv_bf16 = true, uint32_t part_ctx = 0);
     const Inkling2Config& config() const;
 
 private:
