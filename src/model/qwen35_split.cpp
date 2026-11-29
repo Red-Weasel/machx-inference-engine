@@ -2488,9 +2488,249 @@ std::string Qwen35SplitModel::forward_stage_verify(uint32_t dev, uint32_t lane, 
     // forward()'s spec head: the rows' final residual (the next round's conditioning), then lm_head over every row
     qh.memcpy(m.d_hid, wh.x, xb);
     rms_norm_f32w(qh, wh.x, output_norm_, wh.x_normed, T, H, cfg_.dense.rms_eps);
+    // 2026-11-28: the head is a verify product too. The scope above ends with the walk, so the round's head (T rows over
+    // the whole vocabulary) took the prefill route: a K-quant head was expanded to F16 every round (~20 ms of a 54 ms
+    // round; the lanes' drafts gained nothing on Q6_K / Q5_K / Q4_K files), a Q8_0 head went through the matmul.
+    LaneVerifyScope head_scope;
     sgemv(hd, wh.x_normed, output_, m.d_all, H, cfg_.dense.vocab, T).wait();
     m.base = pos0; m.rows = T;
     m.have_h = false;   // (until lane_round_keep says which row is the lane's)
+    return {};
+}
+
+
+// ===========================================================================
+// 2026-11-28: several lanes' draft rounds in one step (the header's note). card_layers' verify walk with the rows of G
+// lanes side by side: the stateless launches (norms, every weight product, the element-wise ops) run once over all R
+// rows; the stateful ones run per lane on its T[g] rows at off[g] with the lane's own state.
+// ===========================================================================
+void Qwen35SplitModel::card_layers_rounds(uint32_t dev, uint32_t G, const uint32_t* T, const uint32_t* off, const uint32_t* pos0,
+                                          KvCache* const* kv, DeltaNetState* const* dn, Qwen35SpecCheckpoint* const* ck) {
+    const Qwen35Config& C = wcfg();
+    const DenseConfig& dc = C.dense;
+    const uint32_t H = dc.hidden, HD = dc.head_dim, N_q = dc.n_q_heads * HD, N_qg = N_q * 2u, N_kv = dc.n_kv_heads * HD,
+                   F = dc.ffn, rope_n = dc.rope_dim, n_layers = C.n_transformer_layers(), nkv = dc.n_kv_heads;
+    const float eps = dc.rms_eps;
+    Workspace& w = ws_[dev];
+    auto& q = fleet_->dev(dev).queue();
+    const uint32_t R = off[G - 1] + T[G - 1];
+    static const bool dec_vec = [] { const char* e = std::getenv("IE_Q35_FA2_VEC"); return !e || std::atoi(e) != 0; }();
+    // each lane's rows-attention plan (forward_stage_verify's, on the lane's own table and partials slice)
+    FaDecodeRowsPlan plan[kMaxRows];
+    bool planned[kMaxRows] = {};
+    float* vpart = dev < rows_partials_.size() ? rows_partials_[dev] : nullptr;
+    for (uint32_t g = 0; g < G; ++g) {
+        if (!(vpart && spec_rows_on() && T[g] >= 2 && T[g] <= kFaDecodeRowsMax && kv[g]->ready() && w.attn_partials &&
+              dev < round_tables_.size() && g < round_tables_[dev].size() && round_tables_[dev][g])) continue;
+        const uint32_t max_ctx = kv[g]->config().max_ctx;
+        FaDecodeRow rows[kFaDecodeRowsMax];
+        for (uint32_t i = 0; i < T[g]; ++i) {
+            rows[i].k_base = kv[g]->k_ptr();
+            rows[i].v_base = kv[g]->v_ptr();
+            rows[i].layer_stride = uint64_t(nkv) * max_ctx * HD;
+            rows[i].start_pos = pos0[g] + i;
+            rows[i].max_ctx = max_ctx;
+            rows[i].kind = q35::xmx_decode(pos0[g] + i, max_ctx) ? FaDecodeKind::kXmx : dec_vec ? FaDecodeKind::kVec : FaDecodeKind::kAuto;
+        }
+        planned[g] = fa2_decode_rows_plan(q, rows, T[g], dc.n_q_heads, dc.n_kv_heads, HD, rows_partials_floats_,
+                                          round_tables_[dev][g], plan[g]);
+    }
+
+    for (uint32_t L = 0; L < n_layers; ++L) {
+        if (!on_dev(L, dev)) continue;
+        const LayerW& w_l = lay(dev, L);
+        rms_norm_f32w(q, w.x, w_l.attn_norm, w.x_normed, R, H, eps);
+        if (w_l.is_linear) {
+            const uint32_t SKH = C.ssm_n_k_heads, SVH = C.ssm_n_v_heads, SHD = C.ssm_state, SI = C.ssm_inner;
+            const uint32_t conv_ch = SI + 2u * SKH * SHD, kw = SKH * SHD, rep = SVH / SKH;
+            const float qscale = 1.0f / sycl::sqrt(float(SHD));
+            sgemv(dev, w.x_normed, w_l.attn_qkv, w.dn_qkv, H, conv_ch, R);
+            for (uint32_t g = 0; g < G; ++g) {   // the lane's conv over its rows, its per-row conv states into its checkpoint
+                sycl::half* conv_state = dn[g]->conv_state_ptr() + uint64_t(dn_local_[L]) * dn[g]->conv_elems_per_layer();
+                const sycl::half* xin = w.dn_qkv + uint64_t(off[g]) * conv_ch;
+                if (ck[g]) {
+                    const Qwen35SpecCheckpoint& c = *ck[g];
+                    const uint64_t ce = dn[g]->conv_elems_per_layer();
+                    const uint32_t km1 = C.ssm_conv_kernel - 1, ch = conv_ch, Tg = T[g];
+                    const sycl::half* pst = conv_state;
+                    sycl::half* ck_base = c.ckpt_conv + uint64_t(dn_local_[L]) * ce;
+                    const uint64_t ck_step = uint64_t(c.n_lin) * ce;
+                    q.submit([&](sycl::handler& h) {
+                        h.parallel_for(sycl::range<3>(Tg, km1, ch), [=](sycl::id<3> id) {
+                            const uint32_t s = uint32_t(id[0]), p = uint32_t(id[1]), cc = uint32_t(id[2]);
+                            const int32_t i = int32_t(s) - int32_t(km1 - 1) + int32_t(p);
+                            const sycl::half v = (i >= 0) ? xin[uint64_t(i) * ch + cc] : pst[uint64_t(uint32_t(i + int32_t(km1))) * ch + cc];
+                            ck_base[uint64_t(s) * ck_step + uint64_t(p) * ch + cc] = v;
+                        });
+                    });
+                }
+                depthwise_conv1d_causal(q, xin, w_l.ssm_conv1d_fp16, conv_state, w.dn_conv + uint64_t(off[g]) * conv_ch, T[g], conv_ch,
+                                        C.ssm_conv_kernel);
+            }
+            cast_qkv_split_fp16_to_fp32(q, w.dn_conv, w.dn_qpre, w.dn_kpre, w.dn_vpre, R, kw, SI);
+            l2_norm_scale(q, w.dn_qpre, w.dn_qpre, R * SKH, SHD, qscale, 1e-6f);
+            l2_norm_scale(q, w.dn_kpre, w.dn_kpre, R * SKH, SHD, 1.0f, 1e-6f);
+            repeat_interleave_heads(q, w.dn_qpre, w.dn_qrep, R, SKH, SHD, rep);
+            repeat_interleave_heads(q, w.dn_kpre, w.dn_krep, R, SKH, SHD, rep);
+            const uint32_t SVHp = ((SVH + 63u) / 64u) * 64u;
+            if (w_l.ssm_alpha.dt == DType::kF16 && w_l.ssm_beta.dt == DType::kF16)
+                gemv_fp16_rows_dual(q, w.x_normed, H, static_cast<const sycl::half*>(w_l.ssm_alpha.p), w.dn_alpha64,
+                                    static_cast<const sycl::half*>(w_l.ssm_beta.p), w.dn_beta64, SVHp, H, SVHp, R);
+            else
+                for (uint32_t t = 0; t < R; ++t) {
+                    dense::gemv_q_T(q, w.x_normed + uint64_t(t) * H, w_l.ssm_alpha, w.dn_alpha64 + uint64_t(t) * SVHp, H, SVHp, 1);
+                    dense::gemv_q_T(q, w.x_normed + uint64_t(t) * H, w_l.ssm_beta,  w.dn_beta64  + uint64_t(t) * SVHp, H, SVHp, 1);
+                }
+            extract_cols(q, w.dn_alpha64, w.dn_alpha_h, R, SVH, SVHp);
+            extract_cols(q, w.dn_beta64,  w.dn_beta_h,  R, SVH, SVHp);
+            compute_g_beta_h16(q, w.dn_alpha_h, w.dn_beta_h, w_l.ssm_a, w_l.ssm_dt_bias, w.dn_g, w.dn_beta, R, SVH);
+            for (uint32_t g = 0; g < G; ++g) {   // the lane's scan over its rows, its per-row states into its checkpoint
+                float* state_layer = dn[g]->state_ptr() + uint64_t(dn_local_[L]) * dn[g]->state_elems_per_layer();
+                const uint64_t o = off[g];
+                const float* qr = w.dn_qrep + o * SVH * SHD; const float* kr = w.dn_krep + o * SVH * SHD;
+                const float* vp = w.dn_vpre + o * SI; const float* gg = w.dn_g + o * SVH; const float* bb = w.dn_beta + o * SVH;
+                float* out = w.dn_out + o * SVH * SHD;
+                if (ck[g]) {
+                    const uint64_t se = dn[g]->state_elems_per_layer();
+                    deltanet_recurrence_ckpt(q, qr, kr, vp, gg, bb, state_layer, out, ck[g]->ckpt_state + uint64_t(dn_local_[L]) * se,
+                                             uint64_t(ck[g]->n_lin) * se, T[g], SVH, SHD, SHD);
+                } else
+                    deltanet_recurrence(q, qr, kr, vp, gg, bb, state_layer, out, /*B=*/1, T[g], SVH, SHD, SHD);
+            }
+            sgemv(dev, w.x_normed, w_l.attn_gate, w.dn_z, H, SI, R);
+            gated_rms_norm(q, w.dn_out, w.dn_z, w_l.ssm_norm_fp16, w.dn_qkv, R * SVH, SHD, eps);
+            sgemv(dev, w.dn_qkv, w_l.ssm_out, w.attn_block, SI, H, R);
+        } else {
+            sgemv(dev, w.x_normed, w_l.attn_q, w.qg, H, N_qg, R);
+            split_q_gate_per_head(q, w.qg, w.q, w.gate, R, dc.n_q_heads, HD);
+            sgemv(dev, w.x_normed, w_l.attn_k, w.k, H, N_kv, R);
+            sgemv(dev, w.x_normed, w_l.attn_v, w.v, H, N_kv, R);
+            rms_norm_f32w(q, w.q, w_l.attn_q_norm, w.q, R * dc.n_q_heads, HD, eps);
+            rms_norm_f32w(q, w.k, w_l.attn_k_norm, w.k, R * dc.n_kv_heads, HD, eps);
+            rope_partial(q, w.q, w.positions, w.q, R, dc.n_q_heads, HD, rope_n, dc.rope_theta);
+            rope_partial(q, w.k, w.positions, w.k, R, dc.n_kv_heads, HD, rope_n, dc.rope_theta);
+            const uint32_t li = kv_local_[L];
+            for (uint32_t g = 0; g < G; ++g) {
+                KvCache& kvc = *kv[g];
+                const uint32_t max_ctx = kvc.config().max_ctx, Tg = T[g], sp = pos0[g];
+                const uint64_t per_layer_kv = uint64_t(nkv) * max_ctx * HD;
+                sycl::half* kc = kvc.k_ptr() + per_layer_kv * li;
+                sycl::half* vc = kvc.v_ptr() + per_layer_kv * li;
+                const sycl::half* q_in = w.q + uint64_t(off[g]) * N_q;
+                const sycl::half* k_in = w.k + uint64_t(off[g]) * N_kv;
+                const sycl::half* v_in = w.v + uint64_t(off[g]) * N_kv;
+                sycl::half* y = w.attn_out + uint64_t(off[g]) * N_q;
+                if (planned[g]) {
+                    ie::ps(q, "q27_verify_rows_append", [&](sycl::handler& h) {
+                        h.parallel_for(sycl::range<1>(uint64_t(Tg) * nkv * HD), [=](sycl::id<1> id) {
+                            const uint64_t idx = id[0];
+                            const uint32_t d = uint32_t(idx % HD), kvh = uint32_t((idx / HD) % nkv), t = uint32_t(idx / (uint64_t(nkv) * HD));
+                            const uint64_t o = (uint64_t(kvh) * max_ctx + (sp + t)) * HD + d;
+                            kc[o] = k_in[idx];
+                            vc[o] = v_in[idx];
+                        });
+                    });
+                    full_attention_fa2_decode_rows_shared(q, plan[g], q_in, k_in, v_in, y, vpart + uint64_t(off[g]) * rows_partials_floats_,
+                                                          li, sp + Tg);
+                } else
+                    for (uint32_t t = 0; t < Tg; ++t) {
+                        if (q35::xmx_decode(sp + t, max_ctx))
+                            full_attention_fa2_decode_xmx(q, q_in + uint64_t(t) * N_q, k_in + uint64_t(t) * N_kv, v_in + uint64_t(t) * N_kv, kc, vc,
+                                                          y + uint64_t(t) * N_q, w.attn_partials, sp + t, dc.n_q_heads, dc.n_kv_heads, HD, max_ctx);
+                        else if (dec_vec)
+                            full_attention_fa2_decode_vec(q, q_in + uint64_t(t) * N_q, k_in + uint64_t(t) * N_kv, v_in + uint64_t(t) * N_kv, kc, vc,
+                                                          y + uint64_t(t) * N_q, w.attn_partials, sp + t, dc.n_q_heads, dc.n_kv_heads, HD, max_ctx);
+                        else
+                            full_attention_fa2_decode(q, q_in + uint64_t(t) * N_q, k_in + uint64_t(t) * N_kv, v_in + uint64_t(t) * N_kv, kc, vc,
+                                                      y + uint64_t(t) * N_q, w.attn_partials, sp + t, dc.n_q_heads, dc.n_kv_heads, HD, max_ctx);
+                    }
+                if (kvc.is_int8()) kvc.quantize_to_int8(q, li, sp, Tg);
+                kvc.set_length(li, sp + Tg);
+            }
+            sigmoid_gate(q, w.attn_out, w.gate, w.attn_out, uint64_t(R) * N_q);
+            sgemv(dev, w.attn_out, w_l.attn_output, w.attn_block, N_q, H, R);
+        }
+        tp_ar(dev, w.attn_block, uint64_t(R) * H);
+        residual_add_rms_norm_fused(q, w.x, w.attn_block, w_l.post_attn_norm, w.x_normed, R, H, eps);
+        sgemv(dev, w.x_normed, w_l.ffn_gate, w.ffn_gate, H, F, R);
+        sgemv(dev, w.x_normed, w_l.ffn_up,   w.ffn_up,   H, F, R);
+        swiglu(q, w.ffn_gate, w.ffn_up, w.ffn_h, uint64_t(R) * F);
+        sgemv(dev, w.ffn_h, w_l.ffn_down, w.attn_block, F, H, R);
+        tp_ar(dev, w.attn_block, uint64_t(R) * H);
+        residual_add(q, w.x, w.attn_block, w.x, uint64_t(R) * H);
+    }
+}
+
+std::string Qwen35SplitModel::forward_stage_verify_rows(uint32_t dev, std::span<const uint32_t> lanes, const int32_t* ids,
+                                                        const uint32_t* T, const uint32_t* pos0) {
+    const uint32_t G = uint32_t(lanes.size());
+    if (!lmtp_V_) return "forward_stage_verify_rows: no MTP rounds on the lanes (init_lane_mtp)";
+    if (n_stages() != 1 || dev != 0) return "forward_stage_verify_rows: rounds share a step on one stage only";
+    if (G < 2 || G > kMaxRows || !rows_logits_) return "forward_stage_verify_rows: " + std::to_string(G) + " lanes";
+    if (vision_active()) return "forward_stage_verify_rows: the --parallel 1 image staging is set while the lanes run";
+    uint32_t off[kMaxRows], R = 0;
+    int32_t pos[kMaxRows];
+    for (uint32_t g = 0; g < G; ++g) {
+        const uint32_t lane = lanes[g];
+        if (lane >= lmtp_.size() || lane >= n_lanes()) return "forward_stage_verify_rows: no lane " + std::to_string(lane);
+        for (uint32_t j = 0; j < g; ++j) if (lanes[j] == lane) return "forward_stage_verify_rows: lane " + std::to_string(lane) + " twice";
+        if (T[g] < 2 || T[g] > lmtp_V_) return "forward_stage_verify_rows: " + std::to_string(T[g]) + " rows on lane " + std::to_string(lane);
+        if (pos0[g] == 0 || uint64_t(pos0[g]) + T[g] > lane_ctx(lane))
+            return "forward_stage_verify_rows: rows [" + std::to_string(pos0[g]) + ", " + std::to_string(pos0[g] + T[g]) + ") on lane " +
+                   std::to_string(lane);
+        if (R + T[g] > kMaxRows) return "forward_stage_verify_rows: more than " + std::to_string(kMaxRows) + " rows";
+        const VisStage* lv = lane_vision_active(lane) ? &lane_vis_[lane] : nullptr;
+        if (lv && pos0[g] < lv->n) return "forward_stage_verify_rows: lane " + std::to_string(lane) + " is inside its image prompt";
+        off[g] = R;
+        for (uint32_t t = 0; t < T[g]; ++t) pos[R + t] = int32_t(pos0[g] + t) + (lv ? lv->delta : 0);
+        R += T[g];
+    }
+    const uint32_t nd = tp_ ? 2u : 1u;
+    if (round_tables_.size() != n_dev_) round_tables_.assign(n_dev_, {});
+    for (uint32_t d = 0; d < nd; ++d) {
+        if (auto m = ensure_ws(d, R); !m.empty()) return m;
+        while (round_tables_[d].size() < G) {   // (a group's lane slots, allocated at the first group that large)
+            void* t = fleet_->dev(d).malloc(kFaDecodeRowsTableBytes);
+            if (!t) return "forward_stage_verify_rows: plan table alloc failed on card " + std::to_string(d);
+            owned_[d].push_back(t);
+            round_tables_[d].push_back(t);
+        }
+        fleet_->dev(d).h2d(ws_[d].positions, pos, R * sizeof(int32_t));
+    }
+    const uint32_t H = cfg_.dense.hidden, V = cfg_.dense.vocab;
+    if (auto m = embed_rows(ids, R); !m.empty()) return m;
+    if (tp_) tp_bcast_x(R);
+    const std::function<std::string(uint32_t)> walk = [&](uint32_t d) -> std::string {
+        KvCache* kv[kMaxRows]; DeltaNetState* dn[kMaxRows]; Qwen35SpecCheckpoint* ck[kMaxRows];
+        for (uint32_t g = 0; g < G; ++g) {
+            LaneMtp& m = lmtp_[lanes[g]];
+            kv[g] = &lane_kv(lanes[g], d); dn[g] = &lane_dn(lanes[g], d);
+            ck[g] = dn[g]->ready() ? &m.ck[d] : nullptr;
+            for (uint32_t l = 0; l < uint32_t(m.kvsnap[d].size()); ++l) m.kvsnap[d][l] = kv[g]->length(l);
+        }
+        LaneVerifyScope verify_scope;   // (each card's thread sets its own)
+        card_layers_rounds(d, G, T, off, pos0, kv, dn, ck);
+        return {};
+    };
+    if (tp_) { if (auto e = tp_each(walk); !e.empty()) return "tensor parallel: " + e; }
+    else if (auto e = walk(0); !e.empty()) return e;
+    // the head over every row, then each lane's rows to its own round buffers (forward_stage_verify's)
+    const uint32_t hd = plan_.head_dev; Workspace& wh = ws_[hd]; auto& qh = fleet_->dev(hd).queue();
+    for (uint32_t g = 0; g < G; ++g)
+        qh.memcpy(lmtp_[lanes[g]].d_hid, wh.x + uint64_t(off[g]) * H, uint64_t(T[g]) * H * sizeof(sycl::half));
+    rms_norm_f32w(qh, wh.x, output_norm_, wh.x_normed, R, H, cfg_.dense.rms_eps);
+    {
+        LaneVerifyScope head_scope;
+        sgemv(hd, wh.x_normed, output_, rows_logits_, H, V, R);
+    }
+    sycl::event e;
+    for (uint32_t g = 0; g < G; ++g) {
+        LaneMtp& m = lmtp_[lanes[g]];
+        e = qh.memcpy(m.d_all, rows_logits_ + uint64_t(off[g]) * V, uint64_t(T[g]) * V * sizeof(sycl::half));
+        m.base = pos0[g]; m.rows = T[g];
+        m.have_h = false;
+    }
+    e.wait();
     return {};
 }
 

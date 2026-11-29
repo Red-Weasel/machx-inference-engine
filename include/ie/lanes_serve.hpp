@@ -368,7 +368,8 @@ public:
     std::string start(LanesModel::DoneFn done, LanesModel::RowsDoneFn rows_done = {});
     bool        rows_mode() const { return rows_on_; }
     std::vector<uint64_t> group_sizes() const { return pipe_.group_sizes(); }
-    std::string submit(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool front = false);   // (front: P4 B39 (5))
+    std::string submit(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool front = false, bool round = false);   // (front: P4 B39 (5); round: Glm5LanePipe::submit)
+    void        set_round_rows(uint32_t rows) { pipe_.set_round_rows(rows); }   // (2026-11-28: Glm5LanePipe::set_round_rows)
     // P4 B34: the pipe's idle hook for every start / resume from now on; the lookahead submit
     void        set_idle(Glm5LanePipe::IdleFn idle) { idle_ = std::move(idle); }
     std::string submit_ahead(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool& taken) {

@@ -284,6 +284,13 @@ public:
     // out = the V - 1 drafts, or empty when the lane has no hidden for position pos - 1 (a restore, a reset, the lane
     // never stepped since): the caller takes a plain step, which leaves one.
     std::string lane_draft(uint32_t lane, int32_t next, uint32_t pos, const SpecDraftSampling& ds, std::vector<int32_t>& out);
+    // 2026-11-28: the draft rounds of SEVERAL lanes in one step (one stage only: tensor parallel, or one card). Lane
+    // lanes[g] runs T[g] rows at pos0[g]; ids = the lanes' rows one after the other. Every weight is read once for all
+    // the rows; a lane's stateful parts (the DeltaNet conv and scan with their checkpoints, the KV append and the
+    // attention) run on its own rows with the launches forward_stage_verify makes, so a lane's rows are what its own
+    // round alone gives. Each lane is left as after forward_stage_verify (lane_round_logits / lane_round_keep).
+    std::string forward_stage_verify_rows(uint32_t dev, std::span<const uint32_t> lanes, const int32_t* ids, const uint32_t* T,
+                                          const uint32_t* pos0);
     std::string forward_stage_verify(uint32_t dev, uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0,
                                      sycl::half* x_host);
     const sycl::half* lane_round_logits(uint32_t lane) const noexcept { return lane < lmtp_.size() ? lmtp_[lane].d_all : nullptr; }
@@ -495,6 +502,8 @@ private:
     static bool attn_gemm_on();                       // P4 B48: on; IE_QWEN35_ATTN_GEMM=0 off
     static bool s8_prefill_on();                      // P4 B48: on; IE_QWEN35_S8_PREFILL=0 off
     static bool dn_scan_on();                         // P4 B48: on; IE_QWEN35_DN_SCAN=0 off
+    void card_layers_rounds(uint32_t dev, uint32_t G, const uint32_t* T, const uint32_t* off, const uint32_t* pos0,
+                            KvCache* const* kv, DeltaNetState* const* dn, Qwen35SpecCheckpoint* const* ck);
     static bool spec_rows_on();                       // P4 B48: on; IE_QWEN35_SPEC_ROWS=0 off
     static constexpr uint32_t kAttnGemmMinT = 32;     // chunks below this keep the streaming kernels
     void free_all();
@@ -513,6 +522,7 @@ private:
     // them, owned_)
     std::vector<float*> rows_partials_;
     std::vector<void*>  rows_table_;
+    std::vector<std::vector<void*>> round_tables_;   // [dev][lane slot in a rounds group] attention plan tables (2026-11-28)
     uint64_t            rows_partials_floats_ = 0;
     // P4 B48: spec_step's state.
     struct SpecStep {

@@ -82,14 +82,14 @@ std::string CardPipe::launch() {
                             [rd](std::span<const uint32_t> lanes) { (*rd)(lanes); }, max_group_, group_cap_, idle_);
 }
 
-std::string CardPipe::submit(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool front) {
+std::string CardPipe::submit(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool front, bool round) {
     // A fresh claim (the serve protocol submits one only for a lane it prepared in a turn: reset, restored or prefilled
     // there) at a position serial work moved syncs the pipe's record of it first, and a refused sync refuses the submit: a
     // lane with a step in flight, or one whose last step failed part-way and was not reset since (reset_lane). A callback's
     // resubmit is at the position the pipe committed, so it skips the sync and meets the pipe's own checks unchanged.
     if (pos0 != 0 && pipe_.lane_pos(lane) != pos0)
         if (auto e = pipe_.set_lane_pos(lane, pos0); !e.empty()) return "card pipe: position sync refused: " + e;
-    return pipe_.submit(lane, ids, T, pos0, front);
+    return pipe_.submit(lane, ids, T, pos0, front, round);
 }
 
 std::string CardPipe::reset_lane(uint32_t lane) { return pipe_.reset_lane(lane); }

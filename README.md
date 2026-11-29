@@ -78,6 +78,7 @@ Dream looks for the engine at `~/machx-inference-engine`; clone both repositorie
 
 **Latest**
 
+- **v0.2.51, November 28 — Qwen3.8-27B: drafts now pay on the K-quant files, and two requests share each draft round:** with `--spec`, one request on a Q6_K / Q5_K / Q4_K file runs at [50 / 50 / 58 tok/s](#new-in-v0251) (36 / 36 / 39 in v0.2.50, where the drafts gained nothing over plain decoding), and two requests at once run 52 → 63 tok/s on Q8_0 and 60 → 73 on Q6_K, with identical replies.
 - **v0.2.50, November 28 — Qwen3.8-27B: five lanes, faster pairs, and Unsloth's mixed quants at full speed with several requests:** the draft head keeps only the embedding rows it can use, so [a fifth request lane fits](#new-in-v0250) (five at once 102.5 tok/s together); two requests at once run 41 → 52 tok/s in the both-cards mode; and a file with a few IQ4 tensors (Unsloth's UD-Q5_K_XL) no longer drops to 33.6 tok/s total as soon as two requests overlap (now 63 / 102 / 104 at 2 / 4 / 8).
 - **v0.2.49, November 28 — Qwen3.8-27B: four request lanes where three fit, 88 tok/s together:** in the both-cards mode the output head moves to card 1 and the draft head stops holding [1.5 GiB of VRAM it never read](#new-in-v0249), so the cards' free memory is even and one more lane fits: eight requests at once finish at 88.6 tok/s together (60.0 in v0.2.48). The layer split gains too (four at once 40.3 → 61.3 tok/s).
 - **v0.2.48, November 28 — Qwen3.8-27B on both cards at once: 46 tok/s where it was 31:** with `IE_QWEN35_TP=1` [both cards work on every layer](#new-in-v0248) instead of taking turns, so a Q8_0 reply with `--spec` runs at 46.2 tok/s greedy (30.8 in the layer split) and 35–39 at temperature 0.7 (23.3). Reading a new prompt is slower in this mode (1,504 against 2,467 tok/s), so it is opt-in. Also: a request lane that does not fit in free VRAM is no longer created (eight requests at once finish at 60 tok/s together instead of stalling the cards), a memory-corruption fix for the layer split with `--spec` and several lanes, a VRAM floor for DeepSeek-V4.1, and a confidence-gated depth for variable-loop Inkling models.
@@ -271,6 +272,38 @@ v0.2.6, `ie serve` picks its own number of request lanes and serves a lead with 
 class ([New in v0.2.6](#new-in-v026)).
 
 <sub>Logos are trademarks of their owners and identify the models only; they imply no endorsement.</sub>
+
+---
+
+<a id="new-in-v0251"></a>
+## 🆕 New in v0.2.51
+
+### Qwen3.8-27B with `--spec`: the K-quant files get their drafts' speed
+
+A draft round checks the draft head's two guesses and the next token in one step of three rows. On a Q6_K, Q5_K or Q4_K file that step cost almost twice a plain step, so the drafts gained nothing. The layers were not the cost: the round's output-head product (three rows over the 248,320-token vocabulary) was taking the prompt-reading route, which expands a K-quant head to F16 every round. It now runs through the same few-row kernel as the rest of the round.
+
+One request alone, 2 × Arc Pro B70, November 28, `IE_QWEN35_TP=1 --gpus 2 --ctx 222222 --parallel 8 --slot-ctx 60000`, greedy, the same prompt:
+
+| File | Plain | `--spec`, v0.2.50 | `--spec`, v0.2.51 | A round |
+|---|---|---|---|---|
+| Q8_0 | 27.7 tok/s | 41.7 | 41.1 | 45.8 → 45.0 ms |
+| Q6_K | 34.5 | 35.7 | **50.2** | 53.6 → 38.0 ms |
+| Q5_K | 37.1 | 35.7 | **50.5** | 51.2 → 36.0 ms |
+| Q4_K | 40.4 | 39.3 | **57.6** | 49.2 → 33.6 ms |
+
+### Two requests share each draft round
+
+On one stage (the both-cards mode, or one card) two lanes' draft rounds used to take turns, or fall back to a plain two-row step. Now the two rounds run as one step: every weight is read once for both lanes' rows, and each lane's own state (the recurrent layers' scan and checkpoints, its attention cache) is advanced on its own rows by the same kernel calls a round alone makes.
+
+| Two requests at once, tok/s together | v0.2.50 | v0.2.51 |
+|---|---|---|
+| Q8_0, both cards | 51.6 | **63.0** |
+| Q6_K, both cards | 60.3 | **72.7** |
+| Q4_K, one card (`--gpus 1 --ctx 32768 --parallel 4`) | 49.8 | **57.8** |
+
+- **Same replies:** with the shared rounds off (`IE_QWEN35_ROUND_GROUPS=0`) and on, the reply texts are identical at 1 to 5 requests at once on Q8_0 and Q6_K, and at 1 to 3 on one card. The 45-question quiz gives 45 of 45.
+- **Two lanes, not more:** three, four and five lanes in shared rounds measured slower than the plain shared steps they use today (Q8_0: 68 / 69 / 69 against 72 / 89 / 104 tok/s together), so from three requests up nothing changes. `IE_QWEN35_ROUND_LANES` sets the limit.
+- **The table now**, tok/s together at 1 / 2 / 3 / 4 / 5 requests: Q8_0 43.9 / 63.0 / 72.1 / 88.6 / 104.0; Q6_K 49.8 / 72.7 / 82.4 / 99.6 / 114.4.
 
 ---
 

@@ -5586,10 +5586,11 @@ public:
         ds.temperature = sp.temperature; ds.top_k = sp.top_k; ds.top_p = sp.top_p; ds.min_p = sp.min_p; ds.seed = seed;
         return m_.lane_draft(lane, next, pos, ds, out);
     }
+    void set_round_rows(uint32_t rows) { pipe_.set_round_rows(rows); }   // (2026-11-28: rounds of several lanes in one step)
     std::string pipe_submit_draft(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0) override {
         if (!draft_V_ || lane >= round_.size()) return "MTP rounds are off";
         { std::lock_guard<std::mutex> g(round_mu_); round_[lane] = {T, pos0}; }
-        std::string e = pipe_.submit(lane, ids, T, pos0);
+        std::string e = pipe_.submit(lane, ids, T, pos0, /*front=*/false, /*round=*/true);
         if (!e.empty()) forget_round(lane);
         return e;
     }
@@ -5668,6 +5669,27 @@ private:
         if (G > Qwen35SplitModel::kMaxRows) return "stage_rows: " + std::to_string(G) + " rows";
         uint32_t lanes[Qwen35SplitModel::kMaxRows], pos[Qwen35SplitModel::kMaxRows];
         int32_t ids[Qwen35SplitModel::kMaxRows];
+        if (steps[0].T >= 2) {   // 2026-11-28: a group of draft ROUNDS (the pipe groups rounds only with rounds; one stage)
+            uint32_t Ts[Qwen35SplitModel::kMaxRows], R = 0;
+            for (uint32_t g = 0; g < G; ++g) {
+                if (steps[g].T < 2 || R + steps[g].T > Qwen35SplitModel::kMaxRows) return "stage_rows: a rounds group of " + std::to_string(G) + " lanes does not fit";
+                lanes[g] = steps[g].lane; pos[g] = steps[g].pos0; Ts[g] = steps[g].T;
+                for (uint32_t t = 0; t < steps[g].T; ++t) ids[R + t] = steps[g].ids[t];
+                R += steps[g].T;
+            }
+            {
+                std::lock_guard<std::mutex> g2(round_mu_);
+                for (uint32_t g = 0; g < G; ++g) if (lanes[g] < round_.size()) round_[lanes[g]] = {0u, 0u};
+            }
+            std::string e;
+            try { e = m_.forward_stage_verify_rows(s, std::span<const uint32_t>(lanes, G), ids, Ts, pos); }
+            catch (const std::exception& x) { e = x.what(); }
+            if (!e.empty()) {
+                for (uint32_t d = 0; d < m_.n_devices(); ++d) { try { m_.fleet()->dev(d).queue().wait(); } catch (...) {} }
+                for (uint32_t g = 0; g < G; ++g) m_.lane_mtp_forget(lanes[g]);
+            }
+            return e;
+        }
         for (uint32_t r = 0; r < G; ++r) { lanes[r] = steps[r].lane; ids[r] = steps[r].ids[0]; pos[r] = steps[r].pos0; }
         std::string e;
         try { e = m_.forward_stage_rows(s, std::span<const uint32_t>(lanes, G), ids, pos, reinterpret_cast<sycl::half*>(gwide)); }
@@ -5815,6 +5837,17 @@ std::string Engine::q27_lanes_init() {
             // stage; tensor parallel is one stage, where two lanes in rounds took turns: 41.2 tok/s together against 51.5
             // in a rows group, the owner's launch, Q8_0)
             so.draft_max = std::min(m.n_stages(), m.n_lanes());
+            // 2026-11-28: on ONE stage (tensor parallel, one card) the rounds of several lanes share a step -- every weight
+            // read once for all their rows (Glm5LanePipe::set_round_rows, forward_stage_verify_rows) -- so more lanes may
+            // draft at once: as many as fit the 16-row step, at most IE_QWEN35_ROUND_LANES (default 2: measured below).
+            // IE_QWEN35_ROUND_GROUPS=0 = each round alone, as before.
+            uint32_t round_lanes = 1;
+            if (m.n_stages() == 1 && ![] { const char* v = std::getenv("IE_QWEN35_ROUND_GROUPS"); return v && *v == '0'; }()) {
+                round_lanes = 2;
+                if (const char* v = std::getenv("IE_QWEN35_ROUND_LANES")) round_lanes = uint32_t(std::clamp(std::atoi(v), 1, 16));
+                round_lanes = std::min({round_lanes, Qwen35SplitModel::kMaxRows / rows, m.n_lanes()});
+                if (round_lanes >= 2) { lm->set_round_rows(Qwen35SplitModel::kMaxRows); so.draft_max = round_lanes; }
+            }
             if (const char* v = std::getenv("IE_QWEN35_LANES_MTP_MAX"))
                 so.draft_max = uint32_t(std::clamp(std::atoi(v), 1, int(m.n_lanes())));
             std::string per_card;

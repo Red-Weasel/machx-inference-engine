@@ -127,7 +127,12 @@ public:
     RegroupStats regroup_stats() const;
     // front (P4 B39 (5)): the step goes to the FRONT of stage 0's queue instead of its back -- the owner's bounded priority (a
     // prompt's small tail piece ahead of other lanes' pieces); the claim rules are the same
-    std::string submit(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool front = false);
+    // round (2026-11-28, set_round_rows): the step is a draft ROUND of the lane (T >= 2 rows at its position). With a rows
+    // budget set and ONE stage, rounds of different lanes waiting at stage 0 form one group (their rows' sum <= the budget)
+    // and run through rows_stage like a decode group, each step with its own T; a round alone runs through stage as before.
+    std::string submit(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool front = false, bool round = false);
+    // Rows mode, one stage: rounds may share a step up to `rows` rows in all (0 = each round alone, the default). Any time.
+    void set_round_rows(uint32_t rows);
     // P4 B34 (see the header): taken = queued; "" and not taken = not now; an error = a request no lane state allows
     std::string submit_ahead(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool& taken);
     std::string stop();
@@ -161,6 +166,7 @@ private:
         std::vector<int32_t> ids;
         std::vector<float> wide;
         uint32_t T[2] = {0, 0}, pos0[2] = {0, 0}, n_pos = 0;
+        bool rnd[2] = {false, false};   // (2026-11-28) the slot's step is a draft round
         uint32_t nfl = 0;      // claims: steps in flight, one in its callback included (0..2; 2 = a lookahead)
         uint32_t cur = 0;      // the slot of the older step in flight
         bool at0 = false;      // P4 B34: a step of the lane waits for or runs stage 0
@@ -211,6 +217,7 @@ private:
     // rows mode
     bool rows_ = false, pgate_ = false;
     uint32_t max_group_ = 1, group_cap_ = 0;
+    uint32_t round_rows_ = 0;   // (2026-11-28) rounds' shared-step rows budget; 0 = off
     std::vector<Group> groups_;              // pool: n_groups() (a step is in at most one group)
     std::vector<uint32_t> gfree_;
     std::vector<std::deque<uint32_t>> gq_;   // [stage >= 1] groups waiting for it, FIFO

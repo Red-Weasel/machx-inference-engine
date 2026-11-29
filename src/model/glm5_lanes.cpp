@@ -134,7 +134,12 @@ void Glm5LanePipe::free_group(uint32_t gi) {
     gfree_.push_back(gi);
 }
 
-std::string Glm5LanePipe::submit(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool front) {
+void Glm5LanePipe::set_round_rows(uint32_t rows) {
+    std::lock_guard<std::mutex> lk(mu_);
+    round_rows_ = rows;
+}
+
+std::string Glm5LanePipe::submit(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0, bool front, bool round) {
     if (lane >= lanes_.size()) return "glm5 lane pipe: lane " + std::to_string(lane) + " of " + std::to_string(lanes_.size());
     Lane& ln = lanes_[lane];
     const std::string who = "glm5 lane pipe: lane " + std::to_string(lane);
@@ -173,7 +178,7 @@ std::string Glm5LanePipe::submit(uint32_t lane, const int32_t* ids, uint32_t T, 
     if (pos0 != 0 && pos0 != n_pos)
         return refuse(who + ": pos0 " + std::to_string(pos0) + " is neither 0 (a new sequence) nor its position " + std::to_string(n_pos));
     std::copy_n(ids, T, slot_ids(ln, sl));   // the claim makes this slot ours: no step of this lane uses it
-    ln.T[sl] = T; ln.pos0[sl] = pos0;
+    ln.T[sl] = T; ln.pos0[sl] = pos0; ln.rnd[sl] = round && T >= 2 && pos0 != 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (pos0 == 0) ln.failed = false;  // a new sequence: every stage resets the lane before its forward
@@ -204,7 +209,7 @@ std::string Glm5LanePipe::submit_ahead(uint32_t lane, const int32_t* ids, uint32
             return who + ": pos0 " + std::to_string(pos0) + " is not the end of its step in flight (" + std::to_string(end) + ")";
         const uint32_t sl = ln.cur ^ 1u;
         std::copy_n(ids, T, slot_ids(ln, sl));
-        ln.T[sl] = T; ln.pos0[sl] = pos0;
+        ln.T[sl] = T; ln.pos0[sl] = pos0; ln.rnd[sl] = false;
         ln.nfl = 2; ln.at0 = true;
         q_[0].push_back(lane * 2 + sl);
         taken = true;
@@ -304,7 +309,9 @@ void Glm5LanePipe::stage_loop_rows(uint32_t s) {
             std::unique_lock<std::mutex> lk(mu_);
             if (s == 0) {
                 // a prefill piece (T > 1) or a step that starts a sequence (pos0 0: every stage resets the lane) runs alone
-                auto alone = [&](uint32_t e) { const Lane& ln = lanes_[e >> 1]; return ln.T[e & 1u] > 1 || ln.pos0[e & 1u] == 0; };
+                // (2026-11-28: a draft round is not alone while rounds may share a step -- one stage, a rows budget)
+                auto is_round = [&](uint32_t e) { return round_rows_ && n_st == 1 && lanes_[e >> 1].rnd[e & 1u]; };
+                auto alone = [&](uint32_t e) { const Lane& ln = lanes_[e >> 1]; return (ln.T[e & 1u] > 1 && !is_round(e)) || ln.pos0[e & 1u] == 0; };
                 auto lim_now = [&] {
                     const uint32_t cap = group_cap_ ? group_cap_ : std::max<uint32_t>(1u, (busy_ + n_st - 1) / n_st);
                     return std::min(cap, max_group_);
@@ -351,8 +358,15 @@ void Glm5LanePipe::stage_loop_rows(uint32_t s) {
                 const bool dec = !alone(q_[0].front());
                 auto take = [&] { g.lanes.push_back(q_[0].front() >> 1); g.slots.push_back(q_[0].front() & 1u); q_[0].pop_front(); };
                 if (!dec) take();
-                else
-                    while (!q_[0].empty() && g.lanes.size() < lim && !alone(q_[0].front())) take();
+                else if (is_round(q_[0].front())) {   // rounds with rounds: every waiting round whose rows still fit
+                    uint32_t rows = 0;
+                    while (!q_[0].empty() && is_round(q_[0].front()) && g.lanes.size() < max_group_ &&
+                           (rows == 0 || rows + lanes_[q_[0].front() >> 1].T[q_[0].front() & 1u] <= round_rows_)) {
+                        rows += lanes_[q_[0].front() >> 1].T[q_[0].front() & 1u];
+                        take();
+                    }
+                } else
+                    while (!q_[0].empty() && g.lanes.size() < lim && !alone(q_[0].front()) && !is_round(q_[0].front())) take();
                 for (size_t i = 0; i < g.lanes.size(); ++i) {   // (P4 B34: at most one step of a lane waits for stage 0)
                     Lane& ln = lanes_[g.lanes[i]];
                     const uint32_t sl = g.slots[i];
