@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
     const std::vector<char> raw((std::istreambuf_iterator<char>(f)), {});
     const int32_t* ip = reinterpret_cast<const int32_t*>(raw.data());
     const std::vector<int32_t> ids(ip, ip + raw.size() / 4);
-    if (ids.size() < 8000) { std::fprintf(stderr, "need at least 8000 ids, got %zu\n", ids.size()); return 2; }
+    if (ids.size() < 12000) { std::fprintf(stderr, "need at least 12000 ids, got %zu\n", ids.size()); return 2; }
     std::ofstream out(std::string(argv[3]) + ".f32", std::ios::binary), fpo(std::string(argv[3]) + ".fp", std::ios::binary);
     sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
     if (q.get_device().get_info<sycl::info::device::name>().find("Arc") == std::string::npos) { std::fprintf(stderr, "not an Arc GPU\n"); return 1; }
