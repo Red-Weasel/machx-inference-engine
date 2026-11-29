@@ -105,6 +105,8 @@ public:
     // head_dev) for on-device per-slot sampling, and the head device index.
     sycl::half* slot_logits_dev() const noexcept { return d_slot_logits_; }
     uint32_t    head_dev()        const noexcept { return plan_.head_dev; }
+    // the STAGE that ends in the head: tensor parallel is one stage (0) driving both cards, its head on card head_dev()
+    uint32_t    head_stage()      const noexcept { return tp_ ? 0u : plan_.head_dev; }
 
     // One decode step for N active slots: ids[i] is slot i's pending token at
     // sequence position positions[i] (arbitrary, per slot); slot state is read

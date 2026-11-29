@@ -2375,7 +2375,10 @@ std::unique_ptr<Engine> Engine::load(const std::string& gguf_path,
             }
             const uint32_t n_tx = qcfg.n_transformer_layers();
             LayerPlan plan = LayerPlan::contiguous(n_tx, ndev);
-            if (split_tp) { plan.head_dev = 0; plan.embed_dev = 0; }   // the embedding and the head on card 0; every layer on both
+            // tensor parallel: every layer on both cards; the embedding on card 0 and the head (with the MTP head and the logits
+            // buffers, ~2 GiB) on card 1, as in the layer split (2026-11-28: with both on card 0 it had 6.4 GiB free against
+            // card 1's 12.1, and the lanes are limited by the fuller card)
+            (void)split_tp;
             e->qwen35_split_model_.set_tensor_parallel(split_tp);
             if (auto m = e->qwen35_split_model_.load(e->fleet_, plan, e->gguf_, qcfg, opts.max_ctx, opts.int8_kv); !m.empty())
                 { err = "model: " + m; return nullptr; }
@@ -5643,7 +5646,7 @@ private:
         if (draft_V_ && st.T >= 2) {
             std::lock_guard<std::mutex> g(round_mu_);
             round = st.lane < round_.size() && round_[st.lane].first == st.T && round_[st.lane].second == st.pos0;
-            if (round && s == m_.head_dev()) round_[st.lane] = {0u, 0u};
+            if (round && s == m_.head_stage()) round_[st.lane] = {0u, 0u};
         }
         std::string e;
         try {
@@ -5655,7 +5658,7 @@ private:
             try { m_.fleet()->dev(s).queue().wait(); } catch (...) {}   // nothing of a failed step still runs
             if (round) forget_round(st.lane);
         }
-        else if (s == m_.head_dev() && !round) lg_[st.lane] = m_.logits();   // (a round's rows: lane_round_logits)
+        else if (s == m_.head_stage() && !round) lg_[st.lane] = m_.logits();   // (a round's rows: lane_round_logits)
         return e;
     }
     // one card's part of a group's step (G >= 2 lanes, one decode row each); card 1 leaves row r's logits at rows_logits() +
@@ -5670,7 +5673,7 @@ private:
         try { e = m_.forward_stage_rows(s, std::span<const uint32_t>(lanes, G), ids, pos, reinterpret_cast<sycl::half*>(gwide)); }
         catch (const std::exception& x) { e = x.what(); }
         if (!e.empty()) { try { m_.fleet()->dev(s).queue().wait(); } catch (...) {} }
-        else if (s == m_.head_dev())
+        else if (s == m_.head_stage())
             for (uint32_t r = 0; r < G; ++r) lg_[lanes[r]] = m_.rows_logits() + uint64_t(r) * V_;
         return e;
     }

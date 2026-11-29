@@ -1934,7 +1934,7 @@ std::string Qwen35SplitModel::init_lanes(uint32_t n_lanes, uint32_t lane_ctx, ui
                                          LanesAutoFit* fit) {
     if (fit) fit->cards.clear();
     else if (n_lanes < 2) return {};
-    if (!fleet_ || n_dev_ < 1 || n_dev_ > 2 || plan_.embed_dev != 0 || plan_.head_dev != (tp_ ? 0u : n_dev_ - 1))   // (P4 B58: one card = one stage; tensor parallel: card 0 holds both)
+    if (!fleet_ || n_dev_ < 1 || n_dev_ > 2 || plan_.embed_dev != 0 || plan_.head_dev != n_dev_ - 1)   // (P4 B58: one card = one stage; tensor parallel 2026-11-28: the head on card 1 too, so the cards' free memory is even)
         return "request lanes need the one- or two-card plan (embedding on card 0, head on the last card)";
     if (!lane_kv_.empty()) return "request lanes are already allocated";
     if (n_lanes > kMaxRows) return "request lanes: " + std::to_string(n_lanes) + " lanes, at most " + std::to_string(kMaxRows);
@@ -2257,10 +2257,12 @@ std::string Qwen35SplitModel::forward_stage(uint32_t dev, uint32_t lane, const i
     };
     if (tp_) { if (auto m = tp_each(walk); !m.empty()) return "tensor parallel: " + m; }
     else if (auto m = walk(dev); !m.empty()) return m;
-    if (dev != plan_.head_dev) { fleet_->dev(dev).d2h(x_host, w.x, xb); return {}; }
+    if (dev != head_stage()) { fleet_->dev(dev).d2h(x_host, w.x, xb); return {}; }
+    // (tensor parallel: both cards hold the summed residual after the last block; the head reads card head_dev's copy)
+    const uint32_t hd = plan_.head_dev; Workspace& wh = ws_[hd]; auto& qh = fleet_->dev(hd).queue();
     lane_keep_hidden(lane, T - 1, pos0 + T - 1);   // (2026-10-21: the next MTP round's conditioning; no-op without rounds)
-    rms_norm_f32w(q, w.x + uint64_t(T - 1) * H, output_norm_, w.x_normed, 1, H, cfg_.dense.rms_eps);
-    sgemv(dev, w.x_normed, output_, lane_logits_, H, cfg_.dense.vocab, 1).wait();
+    rms_norm_f32w(qh, wh.x + uint64_t(T - 1) * H, output_norm_, wh.x_normed, 1, H, cfg_.dense.rms_eps);
+    sgemv(hd, wh.x_normed, output_, lane_logits_, H, cfg_.dense.vocab, 1).wait();
     return {};
 }
 
@@ -2307,11 +2309,12 @@ std::string Qwen35SplitModel::forward_stage_rows(uint32_t dev, std::span<const u
     };
     if (tp_) { if (auto m = tp_each(walk); !m.empty()) return "tensor parallel: " + m; }
     else if (auto m = walk(dev); !m.empty()) return m;
-    if (dev != plan_.head_dev) { fleet_->dev(dev).d2h(x_host, w.x, xb); return {}; }
+    if (dev != head_stage()) { fleet_->dev(dev).d2h(x_host, w.x, xb); return {}; }
+    const uint32_t hd = plan_.head_dev; Workspace& wh = ws_[hd]; auto& qh = fleet_->dev(hd).queue();
     for (uint32_t i = 0; i < G; ++i) lane_keep_hidden(lanes[i], i, pos0[i]);   // (2026-10-21: the lanes' MTP rounds)
     // forward_slots' head: the G rows normalised, the batched lm_head
-    rms_norm_f32w(q, w.x, output_norm_, w.x_normed, G, H, cfg_.dense.rms_eps);
-    sgemv_rows(dev, w.x_normed, output_, rows_logits_, H, V, G).wait();
+    rms_norm_f32w(qh, wh.x, output_norm_, wh.x_normed, G, H, cfg_.dense.rms_eps);
+    sgemv_rows(hd, wh.x_normed, output_, rows_logits_, H, V, G).wait();
     return {};
 }
 
@@ -2442,11 +2445,12 @@ std::string Qwen35SplitModel::forward_stage_verify(uint32_t dev, uint32_t lane, 
     };
     if (tp_) { if (auto e = tp_each(walk); !e.empty()) return "tensor parallel: " + e; }
     else if (auto e = walk(dev); !e.empty()) return e;
-    if (dev != plan_.head_dev) { fleet_->dev(dev).d2h(x_host, w.x, xb); return {}; }
+    if (dev != head_stage()) { fleet_->dev(dev).d2h(x_host, w.x, xb); return {}; }
+    const uint32_t hd = plan_.head_dev; Workspace& wh = ws_[hd]; auto& qh = fleet_->dev(hd).queue();
     // forward()'s spec head: the rows' final residual (the next round's conditioning), then lm_head over every row
-    q.memcpy(m.d_hid, w.x, xb);
-    rms_norm_f32w(q, w.x, output_norm_, w.x_normed, T, H, cfg_.dense.rms_eps);
-    sgemv(dev, w.x_normed, output_, m.d_all, H, cfg_.dense.vocab, T).wait();
+    qh.memcpy(m.d_hid, wh.x, xb);
+    rms_norm_f32w(qh, wh.x, output_norm_, wh.x_normed, T, H, cfg_.dense.rms_eps);
+    sgemv(hd, wh.x_normed, output_, m.d_all, H, cfg_.dense.vocab, T).wait();
     m.base = pos0; m.rows = T;
     m.have_h = false;   // (until lane_round_keep says which row is the lane's)
     return {};
@@ -2760,7 +2764,7 @@ std::string Qwen35SplitModel::forward_pipelined(const int32_t* ids, uint32_t T_t
                                                 sycl::half* out_logits_host,
                                                 sycl::half* hidden_last_dev) {
     if (T_total == 0) return "pipeline: T == 0";
-    if (n_dev_ != 2 || plan_.embed_dev != 0 || plan_.head_dev != 1 || chunk == 0)
+    if (tp_ || n_dev_ != 2 || plan_.embed_dev != 0 || plan_.head_dev != 1 || chunk == 0)   // (tensor parallel: no card pipeline, its two cards are one stage)
         return "pipeline: unsupported topology";
     const DenseConfig& dc = cfg_.dense;
     const uint32_t H = dc.hidden, V = dc.vocab;

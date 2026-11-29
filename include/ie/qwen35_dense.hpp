@@ -234,6 +234,10 @@ struct MtpHead {
 
     // private 1-layer KV (sized max_ctx — only the per-burst window is ever used)
     sycl::half *mtp_kc = nullptr, *mtp_vc = nullptr;
+    // 2026-11-28: the positions the private KV holds. Every burst starts at position 0 and is a few drafts long, so this
+    // is a fixed small number, not max_ctx (at --ctx 222222 the two buffers were 0.85 GiB of VRAM never read).
+    uint32_t kv_ctx = 0;
+    static constexpr uint32_t kBurstCtx = 256;
     // Draft-only vocabulary prefix (0 = full). The head GEMV is ~80% of draft
     // cost and the draft is a guess the target re-checks, so narrowing it trades
     // acceptance for bandwidth with ZERO effect on emitted text.
@@ -248,7 +252,9 @@ struct MtpHead {
     const int8_t*   lm_q8_qs = nullptr;
     const uint16_t* lm_q8_d  = nullptr;
     void*           d_act_q8 = nullptr;   // block_q8_1x [Kmax/32] draft activation
-    void use_soa_lm_head(const int8_t* qs, const uint16_t* d) { lm_q8_qs = qs; lm_q8_d = d; }
+    // 2026-11-28: the borrowed head replaces the private F16 copy, which is then freed (0.67 GB at a 65,536 draft
+    // vocabulary; it used to stay allocated and unread).
+    void use_soa_lm_head(const int8_t* qs, const uint16_t* d);
 
     // Own Q8_0-SoA copies of the MTP block weights (2026-08-16): the GGUF ships
     // them Q8_0; storing SoA int8 instead of dequanted F16 halves every draft

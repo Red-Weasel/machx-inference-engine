@@ -78,6 +78,7 @@ Dream looks for the engine at `~/machx-inference-engine`; clone both repositorie
 
 **Latest**
 
+- **v0.2.49, November 28 — Qwen3.8-27B: four request lanes where three fit, 88 tok/s together:** in the both-cards mode the output head moves to card 1 and the draft head stops holding [1.5 GiB of VRAM it never read](#new-in-v0249), so the cards' free memory is even and one more lane fits: eight requests at once finish at 88.6 tok/s together (60.0 in v0.2.48). The layer split gains too (four at once 40.3 → 61.3 tok/s).
 - **v0.2.48, November 28 — Qwen3.8-27B on both cards at once: 46 tok/s where it was 31:** with `IE_QWEN35_TP=1` [both cards work on every layer](#new-in-v0248) instead of taking turns, so a Q8_0 reply with `--spec` runs at 46.2 tok/s greedy (30.8 in the layer split) and 35–39 at temperature 0.7 (23.3). Reading a new prompt is slower in this mode (1,504 against 2,467 tok/s), so it is opt-in. Also: a request lane that does not fit in free VRAM is no longer created (eight requests at once finish at 60 tok/s together instead of stalling the cards), a memory-corruption fix for the layer split with `--spec` and several lanes, a VRAM floor for DeepSeek-V4.1, and a confidence-gated depth for variable-loop Inkling models.
 - **v0.2.47, November 26 — Inkling 2 Mini gives the main conversation its full context beside five sub-agents:** at `--gpus 2 --parallel 6 --ctx 256000` every lane used to hold 32,768 positions, the main conversation's too. Now card 0 holds [one lane at the full 256,000](#new-in-v0247) for requests marked `"ie_lane": "main"`, and card 1 holds the other five at 66,560 (was 32,768). Images work on every lane, and training tools for a harness are included.
 - **v0.2.46, November 23 — Inkling 2 Mini runs, with images, two cards on one conversation, and up to 24 agents:** Thinking Machines' 26B model (24 layers, the middle 12 run three times a token) is served from its own NVFP4 / MXFP8 weights: [62 tok/s on one card, 82 on two](#new-in-v0246), prompts read at 734 tok/s. Tool-call ids are now unique for the life of the server. Also in this release: Xing4.0-29B-A4B, a tool-call guard on the daily architectures, and a first LoRA trainer for the cards (`scripts/train`).
@@ -269,6 +270,29 @@ v0.2.6, `ie serve` picks its own number of request lanes and serves a lead with 
 class ([New in v0.2.6](#new-in-v026)).
 
 <sub>Logos are trademarks of their owners and identify the models only; they imply no endorsement.</sub>
+
+---
+
+<a id="new-in-v0249"></a>
+## 🆕 New in v0.2.49
+
+### Qwen3.8-27B: one more request lane on the same cards
+
+- **The output head is on card 1 in the both-cards mode** (`IE_QWEN35_TP=1`). v0.2.48 kept the embedding table, the output head and the draft head all on card 0, which left 6.4 GiB free there against 12.1 GiB on card 1. The number of lanes is set by the fuller card.
+- **The draft head (`--spec`) held VRAM it never read**, in both modes:
+  - its private attention cache was sized to `--ctx` (0.85 GiB at 222,222), though every draft burst starts at position 0 and is a few tokens long. It now holds 256 positions.
+  - its F16 copy of the output head (0.67 GB) stayed allocated beside the Q8_0 head it borrows from the model. It is freed.
+
+Measured on 2 × Arc Pro B70, November 28, Q8_0, `--gpus 2 --ctx 222222 --parallel 8 --slot-ctx 60000 --spec`:
+
+| | v0.2.48 | v0.2.49 |
+|---|---|---|
+| Free VRAM after the load, card 0 / card 1, both-cards mode | 6.42 / 12.09 GiB | 10.83 / 9.15 |
+| Request lanes that fit | 3 | 4 |
+| Eight requests at once, total | 60.0 tok/s | **88.6** |
+| Four at once, layer split | 40.3 tok/s | **61.3** |
+
+One request alone is as fast as before, and a 45-question quiz gives the same 45 answers with the same token count.
 
 ---
 

@@ -1614,13 +1614,24 @@ std::string MtpHead::load(DeviceAllocator& a, const GgufReader& g,
     if (d_draft_ids) owned.push_back(d_draft_ids);
     d_act_q8 = sycl::malloc_device<unsigned char>((uint64_t(F) / 32) * sizeof(block_q8_1x), q);
     if (d_act_q8) owned.push_back(d_act_q8);
-    mtp_kc = A(uint64_t(n_kv_heads) * max_ctx * HD);
-    mtp_vc = A(uint64_t(n_kv_heads) * max_ctx * HD);
+    kv_ctx = std::min<uint32_t>(max_ctx, kBurstCtx);
+    mtp_kc = A(uint64_t(n_kv_heads) * kv_ctx * HD);
+    mtp_vc = A(uint64_t(n_kv_heads) * kv_ctx * HD);
     if (!d_logits1 || !mtp_kc || !mtp_vc || !d_pos1 || !d_tok1 || !d_draft_ids)
         return "MTP head scratch alloc failed";
 
     loaded = true;
     return {};
+}
+
+void MtpHead::use_soa_lm_head(const int8_t* qs, const uint16_t* d) {
+    lm_q8_qs = qs; lm_q8_d = d;
+    if (qs && d && d_act_q8 && w_lm_head && alloc) {   // run_layer reads the SoA head from here on
+        alloc->queue().wait();
+        for (auto& p : owned) if (p == static_cast<void*>(w_lm_head)) p = nullptr;
+        alloc->free(w_lm_head);
+        w_lm_head = nullptr;
+    }
 }
 
 void MtpHead::embed(sycl::queue& q, int32_t tok) {
@@ -1673,6 +1684,7 @@ void MtpHead::mg(sycl::queue& q, const sycl::half* in, const sycl::half* f16w,
 }
 
 void MtpHead::run_layer(sycl::queue& q, int32_t pos) {
+    if (pos < 0 || uint32_t(pos) >= kv_ctx) return;   // past the burst window: no draft row (a draft is only a guess the target checks)
     q.memcpy(d_pos1, &pos, sizeof(int32_t));
     rms_norm_f32w(q, d_x, attn_norm, d_xn, 1, H, eps);
     mg(q, d_xn, w_attn_q, s_q, d_qg, H, N_qg);
@@ -1684,7 +1696,7 @@ void MtpHead::run_layer(sycl::queue& q, int32_t pos) {
     rope_partial(q, d_q, d_pos1, d_q, 1, n_q_heads,  HD, rope_n, rope_theta);
     rope_partial(q, d_k, d_pos1, d_k, 1, n_kv_heads, HD, rope_n, rope_theta);
     full_attention(q, d_q, d_k, d_v, mtp_kc, mtp_vc, d_ao,
-                   1, uint32_t(pos), n_q_heads, n_kv_heads, HD, max_ctx);
+                   1, uint32_t(pos), n_q_heads, n_kv_heads, HD, kv_ctx);
     sigmoid_gate(q, d_ao, d_gate, d_ao, uint64_t(N_q));
     mg(q, d_ao, w_attn_out, s_ao, d_blk, N_q, H);
     residual_add(q, d_x, d_blk, d_x, uint64_t(H));
