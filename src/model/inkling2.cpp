@@ -384,13 +384,47 @@ struct Inkling2Model::Impl {
 
     // ---- batched decoding (Inkling2Model::batch_*): per-slot state in one allocation per entry array, slot b's arrays
     // b * stride floats after slot 0's (I2Rows); a slot's prefill swaps its entries in for the single state's
-    struct Slot { std::vector<I2Entry> e; uint32_t npos = 0, hw = 0; };
+    // hw: the furthest position written (the sliding rings); cw: the same for the conv rings since `lo`, the position of the last
+    // rewind to a mark (they hold nothing older than its 3 rows); mlo: marks up to here were never saved.
+    struct Slot {
+        std::vector<I2Entry> e;
+        uint32_t npos = 0, hw = 0, cw = 0, lo = 0, mlo = 0;
+        void restart() { npos = hw = cw = lo = mlo = 0; }
+    };
     std::vector<Slot>    bslots;
     std::vector<I2Entry> bbase;                                 // slot 0's pointers per entry
     std::vector<void*>   batch_allocs;
     size_t               batch_bytes = 0;
     uint32_t             bcap = 0;                              // global rows per slot
-    uint32_t             bchunk = 64, broll = 64, bcrow = 67;   // the slots' prefill chunk, rewind reach, conv ring rows
+    uint32_t             bchunk = 64, broll = 64;               // the slots' prefill chunk, sliding-ring rows beyond the window
+    // The conv input rings. A prompt chunk of T rows needs T + 3 ring rows (its kernels store the new inputs while other work-items still
+    // read the 3 before them), one decoded token needs 4: so every slot keeps its own small rings (brew + 3 rows, brew = its rewind
+    // reach) and a prompt chunk runs on one full-size set the slots share (bwork, bcrow_work rows; batch_forward copies the rows
+    // it needs in and the newest back out). A follow-up that drops the last reply's reasoning rewinds the whole reply, further
+    // than brew: a slot also keeps the 3 rows before each of its last bmarks multiples of kI2Mark (bmark), and a longer rewind
+    // goes to one of those, its caller re-reading the < kI2Mark positions after it instead of the whole prompt.
+    // Every set is contiguous over the calls: ring i starts at base + i * stride. Kinds: ck, cv, ca, cm.
+    uint32_t             brew = 32, bcrow = 35, bcrow_work = 67, bmarks = 0;
+    float               *bwork[4] = {}, *bring[4] = {}, *bmark[4] = {};   // [calls][rows][w], [calls][slots][bcrow][w], [calls][slots][3 bmarks][w]
+    uint64_t conv_width(int kind) const { return kind < 2 ? uint64_t(c.n_kv_heads) * c.head_dim : uint64_t(c.hidden); }
+    enum class Conv { Work, Own, Marks };
+    I2RingSet conv_set(Conv s, uint32_t slot, int kind) const {
+        const uint64_t w = conv_width(kind);
+        if (s == Conv::Work) return {bwork[kind], bcrow_work * w, bcrow_work, false};
+        const uint32_t rows = s == Conv::Own ? bcrow : 3 * bmarks;
+        return {(s == Conv::Own ? bring : bmark)[kind] + slot * rows * w, bslots.size() * rows * w, rows, s == Conv::Marks};
+    }
+    void conv_copy(uint32_t slot, Conv from, Conv to, uint32_t pos0, uint32_t n, uint32_t groups = 1) {
+        for (int k = 0; k < 4; ++k)
+            i2_ring_copy(*q, conv_set(from, slot, k), conv_set(to, slot, k), uint32_t(c.n_calls()), pos0, n, uint32_t(conv_width(k)), groups);
+    }
+    // Save the marks in (a, b] that `from` still holds (b = the position just reached).
+    void save_marks(uint32_t slot, Conv from, uint32_t a, uint32_t b) {
+        if (!bmarks) return;
+        const uint32_t last = b / kI2Mark, oldest = b > broll ? (b - broll + kI2Mark - 1) / kI2Mark : 1;
+        const uint32_t first = std::max(a / kI2Mark + 1, oldest);
+        if (first <= last) conv_copy(slot, from, Conv::Marks, first * kI2Mark - 3, 3, last - first + 1);
+    }
     float               *bpart = nullptr, *bfn = nullptr, *bvocab = nullptr;
     // sampling on the card (batch_step_sample): device copies of the rows' parameters / ids, the candidate scratch
     struct BSamp { I2SampleRow* rows = nullptr; int32_t *rec = nullptr, *pfi = nullptr, *cand = nullptr, *out = nullptr; float* pfd = nullptr;
@@ -1299,8 +1333,30 @@ static uint64_t i2_batch_part_floats(const Inkling2Config& c, uint32_t slots, ui
     return uint64_t(slots) * c.n_heads * ns * (c.head_dim + 2);
 }
 
+uint32_t Inkling2Model::batch_rewind(uint32_t max_chunk) {
+    static const uint32_t want = [] {
+        const char* e = std::getenv("IE_INKLING2_SLOT_REWIND");
+        return e && *e ? uint32_t(std::strtoul(e, nullptr, 10)) : 32u;
+    }();
+    return std::min(std::max(want, 1u), std::max(max_chunk, 1u));   // at least 1: a decoded token needs 4 ring rows
+}
+
+static size_t i2_conv_ring_bytes(const Inkling2Config& c, uint32_t rows) {   // the 4 conv input rings of every call, fp32
+    const uint64_t KD = uint64_t(c.n_kv_heads) * c.head_dim;
+    return size_t(4 * uint64_t(c.n_calls()) * rows * (2 * KD + 2 * uint64_t(c.hidden)));
+}
+
+static uint32_t i2_slot_marks(uint32_t rew, uint32_t max_chunk) {     // 0: the rings reach as far as the sliding ones
+    return rew < max_chunk ? (max_chunk + kI2Mark - 1) / kI2Mark + 1 : 0;
+}
+
+size_t Inkling2Model::batch_shared_bytes(const Inkling2Config& c, uint32_t max_chunk) { return i2_conv_ring_bytes(c, max_chunk + 3); }
+
 size_t Inkling2Model::batch_slot_bytes(const Inkling2Config& c, uint32_t ctx, uint32_t max_chunk, bool kv_bf16) {
-    return state_bytes_for(c, ctx, max_chunk, max_chunk, kv_bf16) + 4 * (uint64_t(c.vocab_unpadded) + c.hidden + 2) +
+    // state_bytes_for counts conv rings of max_chunk + 3 rows: a slot's own have batch_rewind() + 3, and 3 a mark
+    const uint32_t rew = batch_rewind(max_chunk);
+    return state_bytes_for(c, ctx, max_chunk, max_chunk, kv_bf16) - i2_conv_ring_bytes(c, max_chunk + 3) +
+           i2_conv_ring_bytes(c, rew + 3 + 3 * i2_slot_marks(rew, max_chunk)) + 4 * (uint64_t(c.vocab_unpadded) + c.hidden + 2) +
            4 * i2_batch_part_floats(c, 1, ctx, 128, Impl::kPartFloats);
 }
 
@@ -1320,8 +1376,19 @@ std::string Inkling2Model::batch_begin(uint32_t slots, uint32_t ctx, uint32_t ch
         m.kv16 = m.kv16_batch;                                          // kvdev / the slot offsets below
         m.bcap = ctx;
         m.bchunk = std::max<uint32_t>(1, std::min(chunk ? chunk : m.max_chunk, m.max_chunk));
-        m.broll = m.bchunk;                                             // a slot rewinds within one prefill chunk
-        m.bcrow = m.broll + 3;
+        m.broll = m.bchunk;                                             // the sliding rings hold window + one prefill chunk
+        m.brew = batch_rewind(m.bchunk);                                // a slot rewinds this far to any position
+        m.bmarks = i2_slot_marks(m.brew, m.bchunk);                     // and to a mark within broll
+        m.bcrow = m.brew + 3;
+        m.bcrow_work = m.bchunk + 3;
+        {
+            for (int k = 0; k < 4; ++k) {
+                const uint64_t w = m.conv_width(k);
+                m.bring[k] = m.dev<float>(m.batch_allocs, m.batch_bytes, NC * slots * m.bcrow * w);
+                m.bwork[k] = m.dev<float>(m.batch_allocs, m.batch_bytes, NC * m.bcrow_work * w);
+                if (m.bmarks) m.bmark[k] = m.dev<float>(m.batch_allocs, m.batch_bytes, NC * slots * 3 * m.bmarks * w);
+            }
+        }
         m.bbase.assign(NC, I2Entry{});
         m.bslots.assign(slots, Impl::Slot{});
         for (auto& sl : m.bslots) sl.e.assign(NC, I2Entry{});
@@ -1332,10 +1399,10 @@ std::string Inkling2Model::batch_begin(uint32_t slots, uint32_t ctx, uint32_t ch
             b.ring = ring;
             b.k = m.kvdev(m.batch_allocs, m.batch_bytes, slots * kvper);
             b.v = m.kvdev(m.batch_allocs, m.batch_bytes, slots * kvper);
-            b.ck = m.dev<float>(m.batch_allocs, m.batch_bytes, slots * cper);
-            b.cv = m.dev<float>(m.batch_allocs, m.batch_bytes, slots * cper);
-            b.ca = m.dev<float>(m.batch_allocs, m.batch_bytes, slots * hper);
-            b.cm = m.dev<float>(m.batch_allocs, m.batch_bytes, slots * hper);
+            b.ck = m.bring[0] + i * slots * cper;
+            b.cv = m.bring[1] + i * slots * cper;
+            b.ca = m.bring[2] + i * slots * hper;
+            b.cm = m.bring[3] + i * slots * hper;
             m.bbase[i] = b;
             for (uint32_t s2 = 0; s2 < slots; ++s2) {
                 I2Entry& e = m.bslots[s2].e[i];
@@ -1424,6 +1491,8 @@ void Inkling2Model::batch_end() {
     m.bcap = 0;
     m.bpart = m.bfn = m.bvocab = nullptr;
     m.brpos = m.brslot = nullptr;
+    for (int k = 0; k < 4; ++k) m.bwork[k] = m.bring[k] = m.bmark[k] = nullptr;
+    m.bmarks = 0;
 }
 
 uint32_t Inkling2Model::batch_slots() const { return uint32_t(p_->bslots.size()); }
@@ -1442,7 +1511,8 @@ std::string Inkling2Model::batch_fill_zero_for_benchmark(uint32_t slot, uint32_t
         m.q->memset(e.ca, 0, m.bcrow * H * 4);  m.q->memset(e.cm, 0, m.bcrow * H * 4);
     }
     m.q->wait();
-    m.bslots[slot].npos = m.bslots[slot].hw = n;
+    m.bslots[slot].restart();
+    m.bslots[slot].npos = m.bslots[slot].hw = m.bslots[slot].cw = m.bslots[slot].mlo = n;   // (no marks of the zeros)
     return {};
 }
 
@@ -1453,16 +1523,32 @@ uint32_t Inkling2Model::batch_pos(uint32_t slot) const {
 uint32_t Inkling2Model::batch_earliest_restorable(uint32_t slot) const {
     const Impl& m = *p_;
     if (slot >= m.bslots.size()) return 0;
-    const uint32_t hw = m.bslots[slot].hw;
-    return hw > m.broll ? hw - m.broll : 0;
+    const auto& b = m.bslots[slot];                                     // brew <= broll, but cw may be behind hw after a mark
+    return std::max({b.hw > m.broll ? b.hw - m.broll : 0u, b.cw > m.brew ? b.cw - m.brew : 0u, b.lo});
+}
+
+uint32_t Inkling2Model::batch_restorable(uint32_t slot, uint32_t n) const {
+    const Impl& m = *p_;
+    if (slot >= m.bslots.size()) return 0;
+    const auto& b = m.bslots[slot];
+    n = std::min(n, b.npos);
+    if (n >= batch_earliest_restorable(slot)) return n;
+    const uint32_t mark = n / kI2Mark * kI2Mark;
+    return m.bmarks && mark > b.mlo && uint64_t(mark) + m.broll >= b.hw ? mark : 0;
 }
 
 std::string Inkling2Model::batch_truncate(uint32_t slot, uint32_t n) {
     Impl& m = *p_;
     if (slot >= m.bslots.size()) return "batch: no slot " + std::to_string(slot);
     auto& b = m.bslots[slot];
-    if (n == 0) { b.npos = b.hw = 0; return {}; }
+    if (n == 0) { b.restart(); return {}; }
     if (n > b.npos) return "batch_truncate: " + std::to_string(n) + " is beyond the slot's " + std::to_string(b.npos) + " positions";
+    if (n < batch_earliest_restorable(slot) && batch_restorable(slot, n) == n) {   // a mark: its 3 rows back into the slot's rings
+        try { m.conv_copy(slot, Impl::Conv::Marks, Impl::Conv::Own, n - 3, 3); }
+        catch (const std::exception& e) { b.restart(); return std::string("batch_truncate: ") + e.what(); }
+        b.npos = b.cw = b.lo = n;
+        return {};
+    }
     if (n < batch_earliest_restorable(slot))
         return "batch_truncate: position " + std::to_string(n) + " is no longer restorable (earliest " +
                std::to_string(batch_earliest_restorable(slot)) + ")";
@@ -1476,20 +1562,41 @@ std::string Inkling2Model::batch_forward(uint32_t slot, const std::vector<int32_
     if (slot >= m.bslots.size()) return "batch: no slot " + std::to_string(slot);
     if (uint64_t(m.bslots[slot].npos) + ids.size() > m.bcap)
         return "batch: " + std::to_string(m.bslots[slot].npos + ids.size()) + " positions exceed the slots' context " + std::to_string(m.bcap);
-    // the single state's fields, put back below; the slot's rings are window + chunk rows: its chunks are at most that
+    // the single state's fields, put back below; the slot's sliding rings are window + chunk rows: its chunks are at most that
     const uint32_t npos0 = m.npos, hw0 = m.hw, cap0 = m.cap, crow0 = m.crow, roll0 = m.rollback;
+    const uint32_t start = m.bslots[slot].npos, NC = uint32_t(m.c.n_calls());
+    const uint64_t KD = uint64_t(m.c.n_kv_heads) * m.c.head_dim, H = m.c.hidden;
     std::swap(m.entries, m.bslots[slot].e);
-    m.npos = m.bslots[slot].npos; m.hw = m.bslots[slot].hw; m.cap = m.bcap; m.crow = m.bcrow; m.rollback = m.broll;
+    const std::vector<I2Entry> own_e = m.entries;                       // the slot's own conv rings, put back below
+    for (uint32_t i = 0; i < NC; ++i) {                                 // the chunk's conv inputs go through the shared rings
+        m.entries[i].ck = m.bwork[0] + i * uint64_t(m.bcrow_work) * KD; m.entries[i].cv = m.bwork[1] + i * uint64_t(m.bcrow_work) * KD;
+        m.entries[i].ca = m.bwork[2] + i * uint64_t(m.bcrow_work) * H;  m.entries[i].cm = m.bwork[3] + i * uint64_t(m.bcrow_work) * H;
+    }
+    m.npos = start; m.hw = m.bslots[slot].hw; m.cap = m.bcap; m.crow = m.bcrow_work; m.rollback = m.broll;
     m.kv16 = m.kv16_batch;
     Inkling2RunOptions o = opt;
     o.chunk = std::min(opt.chunk ? opt.chunk : m.bchunk, m.bchunk);
     std::string e;
-    try { e = forward(ids, o, out); } catch (...) { e = "batch_forward: exception"; }
+    try {
+        // the queue is in order: the copies run between the other slots' work and the chunks' kernels, nothing waits here
+        const uint32_t from = start > 3 ? start - 3 : 0;                // in: the (up to) 3 inputs before this prompt part
+        if (start > from) m.conv_copy(slot, Impl::Conv::Own, Impl::Conv::Work, from, start - from);
+        e = forward(ids, o, out);
+        if (e.empty() && m.npos > start) {                              // out: the newest rows, as many as the slot's rings hold
+            const uint32_t n = std::min(m.npos - start, m.bcrow);
+            m.conv_copy(slot, Impl::Conv::Work, Impl::Conv::Own, m.npos - n, n);
+            m.save_marks(slot, Impl::Conv::Work, start, m.npos);
+        }
+    } catch (...) { e = "batch_forward: exception"; }
+    for (uint32_t i = 0; i < NC; ++i) {
+        m.entries[i].ck = own_e[i].ck; m.entries[i].cv = own_e[i].cv; m.entries[i].ca = own_e[i].ca; m.entries[i].cm = own_e[i].cm;
+    }
     m.kv16 = m.kv16_single;
     m.bslots[slot].npos = m.npos; m.bslots[slot].hw = m.hw;
+    m.bslots[slot].cw = std::max(m.bslots[slot].cw, m.npos);
     std::swap(m.entries, m.bslots[slot].e);
     m.npos = npos0; m.hw = hw0; m.cap = cap0; m.crow = crow0; m.rollback = roll0;
-    if (!e.empty()) m.bslots[slot].npos = m.bslots[slot].hw = 0;
+    if (!e.empty()) m.bslots[slot].restart();
     return e;
 }
 
@@ -1497,7 +1604,7 @@ std::string Inkling2Model::batch_prefill(uint32_t slot, const std::vector<int32_
                                          Inkling2Result& out) {
     Impl& m = *p_;
     if (slot >= m.bslots.size()) return "batch: no slot " + std::to_string(slot);
-    m.bslots[slot].npos = m.bslots[slot].hw = 0;                        // a fresh conversation
+    m.bslots[slot].restart();                                           // a fresh conversation
     return batch_forward(slot, ids, opt, out);
 }
 
@@ -1542,6 +1649,7 @@ std::string Inkling2Model::batch_step(const std::vector<uint32_t>& slots, const 
         m.crow = crow0; m.rollback = roll0; m.kv16 = m.kv16_single;
         if (!e.empty()) return e;
         logits = std::move(r.last_logits);
+        for (uint32_t i = 0; i < n; ++i) m.save_marks(slots[i], Impl::Conv::Own, uint32_t(pos[i]), uint32_t(pos[i]) + 1);
     } catch (const sycl::exception& e) {
         return std::string("inkling2 batch_step: SYCL: ") + e.what();
     } catch (const std::exception& e) {
@@ -1551,6 +1659,7 @@ std::string Inkling2Model::batch_step(const std::vector<uint32_t>& slots, const 
         auto& b = m.bslots[slots[i]];
         ++b.npos;
         b.hw = std::max(b.hw, b.npos);
+        b.cw = std::max(b.cw, b.npos);
     }
     return {};
 }

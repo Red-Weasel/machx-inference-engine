@@ -1043,7 +1043,10 @@ void Ink2Card::loop() {
                 auto& lv = live[j.slot];
                 uint32_t L = b->reuse ? ink2_lcp(lv, j.keyed) : 0;
                 if (L < lv.size()) {
-                    if (L == 0 || L < model->batch_earliest_restorable(j.slot) || !model->batch_truncate(j.slot, L).empty()) {
+                    const uint32_t P = L;                        // the common prefix; a long rewind ends up to 31 tokens before it
+                    L = model->batch_restorable(j.slot, P);
+                    if (L == 0 || !model->batch_truncate(j.slot, L).empty()) {
+                        L = P;
                         if (L > 0)
                             std::fprintf(stderr, "[inkling2] %s slot %u: the common prefix (%u tokens) is before the slot's earliest restorable "
                                                  "position %u: re-reading the whole prompt (%zu tokens)\n", name.c_str(), j.slot, L,
@@ -1284,7 +1287,8 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
     const size_t per = Inkling2Model::batch_slot_bytes(c, sctx, chunk, b.model.batch_kv_bf16());
     const uint32_t big = std::min<uint32_t>(256, b.chunk);
     const size_t per_big = Inkling2Model::batch_slot_bytes(c, sctx, big, b.model.batch_kv_bf16());
-    const uint64_t margin = 1ull << 30;
+    // 1 GiB kept free, plus what the slots share (the prompt chunk's conv input rings, once a card)
+    const uint64_t margin = (1ull << 30) + Inkling2Model::batch_shared_bytes(c, chunk_set ? chunk : std::max({chunk, big, b.chunk0}));
     total = 0;
     for (uint32_t k = 0; k < n_cards; ++k) {
         auto cd = std::make_unique<Ink2Card>();
@@ -1510,7 +1514,8 @@ std::string Engine::inkling2_load(const std::string& dir) {
             // scratch the estimate does not count; 512 leaves ~2 GiB)
             for (uint32_t m : {512u}) {
                 const uint64_t need = file + Inkling2Model::scratch_bytes_for(cc, m, false) +
-                                      Inkling2Model::batch_slot_bytes(cc, opts_.max_ctx, m, /*kv_bf16=*/true) + (3ull << 30);
+                                      Inkling2Model::batch_slot_bytes(cc, opts_.max_ctx, m, /*kv_bf16=*/true) +
+                                      Inkling2Model::batch_shared_bytes(cc, m) + (3ull << 30);
                 if (fr >= need) { b->chunk0 = m; break; }
             }
             if (b->chunk0 > b->chunk) {
