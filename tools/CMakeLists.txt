@@ -684,6 +684,11 @@ add_executable(ie_inkling2_run ie_inkling2_run.cpp)
 target_link_libraries(ie_inkling2_run PRIVATE ie_core ie_sycl_flags)
 set_target_properties(ie_inkling2_run PROPERTIES OUTPUT_NAME "ie-inkling2-run")
 
+# Batch slots: every row of logits to a file, to compare two builds byte for byte
+add_executable(ie_inkling2_slotcheck ie_inkling2_slotcheck.cpp)
+target_link_libraries(ie_inkling2_slotcheck PRIVATE ie_core ie_sycl_flags)
+set_target_properties(ie_inkling2_slotcheck PROPERTIES OUTPUT_NAME "ie-inkling2-slotcheck")
+
 # 2026-11-28: confidence-gated depth as a two-instance cascade (1 pass on one card, 3 passes on the other)
 add_executable(ie_inkling2_cascade ie_inkling2_cascade.cpp)
 target_link_libraries(ie_inkling2_cascade PRIVATE ie_core ie_sycl_flags)

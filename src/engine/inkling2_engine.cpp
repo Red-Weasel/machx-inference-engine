@@ -1055,7 +1055,10 @@ void Ink2Card::loop() {
                 auto& lv = live[j.slot];
                 uint32_t L = b->reuse ? ink2_lcp(lv, j.keyed) : 0;
                 if (L < lv.size()) {
-                    if (L == 0 || L < model->batch_earliest_restorable(j.slot) || !model->batch_truncate(j.slot, L).empty()) {
+                    const uint32_t P = L;                        // the common prefix; a long rewind ends up to 31 tokens before it
+                    L = model->batch_restorable(j.slot, P);
+                    if (L == 0 || !model->batch_truncate(j.slot, L).empty()) {
+                        L = P;
                         if (L > 0)
                             std::fprintf(stderr, "[inkling2] %s slot %u: the common prefix (%u tokens) is before the slot's earliest restorable "
                                                  "position %u: re-reading the whole prompt (%zu tokens)\n", name.c_str(), j.slot, L,
@@ -1307,7 +1310,8 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
     const size_t per = Inkling2Model::batch_slot_bytes(c, sctx, chunk, b.model.batch_kv_bf16());
     const uint32_t big = std::min<uint32_t>(256, b.chunk);
     const size_t per_big = Inkling2Model::batch_slot_bytes(c, sctx, big, b.model.batch_kv_bf16());
-    const uint64_t margin = 1ull << 30;
+    // 1 GiB kept free, plus what the slots share (the prompt chunk's conv input rings, once a card)
+    const auto margin_for = [&](uint32_t ch) -> uint64_t { return (1ull << 30) + Inkling2Model::batch_shared_bytes(c, ch); };
     total = 0;
     uint32_t small0 = 0;                                   // sub-agent lanes placed beside the main lane on card 0
     uint32_t sub_pick = 0;                                 // their context when --slot-ctx is not given (the other cards' lanes take it too)
@@ -1335,6 +1339,7 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
             uint32_t ch = big, got = 0, n0 = 0, S = 0;
             // the lanes' prompt chunk: the main lane's larger one when it costs no lane, else 256
             for (uint32_t c2 : {chunk_set ? chunk : (b.chunk0 > big ? b.chunk0 : big), chunk_set ? chunk : big}) {
+                const uint64_t margin = margin_for(c2);
                 uint32_t g2 = 0, n2 = 0, s2 = 0;
                 for (uint32_t t = max_ctx & ~1023u; t >= 4096 && !g2; t -= 1024)
                     if (Inkling2Model::batch_slot_bytes(c, t, c2, bf) + margin <= fr) g2 = t;
@@ -1345,8 +1350,9 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
                     else   // no --slot-ctx: the largest context at which every asked lane fits (this card's free memory stands for the others')
                         for (uint32_t t = std::min(max_ctx, g2 - 1) & ~1023u; t >= 8192 && !n2; t -= 1024) {
                             const uint32_t a0 = fit0(t);
-                            const uint64_t per1 = Inkling2Model::batch_slot_bytes(c, t, big, bf);
-                            const uint64_t a1 = (n_cards - 1) * std::min<uint64_t>((fr - margin) / per1, rest_lanes);
+                            const uint32_t ch1 = chunk_set ? chunk : big;
+                            const uint64_t per1 = Inkling2Model::batch_slot_bytes(c, t, ch1, bf), margin1 = margin_for(ch1);
+                            const uint64_t a1 = fr > margin1 ? (n_cards - 1) * std::min<uint64_t>((fr - margin1) / per1, rest_lanes) : 0;
                             if (a0 && a0 + a1 >= rest_lanes) { n2 = a0; s2 = t; }
                         }
                 }
@@ -1383,7 +1389,7 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
                 uint32_t got = 0;                                         // the most positions (1024 steps) that fit `want` lanes
                 const uint32_t top = (k > 0 && slot_ctx_opt) ? std::min(slot_ctx_opt, max_ctx) : (k > 0 && sub_pick ? sub_pick : max_ctx);   // sub-agents: --slot-ctx
                 for (uint32_t t = top & ~1023u; t >= 4096 && !got; t -= 1024)
-                    if (uint64_t(want) * Inkling2Model::batch_slot_bytes(c, t, ch, b.model.batch_kv_bf16()) + margin <= fr) got = t;
+                    if (uint64_t(want) * Inkling2Model::batch_slot_bytes(c, t, ch, b.model.batch_kv_bf16()) + margin_for(ch) <= fr) got = t;
                 if (got && k > 0 && slot_ctx_opt && got < (top & ~1023u))
                     std::fprintf(stderr, "[inkling2] %s: %u sub-agent lanes of --slot-ctx %u do not fit: %u positions each\n",
                                  cd->name.c_str(), want, slot_ctx_opt, got);
@@ -1394,6 +1400,7 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
                 }
             }
         }
+        const uint64_t margin = margin_for(cd->chunk);
         const uint32_t cctx = cd->ctx;
         const size_t cper0 = main_lane ? cper : per;
         uint32_t fit = want;
@@ -1406,7 +1413,7 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
             const uint64_t fr = dv.get_info<sycl::ext::intel::info::device::free_memory>();
             fit = fr > margin ? uint32_t(std::min<uint64_t>(want, (fr - margin) / per)) : 0u;
             why = std::to_string(fr >> 20) + " MiB free after the model";
-            if (!chunk_set && big > chunk && fr > margin && (fr - margin) / per_big >= want) { cd->chunk = big; cper = per_big; }
+            if (!chunk_set && big > chunk && fr > margin_for(big) && (fr - margin_for(big)) / per_big >= want) { cd->chunk = big; cper = per_big; }
         } else why = "free memory not reported";
         if (fit == 0) return "inkling2 " + cd->name + ": not even one conversation slot of " + std::to_string(cctx) +
                              " positions fits (" + std::to_string(cper0 >> 20) + " MiB each, " + why + "); lower --slot-ctx";
@@ -1585,7 +1592,8 @@ std::string Engine::inkling2_load(const std::string& dir) {
             // scratch the estimate does not count; 512 leaves ~2 GiB)
             for (uint32_t m : {512u}) {
                 const uint64_t need = file + Inkling2Model::scratch_bytes_for(cc, m, false) +
-                                      Inkling2Model::batch_slot_bytes(cc, opts_.max_ctx, m, /*kv_bf16=*/true) + (3ull << 30);
+                                      Inkling2Model::batch_slot_bytes(cc, opts_.max_ctx, m, /*kv_bf16=*/true) +
+                                      Inkling2Model::batch_shared_bytes(cc, m) + (3ull << 30);
                 if (fr >= need) { b->chunk0 = m; break; }
             }
             if (b->chunk0 > b->chunk) {

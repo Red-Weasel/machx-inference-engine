@@ -220,15 +220,18 @@ public:
     // bit for bit. The single state above is untouched; forward() etc. keep working between batch calls. Needs the fp32
     // path (not ref_bf16) and ablation groups of at most 4 directions.
     // Allocate the slots' state for up to ctx positions each (replaces an earlier batch). "" on success. chunk: the
-    // slots' prefill chunk, which is also how far a slot can rewind (batch_truncate): its rings are window + chunk rows.
+    // slots' prefill chunk (the sliding rings are window + chunk rows), which is also how far a slot rewinds: to any position of
+    // the last batch_rewind(chunk), else to the multiples of 32 among the rest (batch_restorable).
     // big_ctx > ctx: the LAST slot holds big_ctx positions (a main conversation's lane beside the others on one card).
     std::string batch_begin(uint32_t slots, uint32_t ctx, uint32_t chunk = 64, uint32_t big_ctx = 0);
     // Reset slot s and run `ids` through it as forward() would on a fresh state (opt's recorder applies).
     std::string batch_prefill(uint32_t slot, const std::vector<int32_t>& ids, const Inkling2RunOptions& opt, Inkling2Result& out);
     // Append `ids` to slot s (as forward() on its state); out.last_logits = the last position's.
     std::string batch_forward(uint32_t slot, const std::vector<int32_t>& ids, const Inkling2RunOptions& opt, Inkling2Result& out);
-    // Rewind slot s to its first n positions (as truncate()); n >= batch_earliest_restorable(s).
+    // Rewind slot s to its first n positions (as truncate()); n must be one batch_restorable() gives.
     std::string batch_truncate(uint32_t slot, uint32_t n);
+    // The furthest position <= n slot s can rewind to; 0 = only to its start. n itself from batch_earliest_restorable() on.
+    uint32_t batch_restorable(uint32_t slot, uint32_t n) const;
     uint32_t batch_earliest_restorable(uint32_t slot) const;
     uint32_t batch_slots() const;
     uint32_t batch_ctx() const;
@@ -245,10 +248,16 @@ public:
     // BENCHMARK ONLY: slot s pretends n zero positions are cached (as fill_zero_context_for_benchmark).
     std::string batch_fill_zero_for_benchmark(uint32_t slot, uint32_t n);
     void     batch_end();                                 // free the slots' state
-    // Device bytes one slot needs at ctx positions (its state, partials, logits), rollback = max_chunk.
+    // Device bytes one slot needs at ctx positions (its state, partials, logits): sliding rings of window + max_chunk rows, conv input
+    // rings of batch_rewind(max_chunk) + 3 rows and the marks (3 rows before every 32nd of the last max_chunk positions).
     // part_ctx: the largest slot's context on the card when the slots differ (batch_begin's big_ctx): the attention's
     // partial buffer is sized for it on every slot
     static size_t batch_slot_bytes(const Inkling2Config& c, uint32_t ctx, uint32_t max_chunk, bool kv_bf16 = true, uint32_t part_ctx = 0);
+    // Device bytes all the slots share: the conv input rings a prompt chunk runs on (max_chunk + 3 rows; batch_forward).
+    static size_t batch_shared_bytes(const Inkling2Config& c, uint32_t max_chunk);
+    // How far behind its furthest position a slot rewinds to ANY position (max_chunk: no marks, every position of that reach):
+    // IE_INKLING2_SLOT_REWIND (default 32), within 1 .. max_chunk.
+    static uint32_t batch_rewind(uint32_t max_chunk);
     const Inkling2Config& config() const;
 
 private:

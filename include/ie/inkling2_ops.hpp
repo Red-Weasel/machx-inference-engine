@@ -228,6 +228,14 @@ sycl::event i2_store_rows(sycl::queue& q, const float* src, uint32_t T, uint32_t
 // exact ties, then sorted ascending; margin = k-th minus (k+1)-th selection score; used = forced (sorted
 // ascending) if given, else own; w = scores[used] / (sum + 1e-20) * route_scale (the bias is not in w).
 // logits [T, E]; forced / used / own [T, k] int32; w [T, k]; margin [T]. E <= 256, k <= 16.
+// Copy the rows at positions pos0 + g * kI2Mark + (0 .. n - 1), g < groups, of `calls` rings (`width` floats a row) from one set of
+// rings to another: ring i of a set starts at base + i * stride. Row = position % rows, or in a set of marks (which holds only
+// the 3 rows before each multiple of kI2Mark: positions c - 3 .. c - 1, rows = 3 * marks kept) 3 * (position / kI2Mark %
+// marks) + position % kI2Mark - (kI2Mark - 3). No two copied positions share a row of dst. One kernel, src and dst apart.
+constexpr uint32_t kI2Mark = 32;
+struct I2RingSet { float* p = nullptr; uint64_t stride = 0; uint32_t rows = 0; bool marks = false; };
+sycl::event i2_ring_copy(sycl::queue& q, const I2RingSet& src, const I2RingSet& dst, uint32_t calls, uint32_t pos0, uint32_t n,
+                         uint32_t width, uint32_t groups = 1);
 sycl::event i2_router(sycl::queue& q, const float* logits, const float* bias, uint32_t T, uint32_t E, uint32_t k,
                       float route_scale, const int32_t* forced, int32_t* used, float* w, int32_t* own, float* margin);
 

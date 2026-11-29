@@ -2067,6 +2067,20 @@ sycl::event i2_store_rows(sycl::queue& q, const float* src, uint32_t T, uint32_t
     });
 }
 
+sycl::event i2_ring_copy(sycl::queue& q, const I2RingSet& src, const I2RingSet& dst, uint32_t calls, uint32_t pos0, uint32_t n,
+                         uint32_t width, uint32_t groups) {
+    const I2RingSet S = src, D = dst;
+    return ie::ps(q, "i2_ring_copy", [&](sycl::handler& h) {
+        h.parallel_for(sycl::range<3>(calls, uint64_t(groups) * n, width), [=](sycl::id<3> id) {
+            const uint32_t j = uint32_t(id[1]), pos = pos0 + (j / n) * kI2Mark + j % n;
+            const auto row = [pos](const I2RingSet& r) -> uint64_t {
+                return r.marks ? 3 * ((pos / kI2Mark) % (r.rows / 3)) + pos % kI2Mark - (kI2Mark - 3) : pos % r.rows;
+            };
+            D.p[id[0] * D.stride + row(D) * width + id[2]] = S.p[id[0] * S.stride + row(S) * width + id[2]];
+        });
+    });
+}
+
 sycl::event i2_router(sycl::queue& q, const float* logits, const float* bias, uint32_t T, uint32_t E, uint32_t k,
                       float route_scale, const int32_t* forced, int32_t* used, float* w, int32_t* own, float* margin) {
     static const bool serial = std::getenv("IE_INKLING2_ROUTER_SERIAL") != nullptr;          // A/B switch
