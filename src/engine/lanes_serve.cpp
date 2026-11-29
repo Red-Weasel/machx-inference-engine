@@ -383,6 +383,11 @@ static bool lanes_runaway(const std::vector<int32_t>& out, uint32_t& period) {
 }
 
 bool LanesServe::commit(Lane& l, int32_t id) {
+    if (id == kLanesNoSelectableToken) {
+        l.finish = "error: tool guard: no selectable token";
+        l.lost = true;   // reset only this lane before reuse; no token was committed
+        return false;
+    }
     if (!l.rq->sp.ignore_eos && m_.is_stop(id)) { l.finish = "stop"; return false; }
     if (l.guard) l.guard->advance(id);
     ++l.n_new; ++tokens_;
@@ -713,7 +718,11 @@ void LanesServe::round_samplers(const Lane& l, const std::vector<int32_t>& ids, 
 // ---- 2026-10-21: MTP draft rounds (mu held throughout) -------------------------------------------------------------------------
 
 bool LanesServe::draft_try(Lane& l, uint32_t li) {
-    if (!o_.draft) return false;
+    // A round samples all its rows before any token commits. A guarded request drafts only where the arch samples a
+    // round's rows one by one against a guard that advances between them (draft_guarded; draft_landed gives it a copy of
+    // the lane's guard); elsewhere it takes plain steps. (2026-11-28: plain steps for every request with tools cost the
+    // 27B 37 -> 26 tok/s on a tools request that never called one.)
+    if (!o_.draft || (l.guard && !m_.draft_guarded())) return false;
     const uint32_t V = m_.draft_rows();
     if (V < 2 || decoding() > o_.draft_max) return false;
     const uint32_t room = std::min(l.max_new - l.n_new, l.cap > l.pos ? l.cap - l.pos : 0u);   // a row may give one id
@@ -754,7 +763,19 @@ void LanesServe::draft_landed(Lane& l, uint32_t li) {
     round_samplers(l, l.draft_ids, R, ext, wins, seeds);
     std::vector<int32_t> picks(R, 0);
     std::string err;
-    try { err = m_.sample_draft(li, R, sp, wins, seeds, picks); }
+    // a guarded round: the rows against a copy of the lane's guard that advances with each pick (the lane's own guard
+    // advances in commit below, on the rows that are followed)
+    std::unique_ptr<LaneGuard> gcopy;
+    std::function<void(int32_t)> gadv;
+    LanesSampling gsp;
+    const LanesSampling* use = &sp;
+    if (l.guard) {
+        gcopy = std::make_unique<LaneGuard>(*l.guard);
+        gadv = [&gcopy](int32_t id) { gcopy->advance(id); };
+        gsp = sp; gsp.filter = gcopy.get(); gsp.advance = &gadv;
+        use = &gsp;
+    }
+    try { err = m_.sample_draft(li, R, *use, wins, seeds, picks); }
     catch (const std::exception& x) { err = std::string("threw: ") + x.what(); }
     const double rs_samp = ms_since(rs_t1);
     if (!err.empty()) { end_lane(l, std::string("error: ") + m_.tag() + " lane " + std::to_string(li) + " MTP sample: " + err, true); return; }

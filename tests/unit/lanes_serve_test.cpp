@@ -19,6 +19,7 @@
 #include <future>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -64,6 +65,15 @@ struct FakeModel final : ie::LanesModel {
     struct St { std::vector<int32_t> seq[2]; uint64_t h = 0xcbf29ce484222325ull, kept = 0; std::vector<int32_t> snap; uint32_t snap_d = 0; };
     std::vector<St> st;
     std::vector<uint32_t> cap;
+    bool guard_test = false, guard_long = false, rows_test = false;
+    int guard_all_masked_at = -1;
+    std::atomic<int> inject_group{0};  // 1/2: mask first/last row; 3: device exception
+    std::atomic<int32_t> masked_prompt{-1};
+    std::atomic<uint32_t> mixed_mask_groups{0}, device_error_groups{0};
+    std::atomic<uint32_t> grouped_samples{0}, grouped_masks{0};
+    std::atomic<uint32_t> filtered{0};
+    const std::vector<std::string> guard_tokens = {"<tool_call>bogus", "<tool_call>", "now</tool_call>", "plain", "x", "y", "z", "STOP"};
+    uint32_t vocab() const override { return guard_test ? uint32_t(guard_tokens.size()) : 0; }
     uint32_t chunk = 5;
     uint32_t stop_at = 0;                    // the depth at which the "model" emits kStop (0 = never)
     std::atomic<int> fail_stage{-1};         // inject: stage s fails its next step
@@ -120,6 +130,43 @@ struct FakeModel final : ie::LanesModel {
         pipeline_on = pipeline;
         round_mark.assign(caps.size(), {0u, 0u});
         round_rows.resize(caps.size());
+    }
+
+    FakeModel(std::vector<uint32_t> caps, bool pipeline, bool grouped)
+        : st(caps.size()), cap(caps),
+          pipe(uint32_t(caps.size()), 8, 1, 2, [this](uint32_t s, const ie::Glm5LanePipe::Step& x) { return stage(s, x); },
+               [this](uint32_t s, std::span<const ie::Glm5LanePipe::Step> xs, float*) {
+                   for (const auto& x : xs) if (auto e = stage(s, x); !e.empty()) return e;
+                   return std::string();
+               }, 4, 0, pipeline) {
+        pipeline_on = pipeline; rows_test = grouped;
+        round_mark.assign(caps.size(), {0u, 0u});
+        round_rows.resize(caps.size());
+    }
+    bool rows() const override { return rows_test; }
+    std::string pipe_start_rows(DoneFn done, RowsDoneFn rows_done) override {
+        return pipe.start(std::move(done), std::move(rows_done));
+    }
+    std::string sample_rows(std::span<const uint32_t> lanes, std::span<const ie::LanesSampling* const> sp,
+                            std::span<const std::span<const int32_t>> windows, std::span<const uint64_t> seeds,
+                            std::span<int32_t> picks) override {
+        if (lanes.size() > 1) ++grouped_samples;
+        auto err = LanesModel::sample_rows(lanes, sp, windows, seeds, picks);
+        if (lanes.size() > 1 && err.empty()) {
+            const int inject = inject_group.exchange(0);
+            if (inject == 3) { ++device_error_groups; throw std::runtime_error("injected sampler device failure"); }
+            if (inject == 1 || inject == 2) {
+                const size_t r = inject == 1 ? 0 : lanes.size() - 1;
+                std::vector<_Float16> masked(guard_tokens.size(), _Float16(-std::numeric_limits<float>::infinity()));
+                if (!ie::lanes_filter_half(masked, *sp[r]->filter)) {
+                    picks[r] = ie::kLanesNoSelectableToken;
+                    masked_prompt = st[lanes[r]].seq[1].front();
+                    ++mixed_mask_groups;
+                }
+            }
+            if (std::find(picks.begin(), picks.end(), ie::kLanesNoSelectableToken) != picks.end()) ++grouped_masks;
+        }
+        return err;
     }
 
     std::string forward(uint32_t lane, uint32_t s, const int32_t* ids, uint32_t T, uint32_t pos0) {
@@ -245,7 +292,21 @@ struct FakeModel final : ie::LanesModel {
         return {};
     }
     std::string reset_lane(uint32_t lane) override { st[lane] = St{}; return pipe.reset_lane(lane); }   // as Flash-Next's
-    int32_t sample(uint32_t lane, bool first, const ie::LanesSampling&, std::span<const int32_t>, uint64_t seed, std::string&) override {
+    int32_t sample(uint32_t lane, bool first, const ie::LanesSampling& sp, std::span<const int32_t>, uint64_t seed, std::string& err) override {
+        if (guard_test) {
+            std::vector<_Float16> lg(guard_tokens.size(), _Float16(-10.f));
+            lg[0] = _Float16(10.f);   // malformed call: always tempting, never valid
+            const int32_t want = guard_long ? (seed >= 40 ? kStop : seed % 2 == 0 ? 1 : 2)
+                                           : (seed % 3 == 0 ? 1 : seed % 3 == 1 ? 2 : kStop);
+            lg[size_t(want)] = _Float16(9.f);
+            if (guard_all_masked_at >= 0 && seed == uint64_t(guard_all_masked_at))
+                std::fill(lg.begin(), lg.end(), _Float16(-std::numeric_limits<float>::infinity()));
+            if (sp.filter) {
+                ++filtered;
+                if (!ie::lanes_filter_half(lg, *sp.filter)) return ie::kLanesNoSelectableToken;
+            }
+            return int32_t(std::max_element(lg.begin(), lg.end()) - lg.begin());
+        }
         const St& L = st[lane];
         return id_of(first ? L.kept : L.h, seed, stop_at, L.seq[1].size());
     }
@@ -253,7 +314,7 @@ struct FakeModel final : ie::LanesModel {
     bool is_stop(int32_t id) const override { return id == kStop; }
     std::string detok(std::span<const int32_t> out) const override {
         std::string s;
-        for (int32_t id : out) s += std::to_string(id) + ",";
+        for (int32_t id : out) s += guard_test ? guard_tokens.at(size_t(id)) : std::to_string(id) + ",";
         return s;
     }
     std::string pipe_start(DoneFn d) override { return pipe.start(std::move(d)); }
@@ -673,6 +734,138 @@ void test_serve() {
         s.shutdown();   // idempotent
     }
     check(true, "teardown with the pipe and the serial worker joined");
+}
+
+// A guard needs to advance after each sampled token. MTP must fall back for the
+// entire guarded request, including free text, while later unguarded work still drafts.
+void test_guarded_draft_fallback() {
+    FakeModel m({400, 400});
+    m.draft_V = 3;
+    m.guard_test = true;
+    ie::LanesServe::Options o;
+    o.draft = true;
+    ie::LanesServe serve(m, o);
+    std::string err;
+    auto base = ie::ToolGuard::make(R"([{"name":"now","parameters":{"properties":{}}}])", ie::ToolGuard::glm_tags(), err);
+    auto required = base->with_choice("required", err);
+    Req a(prompt_of(12, 200), 12, 0), b(prompt_of(13, 300), 12, 0);
+    a.rq.guard = base; b.rq.guard = required;
+    a.rq.guard_think = b.rq.guard_think = false;
+    std::thread ta([&] { a.run(serve); }), tb([&] { b.run(serve); });
+    ta.join(); tb.join();
+    for (const auto* r : {&a, &b})
+        check(r->res.finish_reason == "stop" && r->res.text == "<tool_call>now</tool_call>" && r->streamed == r->res.text,
+              "guarded MTP fallback: concurrent auto/required request emits only the valid call");
+    check(m.drafts == 0 && m.keeps == 0 && m.filtered == 6 && m.bad == 0,
+          "guarded MTP fallback: every first/decode sample filtered, no speculative round");
+    Req cancelled(prompt_of(14, 500), 12, 0);
+    cancelled.rq.guard = required; cancelled.rq.guard_think = false; cancelled.cancel_after = 1;
+    cancelled.run(serve);
+    check(cancelled.res.finish_reason == "abort" && m.drafts == 0, "guarded MTP fallback: cancellation stays on plain steps");
+    m.guard_test = false;
+    Req plain(prompt_of(15, 600), 30, 11);
+    plain.run(serve);
+    check(m.drafts > 0 && plain.res.text == text_of(ref_ids(plain.ids, 30, 11, 0)) && m.bad == 0 && m.keep_bad == 0,
+          "guarded MTP fallback: reused unguarded lanes still draft and match the reference");
+    serve.shutdown();
+}
+
+void test_guarded_half_sampling() {
+    std::string err;
+    auto base = ie::ToolGuard::make(R"([{"name":"now","parameters":{"properties":{}}}])", ie::ToolGuard::glm_tags(), err);
+    auto required = base->with_choice("required", err);
+    for (bool grouped : {false, true}) {
+        FakeModel m({400, 400, 400, 400}, false, grouped);
+        m.guard_test = true; m.guard_long = grouped;
+        ie::LanesServe serve(m, {});
+        Req solo(prompt_of(12, 700), 60, 0);
+        solo.rq.guard = required; solo.rq.guard_think = false;
+        solo.run(serve);
+        std::string expected;
+        for (int n = 0; n < (grouped ? 20 : 1); ++n) expected += "<tool_call>now</tool_call>";
+        check(solo.res.finish_reason == "stop" && solo.res.text == expected && solo.streamed == expected,
+              "half guard: one active request filters first and decode tokens");
+        if (grouped) {
+            std::vector<std::unique_ptr<Req>> requests;
+            std::vector<std::thread> workers;
+            for (int i = 0; i < 4; ++i) {
+                requests.push_back(std::make_unique<Req>(prompt_of(12, 800 + 100*i), 60, 0));
+                requests.back()->rq.guard = i % 2 ? required : base;
+                requests.back()->rq.guard_think = false;
+            }
+            for (auto& rq : requests) workers.emplace_back([&serve, r = rq.get()] { r->run(serve); });
+            for (auto& t : workers) t.join();
+            for (const auto& r : requests)
+                check(r->res.finish_reason == "stop" && r->res.text == expected && r->streamed == expected,
+                      "half guard: grouped auto/required requests keep independent states");
+            check(m.grouped_samples > 0, "half guard: sample_rows handled groups larger than one");
+            // Each empty row fails independently, without committing a sentinel.
+            m.guard_all_masked_at = 10;
+            workers.clear();
+            for (auto& rq : requests) { rq->streamed.clear(); rq->pieces = 0; }
+            for (auto& rq : requests) workers.emplace_back([&serve, r = rq.get()] { r->run(serve); });
+            for (auto& t : workers) t.join();
+            for (const auto& r : requests) {
+                auto state = r->rq.guard->start(false);
+                check(r->res.finish_reason.find("no selectable token") != std::string::npos &&
+                      r->res.completion_tokens == 10 && r->rq.guard->feed(state, r->streamed),
+                      "half guard: each grouped empty row fails at its own token without committing a fallback pick");
+            }
+            check(m.grouped_masks > 0, "half guard: actual multi-lane sample_rows carried row-local mask failures");
+            m.guard_all_masked_at = -1;
+            for (int inject : {1, 2, 3}) {
+                workers.clear();
+                for (auto& rq : requests) { rq->streamed.clear(); rq->pieces = 0; }
+                m.masked_prompt = -1;
+                m.inject_group = inject;
+                const auto mixed_before = m.mixed_mask_groups.load();
+                const auto devices_before = m.device_error_groups.load();
+                for (auto& rq : requests) workers.emplace_back([&serve, r = rq.get()] { r->run(serve); });
+                for (auto& t : workers) t.join();
+                unsigned failed = 0, healthy = 0;
+                for (const auto& r : requests) {
+                    if (r->res.finish_reason.find("error:") == 0) {
+                        ++failed;
+                        auto state = r->rq.guard->start(false);
+                        check(r->res.text.empty() && r->rq.guard->feed(state, r->streamed),
+                              "half guard: failed group row never emits or advances guard over sentinel");
+                        if (inject != 3)
+                            check(r->ids.front() == m.masked_prompt &&
+                                  r->res.finish_reason.find("no selectable token") != std::string::npos,
+                                  "half guard: only the injected empty row fails");
+                        else check(r->res.finish_reason.find("injected sampler device failure") != std::string::npos,
+                                   "half guard: device exception remains a group error");
+                    } else {
+                        ++healthy;
+                        check(r->res.finish_reason == "stop" && r->res.text == expected && r->streamed == expected,
+                              "half guard: healthy sibling completes independently with unchanged reply");
+                    }
+                }
+                if (inject != 3)
+                    check(failed == 1 && healthy == 3 && m.mixed_mask_groups == mixed_before + 1,
+                          "half guard: first/last empty row shares a real group with a healthy sibling");
+                else check(failed >= 2 && m.device_error_groups == devices_before + 1,
+                           "half guard: device exception fails every member of the affected group");
+            }
+        }
+        for (int failure_seed : {0, 1}) {
+            m.guard_all_masked_at = failure_seed;
+            Req failed(prompt_of(12, 1400 + failure_seed*100), 60, 0);
+            failed.rq.guard = required; failed.rq.guard_think = false;
+            failed.run(serve);
+            check(failed.res.finish_reason.find("no selectable token") != std::string::npos &&
+                  failed.res.text.empty() && failed.streamed == (failure_seed ? "<tool_call>" : "") &&
+                  failed.res.completion_tokens == uint32_t(failure_seed),
+                  "half guard: empty first/decode candidate set errors without emitting a fallback id");
+        }
+        m.guard_all_masked_at = -1;
+        Req retry(prompt_of(12, 1600), 60, 0);
+        retry.rq.guard = required; retry.rq.guard_think = false;
+        retry.run(serve);
+        check(retry.res.finish_reason == "stop" && retry.res.text == expected && m.bad == 0,
+              "half guard: retry after empty candidates resets state and succeeds");
+        serve.shutdown();
+    }
 }
 
 // 2026-10-21: MTP draft rounds (LanesServe::Options::draft) never change a reply: alone, with three lanes' rounds in flight
@@ -1103,6 +1296,8 @@ int main() {
     test_lane_pipeline();
     test_abort_pipeline();
     test_draft_rounds();
+    test_guarded_draft_fallback();
+    test_guarded_half_sampling();
     std::printf("%s\n", g_fail ? "LANES SERVE TEST: FAIL" : "LANES SERVE TEST: PASS");
     return g_fail ? 1 : 0;
 }

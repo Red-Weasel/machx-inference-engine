@@ -11,6 +11,9 @@
 // kernels.
 //
 // usage: ie-qwen4exp-profile <model.gguf> [gpu] [ctx] [depth]
+// IE_PROFILE_TOOL_TURNS=N: after the depth advance, measure N synthetic 1K continuations interleaved with
+// 32 decode steps, then exit. IE_PROFILE_TOOL_LOGITS=<file> dumps the complete logits after each chunk and
+// its decode tail for cross-process byte comparison. This one-card probe is NOT the served two-card benchmark.
 #include "ie/gguf.hpp"
 #include "ie/kernel_profiler.hpp"
 #include "ie/model_config.hpp"
@@ -27,8 +30,15 @@
 using namespace ie;
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: %s <model.gguf> [gpu]\n", argv[0]); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: %s <model.gguf> [gpu] [ctx] [depth]\n", argv[0]); return 2; }
     const uint32_t ordinal = argc > 2 ? uint32_t(std::atoi(argv[2])) : 0;
+    int tool_turns = 0;
+    if (const char* v = std::getenv("IE_PROFILE_TOOL_TURNS")) {
+        tool_turns = std::atoi(v);
+        if (tool_turns < 1 || tool_turns > 32) {
+            std::fprintf(stderr, "IE_PROFILE_TOOL_TURNS must be 1..32\n"); return 2;
+        }
+    }
 
     // Without IE_QUEUE_PROFILING=1 the queue carries no event times: the tool then prints the true wall times and the host
     // counters only (the second run the profile needs -- the profiling queue inflates wall).
@@ -92,6 +102,60 @@ int main(int argc, char** argv) {
         pos += 1024;
     }
     if (depth_arg) std::printf("== advanced to position %u (ctx %u) ==\n", pos, ctx_arg);
+    if (tool_turns) {
+        if (uint64_t(pos) + 32 + uint64_t(tool_turns) * 1056 > ctx_arg) {
+            std::fprintf(stderr, "tool turns: require 1..32 turns and context room for 32 warmup + 1056 tokens/turn\n");
+            return 2;
+        }
+        struct Dump {
+            FILE* file = nullptr;
+            ~Dump() { if (file) std::fclose(file); }
+        } dump;
+        if (const char* path = std::getenv("IE_PROFILE_TOOL_LOGITS")) {
+            dump.file = std::fopen(path, "wb");
+            if (!dump.file) { std::perror("tool logits"); return 1; }
+        }
+        auto save_logits = [&]() {
+            if (!dump.file) return true;
+            std::vector<sycl::half> logits(cfg.vocab);
+            alloc.queue().memcpy(logits.data(), m.logits(), logits.size() * sizeof(sycl::half)).wait();
+            return std::fwrite(logits.data(), sizeof(sycl::half), logits.size(), dump.file) == logits.size();
+        };
+        auto decode = [&]() -> bool {
+            for (unsigned i = 0; i < 32; ++i) {
+                // Fixed teacher-forced tokens keep both arms on the same workload even if logits diverge.
+                const int32_t id = int32_t((1000ull + uint64_t(pos) * 31) % cfg.vocab);
+                if (auto e = m.forward(&id, 1, pos, nullptr); !e.empty()) {
+                    std::fprintf(stderr, "tool decode: %s\n", e.c_str()); return false;
+                }
+                ++pos;
+            }
+            return true;
+        };
+        m.prefill_stats_on_ = true; // per-forward submitted bytes / hit-wave counters, without profiling queues
+        std::printf("== synthetic tool turns: one card, %d turns, queue_profiling=%d; not a serving benchmark ==\n", tool_turns, int(kprof));
+        if (!decode()) return 1;
+        for (int turn = 0; turn < tool_turns; ++turn) {
+            std::vector<int32_t> chunk(1024);
+            for (unsigned i = 0; i < chunk.size(); ++i)
+                chunk[i] = int32_t((2000ull + uint64_t(pos) * 131 + uint64_t(i) * 97) % cfg.vocab);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (auto e = m.forward(chunk.data(), uint32_t(chunk.size()), pos, nullptr); !e.empty()) {
+                std::fprintf(stderr, "tool prefill: %s\n", e.c_str()); return 1;
+            }
+            const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            pos += uint32_t(chunk.size());
+            if (!save_logits()) { std::fprintf(stderr, "tool logits: write failed\n"); return 1; }
+            const auto d0 = std::chrono::steady_clock::now();
+            if (!decode()) return 1;
+            const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d0).count();
+            if (!save_logits()) { std::fprintf(stderr, "tool logits: write failed\n"); return 1; }
+            std::printf("tool_turn=%d end_pos=%u prefill_rows=1024 prefill_ms=%.3f decode_rows=32 decode_ms=%.3f\n",
+                        turn, pos, prefill_ms, decode_ms);
+        }
+        if (dump.file && std::fflush(dump.file) != 0) { std::perror("tool logits flush"); return 1; }
+        return 0;
+    }
     // Warm the expert cache to steady state before measuring.
     for (int wsteps = 0; wsteps < 24; ++wsteps) { m.forward(&tok, 1, pos, nullptr); ++pos; }
     m.ecache_hits = m.ecache_misses = 0;

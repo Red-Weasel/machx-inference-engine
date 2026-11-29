@@ -1,6 +1,9 @@
 // tests/tool_guard_test.cpp -- ToolGuard (tagged + DSML) on hand-written replies (g++ -std=c++20 -Iinclude -I<nlohmann> tests/tool_guard_test.cpp src/engine/tool_guard.cpp)
 #include "ie/tool_guard.hpp"
 #include <cstdio>
+#include <algorithm>
+#include <chrono>
+#include <fstream>
 using ie::ToolGuard;
 static int bad = 0;
 static void check(const ToolGuard& g, bool think, const char* text, bool want_ok, bool want_stop, const char* what) {
@@ -11,7 +14,187 @@ static void check(const ToolGuard& g, bool think, const char* text, bool want_ok
     if (!pass) ++bad;
     std::printf("%s %-46s ok=%d stop=%d\n", pass ? "PASS" : "FAIL", what, ok, stop);
 }
-int main() {
+// Compare the production filter with exhaustive feed() at every byte boundary. The
+// vocabulary exceeds both old shortlists (48/256); valid tail logits must survive too.
+static void filter_cases(const ToolGuard& base, const std::string& reply, uint32_t& modes) {
+    for (const char* choice : {"auto", "none", "required", "fn:now"}) {
+        std::string err;
+        auto g = base.with_choice(choice, err);
+        std::vector<std::string> pieces(320, "ordinary text");
+        pieces.insert(pieces.end(), {"", "<", "</think>", "</think>ordinary", "<tool_call>bogus", "STOP"});
+        const int32_t stop_id = int32_t(pieces.size() - 1);
+        for (size_t i = 0; i < reply.size(); ++i) pieces.push_back(reply.substr(i));
+        pieces.push_back("</think>" + reply);
+        for (bool think : {false, true}) {
+            ie::LaneGuard lane;
+            lane.g = g.get(); lane.st = g->start(think); lane.pieces = &pieces;
+            lane.stop = [=](int32_t id) { return id == stop_id; };
+            const std::string text = (think ? "reasoning</think>" : "") + reply;
+            bool pass = true;
+            for (size_t n = 0;; ++n) {
+                modes |= uint32_t(1) << uint8_t(lane.st.mode);
+                std::vector<float> logits(pieces.size());
+                for (size_t i = 0; i < logits.size(); ++i) logits[i] = 10.f - float(i) / 1000.f;
+                const auto before = logits;
+                const auto state = lane.st;
+                lane.apply(logits);
+                for (size_t i = 0; i < logits.size(); ++i) {
+                    auto trial = state;
+                    const bool valid = int32_t(i) == stop_id ? g->may_stop(state) : g->feed(trial, pieces[i]);
+                    pass &= valid ? logits[i] == before[i] : logits[i] <= -1e30f;
+                }
+                pass &= lane.st.mode == state.mode && lane.st.buf == state.buf && lane.st.calls == state.calls &&
+                        lane.st.tool == state.tool && lane.st.param == state.param && lane.st.used == state.used &&
+                        lane.st.ws == state.ws && lane.st.keys == state.keys;
+                if (n == text.size()) break;
+                auto next = state;
+                if (!g->feed(next, std::string_view(text).substr(n, 1))) break;
+                lane.st = std::move(next);
+            }
+            if (!pass) ++bad;
+            std::printf("%s exhaustive filter choice=%s think=%d\n", pass ? "PASS" : "FAIL", choice, think);
+        }
+    }
+}
+
+// The retained suffix must be equivalent even when a token closes a value and
+// continues into another parameter/call. An uncompressed state is the oracle.
+static void long_string_cases(const ToolGuard& g, const std::string& opening, const std::string& close,
+                              const std::string& finish) {
+    bool pass = true;
+    for (size_t n = 0; n < close.size(); ++n) {
+        auto compact = g.start(false);
+        const std::string value = std::string(8192, 'x') + "<not-a-close>" + close.substr(0, n);
+        pass &= g.feed(compact, opening + value);
+        pass &= compact.buf.size() < close.size();
+        auto full = compact;
+        full.buf = value;
+        std::vector<std::string> pieces = {"text", "<", ">", "\n", "", close, close.substr(n),
+            close.substr(n) + finish, close.substr(n) + "<invalid>", "</not-a-close>", "STOP"};
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            auto a = compact, b = full;
+            pass &= g.feed(a, pieces[i]) == g.feed(b, pieces[i]);
+        }
+        ie::LaneGuard lane;
+        lane.g = &g; lane.st = compact; lane.pieces = &pieces;
+        lane.stop = [&](int32_t id) { return size_t(id) + 1 == pieces.size(); };
+        std::vector<float> logits(pieces.size(), 1.f);
+        lane.apply(logits);
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            auto trial = full;
+            const bool ok = i + 1 == pieces.size() ? g.may_stop(full) : g.feed(trial, pieces[i]);
+            pass &= ok ? logits[i] == 1.f : logits[i] <= -1e30f;
+        }
+    }
+    if (!pass) ++bad;
+    std::printf("%s bounded string suffix: %s\n", pass ? "PASS" : "FAIL", close.c_str());
+}
+
+static void long_typed_cases(const ToolGuard& g, const std::string& opening, const std::string& close,
+                             const std::string& value) {
+    ie::LaneGuard lane;
+    lane.g = &g; lane.st = g.start(false);
+    bool pass = g.feed(lane.st, opening + value);
+    std::vector<std::string> pieces = {"x", "0", "<", "\n", close, close + "bad", "<bad", "STOP"};
+    lane.pieces = &pieces;
+    lane.stop = [](int32_t id) { return id == 7; };
+    for (size_t n = 0; n < close.size(); ++n) {
+        auto saved = lane.st;
+        if (!g.feed(lane.st, std::string_view(close).substr(0, n))) { lane.st = saved; continue; }
+        pieces.push_back(close.substr(n));
+        std::vector<float> logits(pieces.size(), 1.f);
+        lane.apply(logits);
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            auto trial = lane.st;
+            const bool ok = i == 7 ? g.may_stop(lane.st) : g.feed(trial, pieces[i]);
+            pass &= ok ? logits[i] == 1.f : logits[i] <= -1e30f;
+        }
+        pieces.pop_back();
+        lane.st = saved;
+    }
+    if (!pass) ++bad;
+    std::printf("%s reusable typed-value trial: %s\n", pass ? "PASS" : "FAIL", close.c_str());
+}
+
+static void half_mask_cases(const ToolGuard& base) {
+    const float inf = std::numeric_limits<float>::infinity();
+    std::string err;
+    auto required = base.with_choice("required", err);
+    ie::LaneGuard lane;
+    lane.g = required.get(); lane.st = required->start(false);
+    std::vector<std::string> pieces = {"<tool_call>", "ordinary", "<tool_call>", "<tool_call>", "<tool_call>"};
+    lane.pieces = &pieces;
+    // Highest valid token was already excluded; a legitimate minimum-half logit
+    // must beat rejected high logits, without clipping any surviving value.
+    std::vector<_Float16> row = {_Float16(-inf), _Float16(12.f), _Float16(-65504.f),
+                                _Float16(std::nanf("")), _Float16(inf)};
+    bool pass = ie::lanes_filter_half(row, lane) && float(row[2]) == -65504.f;
+    for (size_t i : {0u, 1u, 3u, 4u}) pass &= float(row[i]) == -inf;
+    row[2] = _Float16(-inf);
+    pass &= !ie::lanes_filter_half(row, lane);
+    // Preserve the mask from before sampling_penalties clamped it to -65504.
+    std::vector<_Float16> before(pieces.size(), _Float16(-inf));
+    row.assign(pieces.size(), _Float16(-65504.f));
+    pass &= !ie::lanes_filter_half(row, lane, std::span<const _Float16>(before));
+    row.clear();
+    pass &= !ie::lanes_filter_half(row, lane);
+    // Full vocabulary survives unchanged, so top_k = 0, 1, 40, 1024, or >1024
+    // cannot truncate the valid set or alter the mass used by top-p.
+    pieces.assign(4096, "<tool_call>");
+    row.assign(pieces.size(), _Float16(-61024.f));
+    pieces[0] = "bad"; row[0] = _Float16(10.f);
+    pass &= ie::lanes_filter_half(row, lane) && float(row[0]) == -inf;
+    for (size_t i = 1; i < row.size(); ++i) pass &= float(row[i]) == -61024.f;
+    if (!pass) ++bad;
+    std::printf("%s half adapter: clipping, existing masks, nonfinite, empty, and full valid tail\n", pass ? "PASS" : "FAIL");
+}
+
+// Optional CPU-only timing using a decoded tokenizer vocabulary supplied as a
+// length-prefixed binary string array (uint32 count, then uint32 size + bytes). Setup and file IO are excluded; each row simulates one
+// complete host half adapter invocation at the Qwen vocabulary size.
+static int bench(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    uint32_t count = 0;
+    in.read(reinterpret_cast<char*>(&count), sizeof(count));
+    std::vector<std::string> pieces(count);
+    for (auto& piece : pieces) {
+        uint32_t size = 0;
+        in.read(reinterpret_cast<char*>(&size), sizeof(size));
+        piece.resize(size);
+        in.read(piece.data(), size);
+    }
+    if (!in || pieces.empty()) return 1;
+    std::string err;
+    auto g = ToolGuard::make_xml(R"([{"name":"write_file","parameters":{"properties":{"content":{"type":"string"}},"required":["content"]}}])", err);
+    ie::LaneGuard lane;
+    lane.g = g.get(); lane.pieces = &pieces;
+    constexpr int reps = 30;
+    std::vector<_Float16> row(pieces.size()), original(pieces.size());
+    for (size_t i = 0; i < original.size(); ++i) original[i] = _Float16(float(int(i % 127) - 63) / 8.f);
+    for (size_t bytes : {size_t(0), size_t(8192), size_t(65536)}) {
+        lane.st = g->start(false);
+        if (!g->feed(lane.st, "<tool_call>\n<function=write_file>\n<parameter=content>\n" + std::string(bytes, 'x'))) return 1;
+        for (const char* suffix : {"", "</param"}) {
+            auto saved = lane.st;
+            if (!g->feed(lane.st, suffix)) return 1;
+            std::vector<double> times;
+            for (int r = 0; r < reps; ++r) {
+                row = original;
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!ie::lanes_filter_half(row, lane)) return 1;
+                times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            std::sort(times.begin(), times.end());
+            std::printf("CPU guard vocab=%zu string_bytes=%zu suffix='%s' state_bytes=%zu reps=%d p50=%.3fms p95=%.3fms\n",
+                        pieces.size(), bytes, suffix, lane.st.buf.size(), reps, times[reps/2], times[reps*95/100]);
+            lane.st = std::move(saved);
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--bench") return bench(argv[2]);
     const char* tools = R"([{"type":"function","function":{"name":"run_bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}}},
       {"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["text","hex"]},"opts":{"type":"object"},"fast":{"type":"boolean"},"scale":{"type":"number"}},"required":["path"]}}},
       {"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}])";
@@ -106,6 +289,37 @@ int main() {
         check(*pt, false, "<tool_call>run_bash<param_key>timeout_x", false, false, "prompt name: listed tools keep their schema");
     }
     check(*g, false, "<tool_call>web_fetch<", false, false, "no prompt: unlisted refused");
+    long_string_cases(*g, "<tool_call>run_bash<param_key>command</param_key><param_value>", "</param_value>", "</tool_call>");
+    long_string_cases(*g2, "<tool_call>run_bash<arg_key>command</arg_key><arg_value>", "</arg_value>", "</tool_call>");
+    long_string_cases(*d, O + I + "run_bash\">\n" + P + "command\" string=\"true\">", PC, IC + CC);
+    long_string_cases(*x, "<tool_call>\n<function=run_bash>\n<parameter=command>\n", "</parameter>", "\n</function>\n</tool_call>");
+    const std::string json_value = "{\"content\":\"" + std::string(8192, 'x') + "\"}";
+    long_typed_cases(*g, "<tool_call>read_file<param_key>opts</param_key><param_value>", "</param_value>", json_value);
+    long_typed_cases(*d, O + I + "read_file\">\n" + P + "opts\" string=\"false\">", PC, json_value);
+    long_typed_cases(*x, "<tool_call>\n<function=read_file>\n<parameter=opts>\n", "</parameter>", json_value);
+    half_mask_cases(*g);
+    uint32_t modes = 0;
+    const std::string tagged = "<tool_call>read_file<param_key>path</param_key><param_value>a</param_value>"
+                               "<param_key>fast</param_key><param_value>true</param_value></tool_call>";
+    filter_cases(*g, tagged, modes);
+    filter_cases(*g2, "<tool_call>run_bash<arg_key>command</arg_key><arg_value>x</arg_value></tool_call>", modes);
+    filter_cases(*d, O + I + "read_file\">\n" + P + "path\" string=\"true\">a" + PC + IC + CC, modes);
+    filter_cases(*x, "<tool_call>\n<function=run_bash>\n<parameter=command>\nx\n</parameter>\n</function>\n</tool_call>", modes);
+    const uint32_t all_modes = (uint32_t(1) << (uint8_t(ToolGuard::Mode::kXAfterFn) + 1)) - 1;
+    if (modes != all_modes) { ++bad; std::printf("FAIL filter mode coverage: %x expected %x\n", modes, all_modes); }
+    // Common text has no parser work; partial tags and required free text do.
+    auto free = g->start(false);
+    bool shortcut = g->text_trigger(free) != 0 && gr->text_trigger(free) == 0;
+    g->feed(free, "<tool_cal");
+    shortcut &= g->text_trigger(free) == 0;
+    if (!shortcut) { ++bad; std::puts("FAIL free-text shortcut boundaries"); }
+    // A smaller pieces table must not leave unknown ids eligible, nor promote a prior mask.
+    std::vector<std::string> tiny = {"text"};
+    ie::LaneGuard lane;
+    lane.g = g.get(); lane.st = g->start(false); lane.pieces = &tiny;
+    std::vector<float> lg = {1.f, 2.f, -3e30f};
+    lane.apply(lg);
+    if (lg[0] != 1.f || lg[1] > -1e30f || lg[2] != -3e30f) { ++bad; std::puts("FAIL missing pieces mask"); }
     std::printf("%s (%d failed)\n", bad ? "FAILED" : "ALL PASS", bad);
     return bad ? 1 : 0;
 }

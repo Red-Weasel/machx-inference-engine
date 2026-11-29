@@ -805,16 +805,34 @@ struct Q4eBundle {
 // stage 1 runs B's layers and leaves the logits in B.logits(); the done callback samples them on card 1 with the engine's
 // own GPU sampler (the kernels --parallel 1 runs on card 0), so a lane's ids are the serial loop's.
 
-// 2026-11-20: the tool-call guard on a model that samples on the card -- the row (after the penalties) to the host, the
-// guard's mask, back (V halves each way, ~0.1 ms against a ~25 ms step; only for a request with tools)
-static void guard_mask_half(sycl::queue& q, sycl::half* lg, uint32_t V, const LanesFilter& f) {
-    std::vector<sycl::half> h(V);
+// Guarded Qwen lane rows: retain masks across the GPU penalty clamp, apply the
+// grammar on the host, and return false if no finite candidate survives. No draw
+// may run on an empty row (the device sampler's fallback is token zero).
+static bool guard_mask_half(sycl::queue& q, sycl::half* lg, uint32_t V, const LanesSampling& sp,
+                            const int32_t* recent, uint32_t n_recent) {
+    // 2026-11-28: in ordinary text almost no token is invalid, and which ones are does not depend on the logits: the
+    // guard names them and they are ruled out on the card (after the penalties, so nothing can raise them again). The
+    // whole row goes to the host and back only in a restricted state (inside a call's tags, names and typed values).
+    if (const auto* lgd = dynamic_cast<const LaneGuard*>(sp.filter)) {
+        std::vector<int32_t> ids;
+        if (lgd->sparse_forbidden(ids, V) && ids.size() <= 64) {
+            if (n_recent && sp.penalties())
+                sampling_penalties(q, lg, V, recent, n_recent, sp.repeat_penalty, sp.presence_penalty, sp.frequency_penalty);
+            const sycl::half off(-std::numeric_limits<float>::infinity());
+            for (int32_t id : ids) q.fill(lg + id, off, 1);
+            return true;
+        }
+    }
+    std::vector<sycl::half> h(V), before;
     q.memcpy(h.data(), lg, size_t(V) * sizeof(sycl::half)).wait();
-    std::vector<float> w(V);
-    for (uint32_t i = 0; i < V; ++i) w[i] = float(h[i]);
-    f.apply(w);
-    for (uint32_t i = 0; i < V; ++i) h[i] = w[i] < -60000.f ? sycl::half(-65504.f) : h[i];
+    if (n_recent && sp.penalties()) {
+        before = h;
+        sampling_penalties(q, lg, V, recent, n_recent, sp.repeat_penalty, sp.presence_penalty, sp.frequency_penalty);
+        q.memcpy(h.data(), lg, size_t(V) * sizeof(sycl::half)).wait();
+    }
+    if (!lanes_filter_half(h, *sp.filter, std::span<const sycl::half>(before))) return false;
     q.memcpy(lg, h.data(), size_t(V) * sizeof(sycl::half)).wait();
+    return true;
 }
 // the request's tools for the Qwen family's lanes: chat() renders the prompt and reaches the lanes through generate(),
 // on this same thread
@@ -1270,10 +1288,12 @@ public:
         try {
             if (!window.empty()) {
                 q.memcpy(recent_[lane], window.data(), window.size() * sizeof(int32_t));
-                sampling_penalties(q, lg, V, recent_[lane], uint32_t(window.size()), sp.repeat_penalty, sp.presence_penalty,
+                if (!sp.filter) sampling_penalties(q, lg, V, recent_[lane], uint32_t(window.size()), sp.repeat_penalty, sp.presence_penalty,
                                    sp.frequency_penalty);
             }
-            if (sp.filter) guard_mask_half(q, lg, V, *sp.filter);   // the tool-call guard
+            if (sp.filter && !guard_mask_half(q, lg, V, sp, recent_[lane], uint32_t(window.size()))) {
+                return kLanesNoSelectableToken;
+            }
             sample_softmax_topk_topp(q, lg, pick_[lane], V, sp.temperature, sp.top_k, sp.top_p, sp.min_p, seed);
             q.memcpy(&pick, pick_[lane], sizeof(pick)).wait();
         } catch (const sycl::exception& x) { err = x.what(); }
@@ -1297,10 +1317,15 @@ public:
                 sycl::half* lg = lg_[lane];
                 if (!windows[r].empty()) {
                     q.memcpy(recent_[lane], windows[r].data(), windows[r].size() * sizeof(int32_t));
-                    sampling_penalties(q, lg, V, recent_[lane], uint32_t(windows[r].size()), s.repeat_penalty, s.presence_penalty,
+                    if (!s.filter) sampling_penalties(q, lg, V, recent_[lane], uint32_t(windows[r].size()), s.repeat_penalty, s.presence_penalty,
                                        s.frequency_penalty);
                 }
-                if (s.filter) guard_mask_half(q, lg, V, *s.filter);
+                if (s.filter && !guard_mask_half(q, lg, V, s, recent_[lane], uint32_t(windows[r].size()))) {
+                    // Initialize this result slot without drawing from the empty row.
+                    // The common readback preserves this row-local failure alongside healthy picks.
+                    q.fill(picks_dev_ + r, kLanesNoSelectableToken, 1);
+                    continue;
+                }
                 sample_softmax_topk_topp(q, lg, picks_dev_ + r, V, s.temperature, s.top_k, s.top_p, s.min_p, seeds[r]);
             }
             q.memcpy(picks_host_, picks_dev_, G * sizeof(int32_t)).wait();
@@ -4634,10 +4659,12 @@ public:
         try {
             if (!window.empty()) {
                 m_.fleet()->dev(m_.head_dev()).h2d_async(recent_[lane], window.data(), window.size() * sizeof(int32_t));
-                sampling_penalties(q, lg, V_, recent_[lane], uint32_t(window.size()), sp.repeat_penalty, sp.presence_penalty,
+                if (!sp.filter) sampling_penalties(q, lg, V_, recent_[lane], uint32_t(window.size()), sp.repeat_penalty, sp.presence_penalty,
                                    sp.frequency_penalty);
             }
-            if (sp.filter) guard_mask_half(q, lg, V_, *sp.filter);   // the tool-call guard
+            if (sp.filter && !guard_mask_half(q, lg, V_, sp, recent_[lane], uint32_t(window.size()))) {
+                return kLanesNoSelectableToken;
+            }
             sample_softmax_topk_topp(q, lg, pick_[lane], V_, sp.temperature, sp.top_k, sp.top_p, sp.min_p, seed);
             m_.fleet()->dev(m_.head_dev()).d2h(&pick, pick_[lane], sizeof(pick));   // pinned stage (issue #2)
         } catch (const sycl::exception& x) { err = x.what(); }
@@ -4661,10 +4688,15 @@ public:
                 sycl::half* lg = lg_[lane];
                 if (!windows[r].empty()) {
                     m_.fleet()->dev(m_.head_dev()).h2d_async(recent_[lane], windows[r].data(), windows[r].size() * sizeof(int32_t));
-                    sampling_penalties(q, lg, V_, recent_[lane], uint32_t(windows[r].size()), s.repeat_penalty, s.presence_penalty,
+                    if (!s.filter) sampling_penalties(q, lg, V_, recent_[lane], uint32_t(windows[r].size()), s.repeat_penalty, s.presence_penalty,
                                        s.frequency_penalty);
                 }
-                if (s.filter) guard_mask_half(q, lg, V_, *s.filter);
+                if (s.filter && !guard_mask_half(q, lg, V_, s, recent_[lane], uint32_t(windows[r].size()))) {
+                    // Initialize this result slot without drawing from the empty row.
+                    // The common readback preserves this row-local failure alongside healthy picks.
+                    q.fill(picks_dev_ + r, kLanesNoSelectableToken, 1);
+                    continue;
+                }
                 sample_softmax_topk_topp(q, lg, picks_dev_ + r, V_, s.temperature, s.top_k, s.top_p, s.min_p, seeds[r]);
             }
             q.memcpy(picks_host_, picks_dev_, G * sizeof(int32_t)).wait();
@@ -5511,10 +5543,12 @@ public:
         try {
             if (!window.empty()) {
                 m_.fleet()->dev(m_.head_dev()).h2d_async(recent_[lane], window.data(), window.size() * sizeof(int32_t));
-                sampling_penalties(q, lg, V_, recent_[lane], uint32_t(window.size()), sp.repeat_penalty, sp.presence_penalty,
+                if (!sp.filter) sampling_penalties(q, lg, V_, recent_[lane], uint32_t(window.size()), sp.repeat_penalty, sp.presence_penalty,
                                    sp.frequency_penalty);
             }
-            if (sp.filter) guard_mask_half(q, lg, V_, *sp.filter);   // the tool-call guard
+            if (sp.filter && !guard_mask_half(q, lg, V_, sp, recent_[lane], uint32_t(window.size()))) {
+                return kLanesNoSelectableToken;
+            }
             sample_softmax_topk_topp(q, lg, pick_[lane], V_, sp.temperature, sp.top_k, sp.top_p, sp.min_p, seed);
             m_.fleet()->dev(m_.head_dev()).d2h(&pick, pick_[lane], sizeof(pick));   // pinned stage (issue #2)
         } catch (const sycl::exception& x) { err = x.what(); }
@@ -5537,10 +5571,15 @@ public:
                 sycl::half* lg = lg_[lane];
                 if (!windows[r].empty()) {
                     m_.fleet()->dev(m_.head_dev()).h2d_async(recent_[lane], windows[r].data(), windows[r].size() * sizeof(int32_t));
-                    sampling_penalties(q, lg, V_, recent_[lane], uint32_t(windows[r].size()), s.repeat_penalty, s.presence_penalty,
+                    if (!s.filter) sampling_penalties(q, lg, V_, recent_[lane], uint32_t(windows[r].size()), s.repeat_penalty, s.presence_penalty,
                                        s.frequency_penalty);
                 }
-                if (s.filter) guard_mask_half(q, lg, V_, *s.filter);
+                if (s.filter && !guard_mask_half(q, lg, V_, s, recent_[lane], uint32_t(windows[r].size()))) {
+                    // Initialize this result slot without drawing from the empty row.
+                    // The common readback preserves this row-local failure alongside healthy picks.
+                    q.fill(picks_dev_ + r, kLanesNoSelectableToken, 1);
+                    continue;
+                }
                 sample_softmax_topk_topp(q, lg, picks_dev_ + r, V_, s.temperature, s.top_k, s.top_p, s.min_p, seeds[r]);
             }
             q.memcpy(picks_host_, picks_dev_, G * sizeof(int32_t)).wait();
@@ -5587,6 +5626,7 @@ public:
         return m_.lane_draft(lane, next, pos, ds, out);
     }
     void set_round_rows(uint32_t rows) { pipe_.set_round_rows(rows); }   // (2026-11-28: rounds of several lanes in one step)
+    bool draft_guarded() const override { return true; }   // (sample_draft's guarded rows)
     std::string pipe_submit_draft(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0) override {
         if (!draft_V_ || lane >= round_.size()) return "MTP rounds are off";
         { std::lock_guard<std::mutex> g(round_mu_); round_[lane] = {T, pos0}; }
@@ -5600,6 +5640,25 @@ public:
         const sycl::half* all = m_.lane_round_logits(lane);
         if (!all) return "sample_draft: lane " + std::to_string(lane) + " has no round logits";
         sycl::queue& q = hq();
+        if (sp.filter) {   // 2026-11-28: a guarded round (draft_guarded): row by row, the guard advancing with each pick
+            if (!sp.advance) return "sample_draft: a guarded round needs the advance hook";
+            try {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    sycl::half* lg = const_cast<sycl::half*>(all) + uint64_t(r) * V_;
+                    if (!windows[r].empty())
+                        m_.fleet()->dev(m_.head_dev()).h2d(recent_[lane], windows[r].data(), windows[r].size() * sizeof(int32_t));
+                    if (!guard_mask_half(q, lg, V_, sp, recent_[lane], uint32_t(windows[r].size()))) {
+                        for (uint32_t k = r; k < rows; ++k) picks[k] = kLanesNoSelectableToken;   // (commit ends the lane at row r)
+                        return {};
+                    }
+                    sample_softmax_topk_topp(q, lg, draft_picks_dev_ + r, V_, sp.temperature, sp.top_k, sp.top_p, sp.min_p, seeds[r]);
+                    q.memcpy(draft_picks_host_ + r, draft_picks_dev_ + r, sizeof(int32_t)).wait();
+                    picks[r] = draft_picks_host_[r];
+                    (*sp.advance)(picks[r]);
+                }
+            } catch (const sycl::exception& x) { return x.what(); }
+            return {};
+        }
         try {
             for (uint32_t r = 0; r < rows; ++r) {   // (in order on the queue: recent_[lane] is row r's while its kernels run)
                 sycl::half* lg = const_cast<sycl::half*>(all) + uint64_t(r) * V_;

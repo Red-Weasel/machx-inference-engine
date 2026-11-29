@@ -1,4 +1,6 @@
 // src/engine/tool_guard.cpp -- see include/ie/tool_guard.hpp
+#include <mutex>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include "ie/tool_guard.hpp"
@@ -19,6 +21,15 @@ size_t partial_tag(std::string_view v, std::string_view tag) {
     for (size_t n = std::min(v.size(), tag.size() - 1); n > 0; --n)
         if (v.compare(v.size() - n, n, tag, 0, n) == 0) return n;
     return 0;
+}
+// Does appending piece complete tag, either within piece or across its boundary?
+// Only the bounded tail can participate; no concatenation or state copy needed.
+bool completes_tag(std::string_view tail, std::string_view piece, std::string_view tag) {
+    if (piece.find(tag) != std::string_view::npos) return true;
+    for (size_t n = std::min(tail.size(), tag.size() - 1); n > 0; --n)
+        if (piece.size() >= tag.size() - n && ends_with(tail, tag.substr(0, n)) && starts_with(piece, tag.substr(n)))
+            return true;
+    return false;
 }
 }  // namespace
 
@@ -312,7 +323,14 @@ bool ToolGuard::step_dsml(State& s, char c) const {
             s.mode = Mode::kDParams; s.buf.clear();
             return true;
         }
-        if (p.kind == Kind::kStr) return true;
+        if (p.kind == Kind::kStr) {
+            // String contents are unconstrained and never used again. Only a suffix
+            // can participate in the closing tag; copying accumulated values per
+            // vocabulary candidate made long write_file arguments quadratic.
+            const size_t keep = partial_tag(s.buf, kDPClose);
+            s.buf.erase(0, s.buf.size() - keep);
+            return true;
+        }
         const size_t pt = partial_tag(s.buf, kDPClose);
         const std::string_view v(s.buf.data(), s.buf.size() - pt);
         return pt ? value_ok(p, v) : value_prefix_ok(p, v);
@@ -409,7 +427,14 @@ bool ToolGuard::step_xml(State& s, char c) const {
             s.mode = Mode::kXParams; s.buf.clear(); s.ws = 0;
             return true;
         }
-        if (p.kind == Kind::kStr) return true;
+        if (p.kind == Kind::kStr) {
+            // String contents are unconstrained and never used again. Only a suffix
+            // can participate in the closing tag; copying accumulated values per
+            // vocabulary candidate made long write_file arguments quadratic.
+            const size_t keep = partial_tag(s.buf, kXParClose);
+            s.buf.erase(0, s.buf.size() - keep);
+            return true;
+        }
         const size_t pt = partial_tag(s.buf, kXParClose);
         std::string_view v(s.buf.data(), s.buf.size() - pt);
         if (!v.empty() && v.front() == '\n') v.remove_prefix(1);
@@ -515,7 +540,14 @@ bool ToolGuard::step(State& s, char c) const {
             s.mode = Mode::kAfter; s.buf.clear();
             return true;
         }
-        if (p.kind == Kind::kStr) return true;
+        if (p.kind == Kind::kStr) {
+            // String contents are unconstrained and never used again. Only a suffix
+            // can participate in the closing tag; copying accumulated values per
+            // vocabulary candidate made long write_file arguments quadratic.
+            const size_t keep = partial_tag(s.buf, t_.val_close);
+            s.buf.erase(0, s.buf.size() - keep);
+            return true;
+        }
         const size_t pt = partial_tag(s.buf, t_.val_close);
         const std::string_view v(s.buf.data(), s.buf.size() - pt);
         return pt ? value_ok(p, v) : value_prefix_ok(p, v);
@@ -545,33 +577,107 @@ bool ToolGuard::feed(State& s, std::string_view text) const {
     return true;
 }
 
+// A cheap eligibility proof for ordinary text. A partial tag can be completed without its
+// first character, and required-call mode constrains even plain text, so neither may skip feed.
+char ToolGuard::text_trigger(const State& s) const {
+    std::string_view tag;
+    if (s.mode == Mode::kThink) tag = t_.think_close;
+    else if (s.mode == Mode::kFree && !(need_call_ && s.calls == 0)) tag = dsml_ ? kD : std::string_view(t_.open);
+    else tag = string_close(s);
+    return !tag.empty() && partial_tag(s.buf, tag) == 0 ? tag.front() : 0;
+}
+
+std::string_view ToolGuard::value_close(const State& s) const {
+    if (s.mode != Mode::kValue && s.mode != Mode::kDValue && s.mode != Mode::kXValue) return {};
+    return s.mode == Mode::kDValue ? kDPClose : s.mode == Mode::kXValue ? kXParClose : std::string_view(t_.val_close);
+}
+
+std::string_view ToolGuard::string_close(const State& s) const {
+    const auto close = value_close(s);
+    if (close.empty()) return {};
+    const Param& p = s.tool == kOpen
+        ? (s.mode == Mode::kDValue && s.param == -2 ? open_json_ : open_param_)
+        : tools_[size_t(s.tool)].params[size_t(s.param)];
+    return p.kind == Kind::kStr ? close : std::string_view{};
+}
+
 // ------------------------------------------------------------------------------------------- a request's guard state
 void LaneGuard::apply_raw(float* logits, size_t Vin) const {
-    const uint32_t V = uint32_t(std::min(Vin, pieces->size()));
-    const bool call = ToolGuard::in_call(st);
-    const uint32_t N = std::min<uint32_t>(V, call ? 256 : 48);
-    std::vector<int32_t> idx(V);
-    for (uint32_t i = 0; i < V; ++i) idx[i] = int32_t(i);
-    std::partial_sort(idx.begin(), idx.begin() + N, idx.end(), [&](int32_t a, int32_t b) { return logits[size_t(a)] > logits[size_t(b)]; });
-    auto ok = [&](int32_t id) {
-        if (stop && stop(id)) return g->may_stop(st);
-        ToolGuard::State s = st;
-        return g->feed(s, (*pieces)[size_t(id)]);
-    };
-    constexpr float kOff = -1e30f;
-    uint32_t valid = 0;
-    for (uint32_t i = 0; i < N; ++i) {
-        if (ok(idx[i])) ++valid;
-        else { logits[size_t(idx[i])] = kOff; ++masked; }
+    const size_t V = std::min(Vin, pieces->size());
+    const char trigger = g->text_trigger(st);
+    const std::string_view close = g->string_close(st);
+    const std::string_view typed_close = close.empty() ? g->value_close(st) : std::string_view{};
+    ToolGuard::State trial;
+    if (!typed_close.empty()) trial = st;   // one full typed-value copy per row, not per token
+
+    if (!trigger) ++scans;
+    // The filter precedes top-k/top-p/min-p and sometimes repetition penalties. No fixed
+    // top-N set bounds what those samplers can select. Check all ids, keeping every valid
+    // logit unchanged (including the tail); ordinary text avoids state copies and parsing.
+    constexpr float kOff = -1e30f;   // retain the samplers' finite mask convention
+    for (size_t i = 0; i < Vin; ++i) {
+        bool valid = false;
+        if (i < V) {
+            if (stop && stop(int32_t(i))) valid = g->may_stop(st);
+            else if (trigger && (*pieces)[i].find(trigger) == std::string::npos) valid = true;
+            else if (!close.empty() && !completes_tag(st.buf, (*pieces)[i], close)) valid = true;
+            else if (!typed_close.empty() && !completes_tag(st.buf, (*pieces)[i], typed_close)) {
+                // A typed value cannot change mode/fields or erase buf without
+                // completing its close. Reuse its allocation and undo only the
+                // append, including when prefix validation fails partway through.
+                valid = g->feed(trial, (*pieces)[i]);
+                trial.buf.resize(st.buf.size());
+            } else {
+                ToolGuard::State s = st;
+                valid = g->feed(s, (*pieces)[i]);
+            }
+        }
+        // Missing token text cannot be validated. Never promote an already masked logit.
+        if (!valid) { logits[i] = std::min(logits[i], kOff); ++masked; }
     }
-    if (valid) {         // outside a call only the likely tokens are checked (the sampler's top-k is within them)
-        if (call) for (uint32_t i = N; i < V; ++i) logits[size_t(idx[i])] = kOff;
-        return;
+}
+
+bool LaneGuard::sparse_forbidden(std::vector<int32_t>& ids, size_t Vin) const {
+    ids.clear();
+    const char trigger = g->text_trigger(st);
+    if (!trigger || !pieces) return false;
+    const size_t V = std::min(Vin, pieces->size());
+    if (V < Vin) return false;   // (ids without a piece are ruled out by apply_raw: leave that to it)
+    // the candidates: the stop ids and the pieces that hold the trigger character, found once per vocabulary and character
+    struct Cand { std::vector<int32_t> stops; std::map<char, std::vector<int32_t>> with; };
+    static std::mutex mu;
+    static std::map<const void*, Cand> cache;
+    const std::vector<int32_t>* stops = nullptr; const std::vector<int32_t>* with = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = cache.find(pieces);
+        if (it == cache.end()) {
+            it = cache.emplace(pieces, Cand{}).first;
+            if (stop) for (size_t i = 0; i < V; ++i) if (stop(int32_t(i))) it->second.stops.push_back(int32_t(i));
+        }
+        auto wt = it->second.with.find(trigger);
+        if (wt == it->second.with.end()) {
+            wt = it->second.with.emplace(trigger, std::vector<int32_t>{}).first;
+            for (size_t i = 0; i < V; ++i)
+                if (!(stop && stop(int32_t(i))) && (*pieces)[i].find(trigger) != std::string::npos) wt->second.push_back(int32_t(i));
+        }
+        stops = &it->second.stops; with = &wt->second;   // (entries are never erased: the pointers stay valid)
     }
-    ++scans;             // no likely token continues the call: every token is checked
-    uint32_t any = 0;
-    for (uint32_t i = N; i < V; ++i) { if (ok(idx[i])) ++any; else logits[size_t(idx[i])] = kOff; }
-    (void)any;
+    const std::string_view close = g->string_close(st);
+    const std::string_view typed_close = close.empty() ? g->value_close(st) : std::string_view{};
+    if (!g->may_stop(st)) ids.insert(ids.end(), stops->begin(), stops->end());
+    ToolGuard::State trial;
+    if (!typed_close.empty()) trial = st;
+    for (int32_t id : *with) {   // apply_raw's checks, for the pieces that hold the trigger
+        const std::string& pc = (*pieces)[size_t(id)];
+        bool valid;
+        if (!close.empty() && !completes_tag(st.buf, pc, close)) valid = true;
+        else if (!typed_close.empty() && !completes_tag(st.buf, pc, typed_close)) { valid = g->feed(trial, pc); trial.buf.resize(st.buf.size()); }
+        else { ToolGuard::State s2 = st; valid = g->feed(s2, pc); }
+        if (!valid) ids.push_back(id);
+    }
+    masked += ids.size();
+    return true;
 }
 
 void LaneGuard::advance(int32_t id) {

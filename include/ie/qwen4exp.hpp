@@ -871,6 +871,14 @@ public:
     double t_fill_host = 0;   // host seconds inside the miss fills' submissions (IE_Q4E_FWD_STATS)
     FwdStat fwd_stat_[3][10];
     bool    fwd_stats_on_ = false;
+    // IE_Q4E_PREFILL_STATS=1: grouped-prefill counters, logged per forward with position and wall time.
+    // Bytes are submitted expert H2D payload, not measured PCIe traffic; no event profiling or extra waits.
+    struct PrefillStat {
+        uint64_t layers = 0, jobs = 0, resident = 0, uploads = 0, bytes = 0;
+        uint64_t waves = 0, mixed_waves = 0, resident_at_fence = 0;
+    };
+    PrefillStat prefill_stat_;
+    bool prefill_stats_on_ = false;
     void fwd_stat_add(uint32_t kind, uint32_t rows, double ms, uint64_t picks, uint64_t miss, double fill_ms = 0, uint64_t evict = 0) noexcept {
         FwdStat& f = fwd_stat_[kind < 3 ? kind : 0][rows <= 8 ? rows : 9];
         ++f.n; f.ms += ms; f.picks += picks; f.miss += miss; f.fill_ms += fill_ms; f.evict += evict;

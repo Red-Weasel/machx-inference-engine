@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <chrono>
+#include <string_view>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -918,8 +919,32 @@ std::string Ds41ExpertTier::moe(sycl::queue& q, uint32_t L, const float* x, cons
     if (L < L0_ || L >= L0_ + nL_) return "tier: layer " + std::to_string(L) + " is not in this tier";
     if (empty_) { st_ = Ds41TierStats{}; ep_rows_.clear(); if (pre_groups_) pre_groups_(); if (!ep_export_ && y) q.memset(y, 0, size_t(T) * H_ * 4).wait(); return {}; }   // nothing to serve (the caller's pre-groups work still runs: gate 18 finding 3)
     if (T > bws_.max_tokens) return "tier: T exceeds the batch workspace";
-    if (L - L0_ < xchg_pending_.size() && xchg_pending_[L - L0_]) { xchg_ev_[L - L0_].wait(); xchg_pending_[L - L0_] = 0; }   // this layer's last exchange has landed (issued a token ago)
-    if (L - L0_ < pf_pending_.size() && pf_pending_[L - L0_]) { pf_ev_[L - L0_].wait(); pf_pending_[L - L0_] = 0; }           // ... and so has its lookahead prefetch
+    static const bool profile_miss_waits = [] {
+        const char* value = std::getenv("IE_DS41_MISS_WAIT_PROFILE");
+        return value && std::string_view(value) == "1";
+    }();
+    const bool profile_wait = profile_miss_waits && T == 1 && tp_n_ <= 1 && !ep_export_ && !ep_import_;
+    auto ms_since = [](const std::chrono::steady_clock::time_point& t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+    double upload_wait_ms = 0, cpu_wait_ms = 0, exchange_wait_ms = 0, prefetch_wait_ms = 0;
+    auto wait_pending = [profile_wait, &ms_since](sycl::event& event, double& elapsed) {
+        if (profile_wait) {
+            const auto start = std::chrono::steady_clock::now();
+            event.wait();
+            elapsed = ms_since(start);
+        } else {
+            event.wait();
+        }
+    };
+    const auto local_layer = L - L0_;
+    if (local_layer < xchg_pending_.size() && xchg_pending_[local_layer]) {
+        wait_pending(xchg_ev_[local_layer], exchange_wait_ms);
+        xchg_pending_[local_layer] = 0;
+    }
+    if (local_layer < pf_pending_.size() && pf_pending_[local_layer]) {
+        wait_pending(pf_ev_[local_layer], prefetch_wait_ms);
+        pf_pending_[local_layer] = 0;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const uint64_t fetched0 = cache_.stats().bytes_fetched;   // the pinned tier's H2D bytes, counted at the cache's misses
     const uint64_t shits0 = cache_.stats().stream_hits;       // ... and the pinned experts a stream slot already held
@@ -946,8 +971,6 @@ std::string Ds41ExpertTier::moe(sycl::queue& q, uint32_t L, const float* x, cons
     quantize_q8_1(q, bws_.xp, bws_.xp_q8, TK * H);
     if (!ep_export_) q.memset(y, 0, size_t(T) * H * 4);            // export mode has no y: the rows are the product
     const auto& off = bws_.pk.expert_offsets;
-    auto ms_since = [](const std::chrono::steady_clock::time_point& t) {
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
 
     // ---- partition the occupied experts: static/pinned run through the stream-slot groups
     // now; the mmap experts are filled MEANWHILE on a reader thread (DMAs on dq_) and run as
@@ -1221,7 +1244,16 @@ std::string Ds41ExpertTier::moe(sycl::queue& q, uint32_t L, const float* x, cons
             slot_of[gids[g][i]] = gslot[g][i];
             if (tier_[l][gids[g][i]] == 0) ++st_.experts_static; else ++st_.experts_pinned;
         }
-        const sycl::event fetched = gev[g];
+        sycl::event fetched = gev[g];
+        if (profile_wait) {
+            // Isolate the fill that is still outstanding when this group can run.
+            q.wait_and_throw();
+            if (fetched.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) {
+                const auto start = std::chrono::steady_clock::now();
+                fetched.wait_and_throw();
+                upload_wait_ms += ms_since(start);
+            }
+        }
         q.submit([&](sycl::handler& h) { h.depends_on(fetched); h.single_task([] {}); });
         // gate + up jobs
         bws_.jobs.clear(); xmx_jobs.clear();
@@ -1274,6 +1306,9 @@ std::string Ds41ExpertTier::moe(sycl::queue& q, uint32_t L, const float* x, cons
     if (pf_req_n_) { prefetch(pf_req_L_, pf_req_ids_, pf_req_n_, pf_req_cap_); pf_req_n_ = 0; }   // behind this layer's own uploads
 
     // ---- the mmap group: after the fill has landed (the reader waited on its own queue) ----
+    // In the profiling run, charge only the part of the disk/CPU joins left after GPU work.
+    if (profile_wait && (reader >= 0 || cpu_leg)) q.wait_and_throw();
+    const bool waited_for_reader = reader >= 0;
     const auto tj = std::chrono::steady_clock::now();
     if (reader >= 0) { mm_reader_wait(reader); reader = -1; }
     st_.ms_join = ms_since(tj);                           // the fill's excess over the groups, when it is the longer leg
@@ -1323,6 +1358,7 @@ std::string Ds41ExpertTier::moe(sycl::queue& q, uint32_t L, const float* x, cons
     if (cpu_leg) {   // Phase 20: the CPU experts' rows land in their packed positions before the export wait / the scatter
         cpu_spin(cpu_.done_a);   // B66: the leg usually ends within the spin; else the cv sleep below
         { std::unique_lock<std::mutex> lk(cpu_.mu); cpu_.cv.wait(lk, [&] { return cpu_.done; }); }
+        if (profile_wait) cpu_wait_ms = ms_since(t4);
         st_.ms_cpu = ms_since(tc); st_.ms_cpu_work = cpu_.work_ms; st_.cpu_runs = cpu_.runs;
         for (size_t i = 0; i < cpu_.work.size();) {          // one copy per run of consecutive packed rows (an expert's rows at least)
             size_t j = i + 1; while (j < cpu_.work.size() && cpu_.work[j].row == cpu_.work[j - 1].row + 1) ++j;
@@ -1359,6 +1395,10 @@ std::string Ds41ExpertTier::moe(sycl::queue& q, uint32_t L, const float* x, cons
             }
         }
     }
+    if (profile_wait)
+        std::fprintf(stderr, "[ds41 miss wait] layer=%u upload_ms=%.4f disk_join_ms=%.4f cpu_join_ms=%.4f exchange_join_ms=%.4f prefetch_join_ms=%.4f cpu_experts=%u disk_experts=%u\n",
+                     L, upload_wait_ms, waited_for_reader ? st_.ms_join : 0.0, cpu_wait_ms, exchange_wait_ms, prefetch_wait_ms,
+                     st_.experts_cpu, st_.experts_mmap);
     st_.ms_tail = ms_since(t4);
     st_.bytes_pinned_to_vram = cache_.stats().bytes_fetched - fetched0;      // actual: a hit in a stream slot moves nothing
     st_.stream_hits = uint32_t(cache_.stats().stream_hits - shits0);

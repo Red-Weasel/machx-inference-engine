@@ -6,6 +6,7 @@
 
 #include "ie/qwen4exp.hpp"
 #include "ie/qwen4_route.hpp"
+#include "ie/qwen4_prefill_wave.hpp"
 #include <chrono>
 #include <sys/mman.h>
 #include <unordered_map>
@@ -2127,6 +2128,7 @@ std::string Qwen4ExpModel::init_ecache(uint32_t vram_share) {
                                  "only)\n");
         }
         if (const char* fs = std::getenv("IE_Q4E_FWD_STATS"); fs && *fs == '1') fwd_stats_on_ = true;
+        if (const char* ps = std::getenv("IE_Q4E_PREFILL_STATS"); ps && *ps == '1') prefill_stats_on_ = true;
         if (const char* tp = std::getenv("IE_Q4E_PICK_TRACE"); tp && *tp && !pick_trace_) {
             const std::string f = std::string(tp) + ".layers" + std::to_string(layer_lo_) + "-" + std::to_string(layer_hi_) + ".u32";
             pick_trace_ = std::fopen(f.c_str(), "wb");
@@ -3870,7 +3872,7 @@ void Qwen4ExpModel::run_block(uint32_t L, uint32_t T, uint32_t start_pos,
             struct FillT {   // IE_Q4E_FWD_STATS: the host's time inside this fill's submissions
                 double* acc; std::chrono::steady_clock::time_point t0;
                 ~FillT() { if (acc) *acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
-            } fill_t{fwd_stats_on_ ? &t_fill_host : nullptr, std::chrono::steady_clock::now()};
+            } fill_t{(fwd_stats_on_ || prefill_stats_on_) ? &t_fill_host : nullptr, std::chrono::steady_clock::now()};
             if (up_entry_bytes_) {   // 2026-11-02: through the pinned ring (the header note), one DMA a slot
                 uint8_t* st = up_ring_[up_next_];
                 sycl::event& ev = up_ev_[up_next_];
@@ -5189,6 +5191,26 @@ void Qwen4ExpModel::run_block(uint32_t L, uint32_t T, uint32_t start_pos,
                                     (q8p || gate_kq || pf_f16ok) && (w.down_bv.raw != nullptr || pf_f16ok);
             const uint32_t pf_ring = (pf_ring_want && pf_grouped && T >= 64 && ecache_usable_ > 32)
                 ? std::min(std::max(pf_ring_want, 16u), ecache_usable_) : 0u;
+            // Short continuations can put cached experts and the first misses in one wave,
+            // delaying all its cached work behind the fills. Separate that boundary without changing residency,
+            // kernels, or the e-ascending reduction. Nominal 1K tool turns measured 1184-1187 rows with framing;
+            // keep full daily cold-pipeline pieces (2048 rows) and larger chunks on the measured wave layout.
+            static const bool pf_hits_first_env = [] {
+                const char* v = std::getenv("IE_Q4E_PF_HITS_FIRST"); return v && v[0] == '1'; }();
+            const bool pf_hits_first = pf_hits_first_env && pf_ring && T < 2048 && start_pos > 0;
+            // OPT-IN inter-turn reuse experiment. Within-pass uploads are already minimal: choose what survives,
+            // using the current chunk's route counts. Do not combine policies with static expert pins or SLRU.
+            // Independent of PF_HITS_FIRST (leave that off for a matched retention A/B).
+            static const bool pf_retain_freq_env = [] {
+                const char* v = std::getenv("IE_Q4E_PF_RETAIN_FREQ"); return v && v[0] == '1'; }();
+            const bool pf_retain_freq = pf_retain_freq_env && pf_ring && T < 2048 && start_pos > 0 &&
+                                        expert_pin_.empty() && !ecache_slru_;
+            const uint64_t pf_miss0 = ecache_misses;
+            if (prefill_stats_on_ && pf_grouped) {
+                ++prefill_stat_.layers;
+                prefill_stat_.jobs += jobs2.size();
+                for (const auto& jb : jobs2) prefill_stat_.resident += ec.slot_of[jb.e] >= 0;
+            }
             std::vector<uint32_t> pf_pinned;
             if (pf_ring) {
                 if (pf_pin_mask_.size() < ecache_slots_) pf_pin_mask_.assign(ecache_slots_, 0);
@@ -5198,7 +5220,12 @@ void Qwen4ExpModel::run_block(uint32_t L, uint32_t T, uint32_t start_pos,
                     const int32_t sl = ec.slot_of[jobs2[ji].e];
                     if (sl >= 0) { res.push_back({ec.last_use[uint32_t(sl)], ji}); jobs2[ji].grp = 0; }
                 }
-                std::sort(res.begin(), res.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                if (pf_retain_freq)
+                    std::sort(res.begin(), res.end(), [&](const auto& a, const auto& b) {
+                        return q4e_prefill_pin_before(jobs2[a.second], a.first, jobs2[b.second], b.first);
+                    });
+                else
+                    std::sort(res.begin(), res.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
                 if (res.size() > keep_max) res.resize(keep_max);
                 for (const auto& [stamp, ji] : res) {
                     const uint32_t sl = uint32_t(ec.slot_of[jobs2[ji].e]);
@@ -5207,7 +5234,12 @@ void Qwen4ExpModel::run_block(uint32_t L, uint32_t T, uint32_t start_pos,
                     pf_pin_mask_[sl] = 1;
                     ec.last_use[sl] = UINT64_MAX - 1;   // (UINT64_MAX = a quarantined slot)
                 }
-                std::stable_sort(jobs2.begin(), jobs2.end(), [](const EJob& a, const EJob& b) { return a.grp < b.grp; });
+                if (pf_retain_freq)
+                    std::sort(jobs2.begin(), jobs2.end(), [](const EJob& a, const EJob& b) {
+                        return q4e_prefill_retention_before(a, b);
+                    });
+                else
+                    std::stable_sort(jobs2.begin(), jobs2.end(), [](const EJob& a, const EJob& b) { return a.grp < b.grp; });
             }
             off = 0;
             for (auto& jb : jobs2) {
@@ -5327,9 +5359,10 @@ void Qwen4ExpModel::run_block(uint32_t L, uint32_t T, uint32_t start_pos,
                 if (prefetch) qfence = q.ext_oneapi_submit_barrier();
                 uint32_t J = 0, wi = 0;
                 for (size_t wj0 = 0; wj0 < jobs2.size(); ) {
-                    size_t wj1 = wj0;   // (pinned jobs are free: no refill can land on their slots)
-                    for (uint32_t np = 0; wj1 < jobs2.size() && (jobs2[wj1].grp == 1 || np < wave_max); ++wj1)
-                        if (jobs2[wj1].grp != 1) ++np;
+                    const size_t wj1 = q4e_prefill_wave_end(jobs2, wj0, wave_max, pf_hits_first);
+                    // Shortening a wave still bounds each of the two in-flight waves to <= half the unpinned
+                    // slots. The existing kdone[wi & 1] fence covers all earlier readers; pinned slots never evict.
+                    const uint64_t wave_h0 = ecache_hits, wave_m0 = ecache_misses;
                     const uint32_t J0 = J;
                     const uint32_t row0 = jobs2[wj0].off;
                     const uint32_t row1 = jobs2[wj1 - 1].off + jobs2[wj1 - 1].n;
@@ -5347,6 +5380,14 @@ void Qwen4ExpModel::run_block(uint32_t L, uint32_t T, uint32_t start_pos,
                             h_tiles_[4u * J + 2] = si;
                             h_tiles_[4u * J + 3] = int32_t(jb.off + j0);
                             ++J;
+                        }
+                    }
+                    if (prefill_stats_on_) {
+                        ++prefill_stat_.waves;
+                        const uint64_t hits = ecache_hits - wave_h0, misses = ecache_misses - wave_m0;
+                        if (hits && misses) {
+                            ++prefill_stat_.mixed_waves;
+                            prefill_stat_.resident_at_fence += hits;
                         }
                     }
                     // Disjoint host/device tile slices per wave: wave i+1's
@@ -5438,7 +5479,20 @@ void Qwen4ExpModel::run_block(uint32_t L, uint32_t T, uint32_t start_pos,
                     ++wi;
                     wj0 = wj1;
                 }
-                for (uint32_t sl : pf_pinned) { pf_pin_mask_[sl] = 0; ec.last_use[sl] = ++ecache_clock_; }   // used this pass
+                if (pf_retain_freq) {
+                    for (uint32_t sl : pf_pinned) pf_pin_mask_[sl] = 0;
+                    // No restamping during the wave loop: its monotonic generations are the refill-fence proof.
+                    // All reads are now queued; the next forward's existing fences protect them. Rank actual survivors,
+                    // not stale jb.slot values, and let hot ring entries compete with hot pinned residents on decode.
+                    q4e_prefill_restamp(jobs2, ec.slot_of, ec.expert_in, ec.last_use, ecache_clock_);
+                } else {
+                    for (uint32_t sl : pf_pinned) { pf_pin_mask_[sl] = 0; ec.last_use[sl] = ++ecache_clock_; }   // used this pass
+                }
+                if (prefill_stats_on_) {
+                    const uint64_t uploads = ecache_misses - pf_miss0;
+                    prefill_stat_.uploads += uploads;
+                    prefill_stat_.bytes += uploads * ec.slot_bytes;
+                }
                 {
                     const int32_t* cells = moe_cells_;
                     const int32_t* nk = moe_cells_ + uint64_t(T) * cfg_.n_experts_used;
@@ -5875,14 +5929,27 @@ std::string Qwen4ExpModel::forward_range(const int32_t* tokens_host, uint32_t T,
                " > max_ctx " + std::to_string(max_ctx_);
     struct FwdNote {   // IE_Q4E_FWD_STATS
         Qwen4ExpModel* m; uint32_t kind, rows; uint64_t h0, m0; std::chrono::steady_clock::time_point t0; double f0; uint64_t e0;
+        uint32_t pos; PrefillStat p0;
         ~FwdNote() {
             if (!m) return;
-            m->fwd_stat_add(kind, rows, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+            const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (m->fwd_stats_on_) m->fwd_stat_add(kind, rows, wall_ms,
                             m->ecache_hits + m->ecache_misses - h0 - m0, m->ecache_misses - m0, (m->t_fill_host - f0) * 1e3,
                             m->ecache_evictions - e0);
+            const auto& p = m->prefill_stat_;
+            if (m->prefill_stats_on_ && p.layers != p0.layers)
+                std::fprintf(stderr, "[qwen4exp PREFILL] layers %u-%u pos %u rows %u wall %.2f ms; grouped layers %llu "
+                    "jobs %llu resident %llu uploads %llu expert_H2D_MiB %.2f fill_submit_ms %.2f "
+                    "waves %llu mixed_waves %llu resident_jobs_at_upload_fence %llu\n",
+                    m->layer_lo_, m->layer_hi_, pos, rows, wall_ms,
+                    (unsigned long long)(p.layers - p0.layers), (unsigned long long)(p.jobs - p0.jobs),
+                    (unsigned long long)(p.resident - p0.resident), (unsigned long long)(p.uploads - p0.uploads),
+                    double(p.bytes - p0.bytes) / 1048576.0, (m->t_fill_host - f0) * 1e3,
+                    (unsigned long long)(p.waves - p0.waves), (unsigned long long)(p.mixed_waves - p0.mixed_waves),
+                    (unsigned long long)(p.resident_at_fence - p0.resident_at_fence));
         }
-    } fwd_note{fwd_stats_on_ ? this : nullptr, spec_verify_ ? 1u : 0u, T, ecache_hits, ecache_misses, std::chrono::steady_clock::now(), t_fill_host,
-               ecache_evictions};
+    } fwd_note{(fwd_stats_on_ || prefill_stats_on_) ? this : nullptr, spec_verify_ ? 1u : 0u, T, ecache_hits, ecache_misses,
+               std::chrono::steady_clock::now(), t_fill_host, ecache_evictions, start_pos, prefill_stat_};
     sycl::queue& q = alloc_->queue();
     const uint32_t H = cfg_.hidden;
     const float eps = cfg_.rms_eps;

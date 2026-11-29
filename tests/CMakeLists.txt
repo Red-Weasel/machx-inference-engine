@@ -422,8 +422,13 @@ add_executable(model_config_test model_config_test.cpp)
 target_link_libraries(model_config_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME model_config_test COMMAND model_config_test)
 
+add_executable(q27_ppl_reference_test unit/q27_ppl_reference_test.cpp)
+target_include_directories(q27_ppl_reference_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME q27_ppl_reference_test COMMAND q27_ppl_reference_test)
+
 add_executable(dense_unpermute_test dense_unpermute_test.cpp)
 target_link_libraries(dense_unpermute_test PRIVATE ie_core ie_sycl_flags)
+target_compile_options(dense_unpermute_test PRIVATE -UNDEBUG)
 add_test(NAME dense_unpermute_test COMMAND dense_unpermute_test)
 
 # Host-only (no GPU, no SYCL link): Qwen3-MoE Task 2 — counting-sort MoE packer.
@@ -623,6 +628,10 @@ add_executable(glm5_lanes_test
   ${CMAKE_SOURCE_DIR}/src/model/glm5_lanes.cpp)
 target_include_directories(glm5_lanes_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME glm5_lanes_test COMMAND glm5_lanes_test)
+
+add_executable(tool_guard_test tool_guard_test.cpp ${CMAKE_SOURCE_DIR}/src/engine/tool_guard.cpp)
+target_include_directories(tool_guard_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party)
+add_test(NAME tool_guard_test COMMAND tool_guard_test)
 
 # Host-only (no GPU, no SYCL): the shared lanes module (P4 B8, include/ie/lanes_serve.hpp) with a fake two-stage model --
 # concurrent requests == their solo references, the serial turn, prefill through the pipe beside decoding lanes, the prompt
@@ -1094,6 +1103,12 @@ add_test(NAME qwen35moe_config_test COMMAND qwen35moe_config_test)
 add_executable(q4e_lane_ladder_test unit/q4e_lane_ladder_test.cpp)
 target_include_directories(q4e_lane_ladder_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME q4e_lane_ladder_test COMMAND q4e_lane_ladder_test)
+
+# Host-only: Flash-Next prefill wave boundaries and refill fences (no ie_core / SYCL dependency).
+add_executable(qwen4exp_prefill_wave_test unit/qwen4exp_prefill_wave_test.cpp)
+target_include_directories(qwen4exp_prefill_wave_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_options(qwen4exp_prefill_wave_test PRIVATE -UNDEBUG)
+add_test(NAME qwen4exp_prefill_wave_test COMMAND qwen4exp_prefill_wave_test)
 
 # 2026-11-10 (known_bugs 51): ie::moe_router on every router shape against a host reference (GPU).
 add_executable(moe_router_any_test unit/moe_router_any_test.cpp)

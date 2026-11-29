@@ -10,12 +10,14 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$ROOT" || exit 2
 CXX="${CXX:-g++}"; JOBS="${JOBS:-4}"
 B="$(mktemp -d "${TMPDIR:-/tmp}/ie-host-tests.XXXXXX")"
 TESTS=(
+  "q27_ppl_reference_test:"
+  "tool_guard_test: src/engine/tool_guard.cpp"
   "prompt_guard_test:"
   "glm5_memory_policy_test:"
   "glm5_lanes_test: src/model/glm5_lanes.cpp"
-  "lanes_serve_test: src/engine/lanes_serve.cpp src/model/glm5_lanes.cpp"
-  "q35m_lanes_test: src/engine/lanes_serve.cpp src/model/glm5_lanes.cpp"
-  "q27_lanes_test: src/engine/lanes_serve.cpp src/model/glm5_lanes.cpp"
+  "lanes_serve_test: src/engine/lanes_serve.cpp src/engine/tool_guard.cpp src/model/glm5_lanes.cpp"
+  "q35m_lanes_test: src/engine/lanes_serve.cpp src/engine/tool_guard.cpp src/model/glm5_lanes.cpp"
+  "q27_lanes_test: src/engine/lanes_serve.cpp src/engine/tool_guard.cpp src/model/glm5_lanes.cpp"
   "deep_pipe_test:"
   "lanes_auto_test:"
   "dn_ladder_test:"
@@ -29,11 +31,14 @@ TESTS=(
   "ds41_prefix_key_test: src/model/deepseek41_prefix_key.cpp"
   "idle_spin_test: src/server/idle_spin.cpp"
   "q4e_lane_ladder_test:"
+  "qwen4exp_prefill_wave_test:"
 )
 build_one() {
   local name="${1%%:*}" extra="${1#*:}"
+  local source="tests/unit/$name.cpp"
+  [ -f "$source" ] || source="tests/$name.cpp"
   # shellcheck disable=SC2086
-  "$CXX" -std=c++20 -O1 -g0 -pthread -Iinclude -Isrc -Ithird_party -o "$B/$name" "tests/unit/$name.cpp" $extra > "$B/$name.build.log" 2>&1
+  "$CXX" -std=c++20 -O1 -g0 -pthread -Iinclude -Isrc -Ithird_party -o "$B/$name" "$source" $extra > "$B/$name.build.log" 2>&1
   echo $? > "$B/$name.build.rc"
 }
 export -f build_one; export CXX B

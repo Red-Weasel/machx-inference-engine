@@ -41,9 +41,17 @@
 
 namespace ie {
 
+// Row-local sampling failure, never a token id. An empty candidate set must not
+// abort healthy siblings in sample_rows; queue/device errors still fail the group.
+inline constexpr int32_t kLanesNoSelectableToken = -2;
+
 // The request's sampler settings (the engine's SamplingParams, without the engine header).
 struct LanesSampling {
     const LanesFilter* filter = nullptr;   // set per step by LanesServe (never by the caller)
+    // 2026-11-28: a draft ROUND of a guarded request (LanesModel::draft_guarded). sample_draft takes its rows in order:
+    // the filter on row r, the pick read back, (*advance)(pick) -- the filter then stands at row r + 1. LanesServe points
+    // both at a COPY of the lane's guard; the lane's own guard advances at commit, on the rows that are followed.
+    const std::function<void(int32_t)>* advance = nullptr;
     float    temperature = 0.7f;
     uint32_t top_k = 40;
     float    top_p = 0.95f, min_p = 0.f;
@@ -262,7 +270,9 @@ public:
     }
     // One id per lane of a finished group (the rows callback's thread; each lane claimed through the callback): picks[i] from
     // lanes[i]'s logits with sp[i], windows[i], seeds[i] -- each exactly what sample(lanes[i], first = false, ...) returns.
-    // An error fails every lane of the call. The default is sample() lane by lane.
+    // A nonempty error fails every lane of the call. With an empty error,
+    // kLanesNoSelectableToken fails only that row, before token/guard advancement.
+    // sample() may return the same sentinel; the default preserves it lane by lane.
     virtual std::string sample_rows(std::span<const uint32_t> lanes, std::span<const LanesSampling* const> sp,
                                     std::span<const std::span<const int32_t>> windows, std::span<const uint64_t> seeds,
                                     std::span<int32_t> picks) {
@@ -302,6 +312,8 @@ public:
     // before its next step). Unlike lookup rounds, rounds of different lanes may be in flight together, and nothing runs
     // again: the model keeps a state per row.
     virtual uint32_t draft_rows() const { return 0; }
+    // true = sample_draft honours LanesSampling::filter / advance row by row; false = a guarded request takes plain steps
+    virtual bool draft_guarded() const { return false; }
     virtual std::string draft(uint32_t lane, int32_t next, uint32_t pos, const LanesSampling& sp, uint64_t seed,
                               std::vector<int32_t>& out) {
         (void)lane; (void)next; (void)pos; (void)sp; (void)seed;

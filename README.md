@@ -78,6 +78,7 @@ Dream looks for the engine at `~/machx-inference-engine`; clone both repositorie
 
 **Latest**
 
+- **v0.2.52, November 28 — the tool-call grammar is enforced on every sampled token of the Qwen request lanes, without losing the drafts:** the grammar was [not applied inside the 27B's draft rounds](#new-in-v0252); it is now, row by row, and in ordinary text the few invalid tokens are ruled out on the card instead of moving the whole logits row to the CPU. A 27B request with a tools list runs at the same 36 tok/s as one without.
 - **v0.2.51, November 28 — Qwen3.8-27B: drafts now pay on the K-quant files, and two requests share each draft round:** with `--spec`, one request on a Q6_K / Q5_K / Q4_K file runs at [50 / 50 / 58 tok/s](#new-in-v0251) (36 / 36 / 39 in v0.2.50, where the drafts gained nothing over plain decoding), and two requests at once run 52 → 63 tok/s on Q8_0 and 60 → 73 on Q6_K, with identical replies.
 - **v0.2.50, November 28 — Qwen3.8-27B: five lanes, faster pairs, and Unsloth's mixed quants at full speed with several requests:** the draft head keeps only the embedding rows it can use, so [a fifth request lane fits](#new-in-v0250) (five at once 102.5 tok/s together); two requests at once run 41 → 52 tok/s in the both-cards mode; and a file with a few IQ4 tensors (Unsloth's UD-Q5_K_XL) no longer drops to 33.6 tok/s total as soon as two requests overlap (now 63 / 102 / 104 at 2 / 4 / 8).
 - **v0.2.49, November 28 — Qwen3.8-27B: four request lanes where three fit, 88 tok/s together:** in the both-cards mode the output head moves to card 1 and the draft head stops holding [1.5 GiB of VRAM it never read](#new-in-v0249), so the cards' free memory is even and one more lane fits: eight requests at once finish at 88.6 tok/s together (60.0 in v0.2.48). The layer split gains too (four at once 40.3 → 61.3 tok/s).
@@ -272,6 +273,54 @@ v0.2.6, `ie serve` picks its own number of request lanes and serves a lead with 
 class ([New in v0.2.6](#new-in-v026)).
 
 <sub>Logos are trademarks of their owners and identify the models only; they imply no endorsement.</sub>
+
+---
+
+### Serving and evaluation notes
+
+- **Guarded Qwen request lanes.** Flash-Next, 35B-A3B and 27B apply the request's grammar to every sampled token. On the 27B a guarded request keeps its draft rounds: the grammar is applied row by row inside the round ([v0.2.52](#new-in-v0252)). On Flash-Next a guarded request uses ordinary decoding so the grammar advances between picks; other requests still use draft rounds. A single active request on a lane server is covered. Explicit `--parallel 1` takes a separate serial path.
+- **27B placement.** On two B70s, use `IE_QWEN35_TP=1` for cached conversations. For fresh long prompts the layer split reads faster. At the 222222-token Q8_0 preset, tensor parallel measured 46.2 tok/s greedy decode and 1504 tok/s cold prefill. The layer split measured 30.8 and 2467 respectively.
+- **27B evaluation.** `ie-q27-ppl` puts the output head on the serving card in both modes. Its reference identifies the evaluated token sequence and ordered vocabulary. Regenerate older references with `--ref-out` before comparing another quant with `--ref-in`. Across 511 next-token predictions on coding prompts, Q8_0 and Q6_K measured perplexity 3.2186 and 3.2246. Top-token agreement was 98.43%, with 0.00176 nats of KL over the 64 reference tokens and the remaining vocabulary grouped together.
+- **Flash-Next continuations.** `IE_Q4E_PREFILL_STATS=1` reports resident jobs, uploaded bytes and wave counts. On three cached tool returns, `IE_Q4E_PF_RETAIN_FREQ=1` cut expert upload payload from 57.18 to 53.78 GiB. Median prefill was 2.962 s by default, 2.956 s with retention and 2.984 s with the separate `IE_Q4E_PF_HITS_FIRST=1` wave split. Both experiments remain opt-in. [Measurement procedure](tools/qwen4exp_prefill_measurement.md).
+- **DeepSeek-V4.1.** `IE_DS41_MISS_WAIT_PROFILE=1` reports the remaining upload, disk-reader and CPU-worker waits per layer, plus any pending exchange or prefetch wait on one-row decode with a layer split. The diagnostic synchronizes the compute queue. Use a separate uninstrumented run for serving latency. Expert prefetch remains off by default. In a four-token run at 265000 context with host pinning capped at 96 GiB, the 95th-percentile layer waits were 16.06 ms for disk, 0.75 ms for demand uploads and 0.81 ms for CPU work (160 samples). An earlier run at the automatic 196.8 GiB cap encountered severe host paging and was stopped. These measurements do not establish an optimal pin cap.
+
+On the two-card 27B preset, Q8_0 and Q6_K each made 8/8 expected tool calls with two requests in flight. Both also honored a named tool choice on a solo sampled request. In three greedy coding tasks with reasoning off, both passed the retry decorator and failed the same reversed-range and rollback-DSU tests. Median per-request decode across those three coding answers was 32.4 tok/s for Q8_0 and 38.1 for Q6_K. (Those two figures are from before v0.2.52, when a request with tools ran without draft rounds.) With reasoning enabled at seed 19, each passed an additional tool call. On the range fix, Q8_0 exhausted its 3,072-token budget before producing code. Q6_K finished in 1,237 tokens and still failed the reversed-range check. These small samples support a speed-oriented Q6_K choice for cached conversations.
+
+<a id="new-in-v0252"></a>
+## 🆕 New in v0.2.52
+
+### The tool-call grammar on every token, and the drafts stay on
+
+A request with `tools` gets a guard: a grammar over the reply that rules out tokens which would break a tool call (an unknown tool name, a parameter the schema does not have, a call cut off by a stop token).
+
+- **The hole:** on the Qwen request lanes the guard was not applied inside a draft round (`--spec`), where several rows are sampled before any token is committed. A tool call written during a round was unchecked.
+- **Enforced everywhere:** Flash-Next, 35B-A3B and 27B lanes now filter the whole vocabulary on every sampled token, and a row with no valid token ends that request alone instead of the whole step.
+- **The 27B keeps its drafts:** a guarded round's rows are sampled in order against a copy of the request's guard that advances with each pick; the request's own guard advances on the rows that are kept. (Flash-Next takes ordinary steps for a guarded request.)
+- **No row copies in ordinary text:** which tokens are invalid does not depend on their scores, and outside a call's tags only the stop tokens and the tokens holding the tag's first character can be. Those are named on the CPU and ruled out on the card. The whole 248,320-entry row goes to the CPU and back only inside a call.
+
+Measured on 2 × Arc Pro B70, November 28, Qwen3.8-27B Q8_0, `IE_QWEN35_TP=1 --gpus 2 --ctx 222222 --parallel 8 --slot-ctx 60000 --spec`, one greedy request of 300 tokens that calls no tool:
+
+| | tok/s |
+|---|---|
+| No `tools` in the request | 35.1 |
+| `tools`, v0.2.51 (no guard inside a round) | 36.0 |
+| `tools`, guard enforced by turning the rounds off | 25.6 |
+| `tools`, guard inside the round | 32.2 |
+| `tools`, guard inside the round, invalid tokens ruled out on the card (v0.2.52) | **36.1** |
+
+Checked: four tool-call prompts give 4 of 4 correct calls one at a time and 2 of 2 with two sampled requests at once (their draft rounds share a step); a named `tool_choice` is honoured; the 45-question quiz gives 45 of 45; the guard's and the scheduler's unit tests pass.
+
+### Known in this release
+
+- **DeepSeek-V4.1 loaded right after other large models can stall.** Its pinned-RAM size is taken from the memory the system reports as available, and that figure counts the page cache. In one release check DeepSeek loaded after four other models (194 GB of the "available" memory was their files in the page cache), reported serving, and then answered no request while the host swapped. Loaded on its own (13.6 GB of page cache) the same build passed every check at 14–20 tok/s. Until the rule is fixed, `IE_DS41_PIN_CAP_GIB` set below the automatic value, or a load after the cache has drained, avoids it.
+
+### Also new
+
+- **Flash-Next:** `IE_Q4E_PREFILL_STATS=1` reports a prompt piece's resident experts, uploads and waves; two opt-in experiments for short continuations, `IE_Q4E_PF_RETAIN_FREQ=1` (keeps the most-routed experts: 5.9 % less upload traffic, no measurable time gain) and `IE_Q4E_PF_HITS_FIRST=1`. Both off by default.
+- **DeepSeek-V4.1:** `IE_DS41_MISS_WAIT_PROFILE=1` prints, per layer, what a one-row decode step still waits for (uploads, the disk reader, the CPU experts).
+- **`ie-q27-ppl`:** the output head on the serving card in both modes; a reference file names its token sequence and vocabulary, and a mismatched one is refused before the cards are touched.
+- **`scripts/env.sh`** pins oneAPI to the compiler the build is configured with (`IE_ONEAPI_COMPILER`, default 2026.1).
+- **Training tools:** `scripts/train/coding_dataset/export.py` exports graded coding sessions for the trainer, with a round-trip check.
 
 ---
 

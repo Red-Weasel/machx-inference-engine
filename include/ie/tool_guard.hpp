@@ -11,6 +11,9 @@
 // tokenizer splits into several tokens is checked the same as a single-token tag.
 #pragma once
 #include <cctype>
+#include <cmath>
+#include <limits>
+#include <span>
 #include <cstdint>
 #include <initializer_list>
 #include <functional>
@@ -49,7 +52,7 @@ public:
                                 kXFn, kXName, kXParams, kXKey, kXValue, kXAfterFn };
     struct State {
         Mode mode = Mode::kFree;
-        std::string buf;          // the part being written (name / key / value / next tag); in think / free: the text's tail
+        std::string buf;          // name / key / typed value / next tag; unrestricted strings keep only a closing-tag prefix
         int32_t tool = -1, param = -1;
         uint64_t used = 0;        // the parameters already given (bit per parameter)
         uint32_t calls = 0;       // completed calls
@@ -65,8 +68,17 @@ public:
         if (need_call_ && s.calls == 0) return false;
         return s.mode == Mode::kThink || s.mode == Mode::kFree || s.mode == Mode::kDDone;
     }
-    // Inside a call: every candidate must be checked (outside, only the likely ones)
+    // Inside a call (also includes the terminal DSML state).
     static bool in_call(const State& s) { return s.mode != Mode::kThink && s.mode != Mode::kFree; }
+    // Nonzero: a non-stop piece without this character cannot leave unrestricted text or a string value.
+    // Zero: every piece needs feed(), including partial tags and required-call free text.
+    char text_trigger(const State& s) const;
+    // Nonempty only in an unrestricted string value. A candidate that cannot
+    // complete this tag (including across a token boundary) is always valid.
+    std::string_view string_close(const State& s) const;
+    // The closing tag in any value state; typed values retain their full text
+    // for validation, but candidates that cannot close it only append to buf.
+    std::string_view value_close(const State& s) const;
     size_t n_tools() const { return tools_.size(); }
 
 private:
@@ -115,15 +127,47 @@ struct ToolGuardPrompt {
 // A request's guard while it decodes (any arch with host logits): the state over the reply so far, the filter its next sample
 // uses. pieces = each token's text inside a reply; stop = the arch's stop ids (ruled out mid-call).
 struct LanesFilter { virtual void apply(std::vector<float>& logits) const = 0; virtual ~LanesFilter() = default; };
+// Host half-logit adapter shared by the Qwen lane samplers and CPU tests.
+// Preserve allowed half bits (including finite -65504); excluded/non-finite entries
+// become -infinity, never a finite clipping floor. `before` is the optional row
+// before GPU penalties: their clamp can otherwise resurrect an existing -inf mask.
+// False means no selectable token: callers must fail the sample without drawing.
+// This filters the whole distribution, independent of top_k (including 0 / >1024),
+// so the GPU sampler's full-distribution top-p normalization is unchanged.
+template<class Half>
+bool lanes_filter_half(std::vector<Half>& row, const LanesFilter& filter, std::span<const Half> before = {}) {
+    const float off = -std::numeric_limits<float>::infinity();
+    std::vector<float> logits(row.size());
+    for (size_t i = 0; i < row.size(); ++i) {
+        const float v = float(row[i]);
+        logits[i] = std::isfinite(v) && (before.empty() || std::isfinite(float(before[i]))) ? v : off;
+    }
+    filter.apply(logits);
+    bool selectable = false;
+    for (size_t i = 0; i < row.size(); ++i) {
+        // A filter may only remove candidates, never restore a preexisting mask.
+        if (!std::isfinite(float(row[i])) || (!before.empty() && !std::isfinite(float(before[i]))) ||
+            !std::isfinite(logits[i]) || logits[i] <= -1e30f)
+            row[i] = Half(off);
+        else selectable = true;
+    }
+    return selectable;
+}
+
 struct LaneGuard final : LanesFilter {
     const ToolGuard* g = nullptr;
     std::shared_ptr<const ToolGuard> keep;   // (optional ownership)
     ToolGuard::State st;
     const std::vector<std::string>* pieces = nullptr;
     std::function<bool(int32_t)> stop;
-    mutable uint64_t masked = 0, scans = 0;   // tokens ruled out; full-vocabulary scans (no likely token was valid)
+    mutable uint64_t masked = 0, scans = 0;   // tokens ruled out; full grammar scans (no unrestricted-text shortcut)
     void apply(std::vector<float>& logits) const override { apply_raw(logits.data(), logits.size()); }
     void apply_raw(float* logits, size_t V) const;
+    // 2026-11-28: the ids apply_raw would rule out, WITHOUT a logits row -- only where few tokens can be invalid
+    // (ordinary text, thinking, an unrestricted string value: text_trigger != 0, so only the stop ids and the pieces
+    // holding the trigger character need a look). False = a restricted state: every id needs the check (apply_raw).
+    // A caller that samples on the card masks these ids there instead of moving the whole row to the host and back.
+    bool sparse_forbidden(std::vector<int32_t>& ids, size_t V) const;
     void advance(int32_t id);                 // the sampled id into the state
 };
 // Each token's text as it appears inside a reply (decode([id, id]) minus decode([id]): no word-start trimming)
