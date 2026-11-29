@@ -78,6 +78,7 @@ Dream looks for the engine at `~/machx-inference-engine`; clone both repositorie
 
 **Latest**
 
+- **v0.2.50, November 28 — Qwen3.8-27B: five lanes, faster pairs, and Unsloth's mixed quants at full speed with several requests:** the draft head keeps only the embedding rows it can use, so [a fifth request lane fits](#new-in-v0250) (five at once 102.5 tok/s together); two requests at once run 41 → 52 tok/s in the both-cards mode; and a file with a few IQ4 tensors (Unsloth's UD-Q5_K_XL) no longer drops to 33.6 tok/s total as soon as two requests overlap (now 63 / 102 / 104 at 2 / 4 / 8).
 - **v0.2.49, November 28 — Qwen3.8-27B: four request lanes where three fit, 88 tok/s together:** in the both-cards mode the output head moves to card 1 and the draft head stops holding [1.5 GiB of VRAM it never read](#new-in-v0249), so the cards' free memory is even and one more lane fits: eight requests at once finish at 88.6 tok/s together (60.0 in v0.2.48). The layer split gains too (four at once 40.3 → 61.3 tok/s).
 - **v0.2.48, November 28 — Qwen3.8-27B on both cards at once: 46 tok/s where it was 31:** with `IE_QWEN35_TP=1` [both cards work on every layer](#new-in-v0248) instead of taking turns, so a Q8_0 reply with `--spec` runs at 46.2 tok/s greedy (30.8 in the layer split) and 35–39 at temperature 0.7 (23.3). Reading a new prompt is slower in this mode (1,504 against 2,467 tok/s), so it is opt-in. Also: a request lane that does not fit in free VRAM is no longer created (eight requests at once finish at 60 tok/s together instead of stalling the cards), a memory-corruption fix for the layer split with `--spec` and several lanes, a VRAM floor for DeepSeek-V4.1, and a confidence-gated depth for variable-loop Inkling models.
 - **v0.2.47, November 26 — Inkling 2 Mini gives the main conversation its full context beside five sub-agents:** at `--gpus 2 --parallel 6 --ctx 256000` every lane used to hold 32,768 positions, the main conversation's too. Now card 0 holds [one lane at the full 256,000](#new-in-v0247) for requests marked `"ie_lane": "main"`, and card 1 holds the other five at 66,560 (was 32,768). Images work on every lane, and training tools for a harness are included.
@@ -270,6 +271,29 @@ v0.2.6, `ie serve` picks its own number of request lanes and serves a lead with 
 class ([New in v0.2.6](#new-in-v026)).
 
 <sub>Logos are trademarks of their owners and identify the models only; they imply no endorsement.</sub>
+
+---
+
+<a id="new-in-v0250"></a>
+## 🆕 New in v0.2.50
+
+### Qwen3.8-27B: several requests at once
+
+- **A fifth request lane.** With `--spec` the draft head kept its own copy of the whole embedding table (1.35 GiB). Its drafts only ever come from the draft vocabulary's prefix, so it now keeps those rows (0.36 GiB at 65,536) and one spare row; when a burst starts from a token past the prefix, that token's row is copied into the spare one. `IE_QWEN35_MTP_FULL_EMBD=1` keeps the whole table.
+- **Two requests at once in the both-cards mode.** The lanes' draft rounds were allowed while two lanes decode, which pays in the layer split (each lane's round on its own card) and not in the both-cards mode, where the two rounds took turns. The limit is now the number of stages, and two lanes share each step.
+- **Mixed files with IQ4 tensors.** Unsloth's UD-Q5_K_XL has ten IQ4_XS / IQ4_NL tensors (0.42 GiB). They were loaded as F16, and one F16 projection turned the lanes' shared steps off for the whole model. They are now re-rounded to Q8_0 at load (one scale per 32 weights), which keeps every fast path on and takes half the VRAM of the F16 copy. `IE_QWEN35_IQ_Q8=0` restores the F16 route.
+
+Measured on 2 × Arc Pro B70, November 28, `IE_QWEN35_TP=1`, `--gpus 2 --ctx 222222 --parallel 8 --slot-ctx 60000 --spec`, greedy, tok/s of all requests together:
+
+| Requests at once | Q8_0, v0.2.49 | Q8_0, v0.2.50 | UD-Q5_K_XL, v0.2.49 | UD-Q5_K_XL, v0.2.50 |
+|---|---|---|---|---|
+| 1 | 41.3 | 41.3 | 48.6 | 49.4 |
+| 2 | 41.2 | **52.1** | 33.6 | **63.1** |
+| 4 | 87.6 | 87.6 | 33.6 | **102.4** |
+| 5 (Q8_0) / 8 (UD) | 88.6 <sub>(4 lanes, 8 at once)</sub> | **102.5** | 33.5 | **104.4** |
+
+- **Checked:** the 45-question quiz, 45 of 45 on both files, the Q8_0 run with the same token count as before (the drafts are unchanged). For the IQ4 re-rounding: KL divergence from the F16 route 0.00057 nats (the same file's mode-to-mode difference is 0.0010), perplexity 6.3561 → 6.3518 on 2,047 tokens.
+- **Measured and left alone:** with the card-to-card sums removed entirely (a timing test, the output is garbage), plain Q8_0 decode in the both-cards mode goes from 27.8 to 29.9 tok/s. The layout is within about 7 % of what the kernels allow; more speed for one request comes from fewer bytes a token.
 
 ---
 

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -403,6 +404,7 @@ std::string Qwen35SplitModel::load(DeviceFleet& fleet, const LayerPlan& plan,
     // P4 B21: IE_QWEN35_SPLIT_KQ=0 keeps the old dense fallbacks for Q6_K / Q5_K / Q4_K weights (Q6_K / Q4_K AoS,
     // Q5_K -> F16) for A/B
     static const bool split_kq = [] { const char* v = std::getenv("IE_QWEN35_SPLIT_KQ"); return !v || v[0] != '0'; }();
+    static const bool split_iq_q8 = [] { const char* v = std::getenv("IE_QWEN35_IQ_Q8"); return !v || *v != '0'; }();
     auto build_split = [](DeviceAllocator& a, const GgufTensorInfo* t,
                           std::vector<void*>& own, std::string& e, uint64_t& bytes) -> SplitW {
         SplitW w{};
@@ -456,6 +458,42 @@ std::string Qwen35SplitModel::load(DeviceFleet& fleet, const LayerPlan& plan,
             w.kq = t->dtype;
             w.kq_lo = static_cast<uint8_t*>(p[0]); w.kq_hi = p[1]; w.kq_sc = p[2]; w.kq_d = p[3];
             bytes += n_lo + n_hi + n_sc + n_d;
+        } else if ((t->dtype == DType::kIQ4_XS || t->dtype == DType::kIQ4_NL) && w.K % 256 == 0 && split_iq_q8) {
+            // 2026-11-28: a mixed file's few IQ4 tensors (Unsloth's UD-Q5_K_XL has 10 of them, 0.42 GiB) took the F16
+            // fallback, and one F16 projection turned the lanes' rows groups off for the whole model: every lane a
+            // card step of its own, 33.6 tok/s together however many requests. They are re-rounded to Q8_0-SoA on the host
+            // (one scale per 32 weights, max|x| / 127: the step is 1/16 of a 4-bit code's, so the IQ4 values are kept to
+            // well inside their own rounding), which is every fast path the Q8_0 weights have, at 1 byte a weight where
+            // the F16 copy took 2. IE_QWEN35_IQ_Q8=0 = the F16 fallback.
+            const uint64_t K = w.K, N = w.N, bpc = K / 32, n = N * K;
+            std::vector<float> f(n);
+            if (t->dtype == DType::kIQ4_XS) ref::dequant_iq4_xs_buffer(t->data, n, f.data());
+            else                            ref::dequant_iq4_nl_buffer(t->data, n, f.data());
+            std::vector<int8_t> qs(n); std::vector<uint16_t> dd(N * bpc);
+            const unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> pool;
+            for (unsigned th = 0; th < nth; ++th)
+                pool.emplace_back([&, th] {
+                    for (uint64_t b = th; b < N * bpc; b += nth) {
+                        const float* x = f.data() + b * 32;
+                        float mx = 0.f;
+                        for (int i = 0; i < 32; ++i) mx = std::max(mx, std::fabs(x[i]));
+                        const sycl::half dh(mx / 127.f);
+                        const float d = float(dh), inv = d > 0.f ? 1.f / d : 0.f;
+                        dd[b] = sycl::bit_cast<uint16_t>(dh);
+                        for (int i = 0; i < 32; ++i)
+                            qs[b * 32 + i] = int8_t(std::max(-127, std::min(127, int(std::lrint(x[i] * inv)))));
+                    }
+                });
+            for (auto& th : pool) th.join();
+            auto* dqs = static_cast<int8_t*>(a.malloc(qs.size()));
+            auto* ddd = static_cast<uint16_t*>(a.malloc(dd.size() * sizeof(uint16_t)));
+            if (!dqs || !ddd) { e = "IQ4 -> Q8_0 SoA alloc"; return w; }
+            own.push_back(dqs); own.push_back(ddd);
+            a.h2d(dqs, qs.data(), qs.size());
+            a.h2d(ddd, dd.data(), dd.size() * sizeof(uint16_t));
+            w.q8_qs = dqs; w.q8_d = ddd;
+            bytes += qs.size() + dd.size() * sizeof(uint16_t);
         } else {
             w.fp = dense::upload_quant_dense_auto(a, t, own, e);
             if (e.empty()) bytes += t->nbytes;

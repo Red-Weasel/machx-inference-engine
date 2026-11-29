@@ -1592,9 +1592,16 @@ std::string MtpHead::load(DeviceAllocator& a, const GgufReader& g,
         const auto* te = g.find_tensor("token_embd.weight");
         if (!te) return "token_embd.weight: not found (MTP)";
         te_dtype = te->dtype;
-        te_dev = a.malloc(te->nbytes);
+        // the rows the head can be asked for (the header's note): the draft vocabulary's prefix + one spare row
+        te_row_bytes = te->nbytes / vocab;
+        const bool prefix = draft_vocab && draft_vocab < vocab && te_row_bytes * vocab == te->nbytes && !std::getenv("IE_QWEN35_MTP_FULL_EMBD");
+        te_rows = prefix ? draft_vocab : vocab;
+        te_host = static_cast<const uint8_t*>(te->data);
+        const uint64_t tb = te_row_bytes * te_rows;
+        te_dev = a.malloc(tb + (prefix ? te_row_bytes : 0));
         if (!te_dev) return "token_embd: malloc (MTP)";
-        a.h2d(te_dev, te->data, te->nbytes);   // ~1 GB from the GGUF mapping: pinned, 64 MiB pieces (issue #2)
+        a.h2d(te_dev, te->data, tb);   // from the GGUF mapping: pinned, 64 MiB pieces (issue #2)
+        if (prefix) a.h2d(static_cast<uint8_t*>(te_dev) + tb, te->data, te_row_bytes);   // the spare row starts as row 0
         owned.push_back(te_dev);
     }
 
@@ -1634,8 +1641,18 @@ void MtpHead::use_soa_lm_head(const int8_t* qs, const uint16_t* d) {
     }
 }
 
+void MtpHead::set_tok1(sycl::queue& q, int32_t tok) {
+    if (tok < 0 || uint32_t(tok) >= vocab) tok = 0;
+    if (uint32_t(tok) >= te_rows) {   // past the prefix: its raw row into the spare slot (the header's note)
+        q.memcpy(static_cast<uint8_t*>(te_dev) + te_row_bytes * te_rows, te_host + te_row_bytes * uint64_t(tok), te_row_bytes);   // (the mapping outlives the copy)
+        tok = int32_t(te_rows);
+    }
+    tok1_host_ = tok;
+    h2d_async(q, d_tok1, &tok1_host_, sizeof(int32_t));   // (a member, not the caller's stack: no host wait, as before)
+}
+
 void MtpHead::embed(sycl::queue& q, int32_t tok) {
-    q.memcpy(d_tok1, &tok, sizeof(int32_t));
+    set_tok1(q, tok);
     embed_device(q, d_tok1);
 }
 
@@ -1778,7 +1795,7 @@ void MtpHead::draft_device_argmax(sycl::queue& q, const sycl::half* h_last,
                                   std::vector<int32_t>& out) {
     out.clear();
     if (K == 0 || K > 16) return;
-    h2d_async(q, d_tok1, &tn, sizeof(int32_t));
+    set_tok1(q, tn);
     const sycl::half* h_src = h_last;
     for (uint32_t j = 0; j < K; ++j) {
         const int32_t* e_tok = j == 0 ? d_tok1 : d_draft_ids + (j - 1);
@@ -1799,7 +1816,7 @@ void MtpHead::draft_device_sampled(sycl::queue& q, const sycl::half* h_last,
                                    float temperature, uint32_t top_k, float top_p, float min_p, uint64_t seed0) {
     out.clear();
     if (K == 0 || K > 16) return;
-    h2d_async(q, d_tok1, &tn, sizeof(int32_t));
+    set_tok1(q, tn);
     const sycl::half* h_src = h_last;
     const uint32_t nv = draft_vocab ? std::min(draft_vocab, vocab) : vocab;
     for (uint32_t j = 0; j < K; ++j) {

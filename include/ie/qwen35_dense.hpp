@@ -231,6 +231,14 @@ struct MtpHead {
           *attn_norm = nullptr, *post_attn_norm = nullptr,
           *attn_q_norm = nullptr, *attn_k_norm = nullptr;
     void* te_dev = nullptr; DType te_dtype = DType::kCount;
+    // 2026-11-28: the head keeps only the rows it can be asked for. Its own drafts come from the draft vocabulary's
+    // prefix, so te_dev holds the first te_rows rows of token_embd (0.36 GiB at 65,536 instead of 1.35 GiB) plus ONE
+    // spare row at index te_rows: a burst's first input token is the model's own pick and may be any id; when it is past
+    // the prefix its raw row is copied from the GGUF mapping (te_host; the reader must outlive the head) into the spare
+    // row, and the lookup reads index te_rows.
+    uint32_t te_rows = 0; uint64_t te_row_bytes = 0; const uint8_t* te_host = nullptr;
+    int32_t tok1_host_ = 0;
+    void set_tok1(sycl::queue& q, int32_t tok);   // d_tok1 = the index to look up for token `tok`
 
     // private 1-layer KV (sized max_ctx — only the per-burst window is ever used)
     sycl::half *mtp_kc = nullptr, *mtp_vc = nullptr;

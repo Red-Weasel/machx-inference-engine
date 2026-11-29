@@ -5811,7 +5811,10 @@ std::string Engine::q27_lanes_init() {
             std::fprintf(stderr, "[qwen35split] lanes MTP OFF: %s\n", e.c_str());
         else {
             so.draft = true;
-            so.draft_max = std::min(m.n_devices(), m.n_lanes());
+            // (2026-11-28: the STAGE count, not the card count. Two lanes' rounds overlap only when each can sit on its own
+            // stage; tensor parallel is one stage, where two lanes in rounds took turns: 41.2 tok/s together against 51.5
+            // in a rows group, the owner's launch, Q8_0)
+            so.draft_max = std::min(m.n_stages(), m.n_lanes());
             if (const char* v = std::getenv("IE_QWEN35_LANES_MTP_MAX"))
                 so.draft_max = uint32_t(std::clamp(std::atoi(v), 1, int(m.n_lanes())));
             std::string per_card;
