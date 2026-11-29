@@ -122,6 +122,7 @@ add_library(ie_core
   model/inkling2.cpp
   model/inkling2_vision.cpp
   model/inkling2_draft.cpp
+  model/ling32.cpp
   model/qwen4_vision.cpp
   model/qwen4_image.cpp
   model/ds4_vision.cpp
@@ -179,6 +180,7 @@ add_library(ie_core
   engine/tool_guard.cpp
   engine/inkling_engine.cpp
   engine/inkling2_engine.cpp
+  engine/ling32_engine.cpp
   engine/glm5_server.cpp
   engine/lanes_serve.cpp
   server/openai_proto.cpp

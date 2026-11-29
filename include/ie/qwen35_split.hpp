@@ -282,6 +282,14 @@ public:
     std::string lane_ensure(uint32_t lane);
     bool        lane_ready(uint32_t lane) const;
     uint32_t    lane_mtp_rows() const noexcept { return lmtp_V_; }
+    // 2026-11-29: rows of a round whose drafts are made for several lanes at once (lane_draft_rows); 0 = lane_mtp_rows().
+    // One lane's own round (lane_draft) picks its rows, 2..lane_mtp_rows(), from how its drafts have been doing: the
+    // rows that give the most tokens per millisecond (a round costs about 32 ms + 4.2 ms a row on two B70s, Q8_0).
+    // IE_QWEN35_ROUND_ADAPT=0 = always lane_mtp_rows().
+    void        set_lane_group_rows(uint32_t rows) noexcept { lmtp_group_V_ = rows; }
+    // more than one lane is decoding: a lane's own round keeps the group's rows too (its rows share steps with the others')
+    void        set_lane_alone(bool alone) noexcept { lmtp_alone_ = alone; }
+    bool        mtp_window() const noexcept { return mtp_.win_cap != 0; }
     uint64_t    lane_mtp_bytes(uint32_t dev) const;   // what one lane's round state takes on card dev (init_lane_mtp's sum / lanes)
     // out = the V - 1 drafts, or empty when the lane has no hidden for position pos - 1 (a restore, a reset, the lane
     // never stepped since): the caller takes a plain step, which leaves one.
@@ -584,9 +592,39 @@ private:
         uint32_t h_pos = 0;
         uint32_t base = 0, rows = 0;                 // the round that landed: rows at base..
         bool     ready = false;                      // 2026-10-22: ck / kvsnap built (a lazy lane builds them when it fills)
+        bool     long_round = false;                 // 2026-11-29: the round in flight uses long_ck_
+        // 2026-11-29: the draft head's context window of this lane's conversation (MtpHead::Win), the round's input
+        // tokens (row r's input = the token at base + r), and the last prompt piece's newest hidden rows, whose context
+        // rows are made at the lane's first draft after it (pf_n rows from position pf_pos0; pf_tok[i] = the token
+        // after row i)
+        MtpHead::Win win;
+        std::vector<int32_t> round_tok;
+        sycl::half* pf_h = nullptr;
+        std::vector<int32_t> pf_tok;
+        uint32_t pf_n = 0, pf_pos0 = 0;
+        static constexpr uint32_t kPfRows = 64;
+        // 2026-11-29: how often draft j was right when the drafts before it were (a running mean over the lane's rounds;
+        // the start: the head with its window on the model's own replies). lane_draft picks the round's rows from it.
+        float acc[16] = {0.76f, 0.71f, 0.69f, 0.67f, 0.65f, 0.63f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f};
     };
     std::vector<LaneMtp> lmtp_;
-    uint32_t lmtp_V_ = 0;
+    uint32_t lmtp_V_ = 0, lmtp_group_V_ = 0;
+    bool     lmtp_alone_ = true;
+    // Every lane's own round checkpoints hold the group's rows; the rows above them (a lone lane's longer round) use ONE
+    // shared set, long_ck_ (72 MiB a row and card: allocating six rows per lane can prevent a fifth lane from fitting).
+    // Only a lane that decodes alone takes a long round, so one set is enough.
+    uint32_t lane_group_rows() const noexcept { return lmtp_group_V_ >= 2 ? std::min(lmtp_group_V_, lmtp_V_) : lmtp_V_; }
+    std::vector<Qwen35SpecCheckpoint> long_ck_;   // [dev]
+    // The long set gives its memory back when a new lane needs it (drop_long_rounds, from the lanes' lane_usable): a
+    // conversation alone keeps its long rounds, several at once get their lane. Not allocated again until the next load.
+    mutable std::mutex long_mu_;
+    bool     long_off_ = false;
+    uint32_t long_busy_ = 0;                      // lane + 1 whose long round is in flight
+    void     long_round_done(uint32_t lane);      // that lane's round is no longer in flight
+public:
+    uint64_t long_rounds_bytes() const;           // the most on one card (0: none / given back)
+    bool     drop_long_rounds();                  // true: freed now (false: nothing to free, or a long round is in flight -- freed when it lands)
+private:
     // 2026-10-22: a lane's KV / DeltaNet state (and its round checkpoints) are allocated when a request first lands on it
     // (lane_ensure, from the lanes' prefix_prepare), not at the load; IE_QWEN35_LANES_EAGER=1 = at the load as before.
     std::mutex lanes_mu_;
@@ -595,6 +633,8 @@ private:
     std::vector<uint64_t> lmtp_bytes_;              // [dev] the sum over the lanes
     // the head card leaves row `row` of ws_[head].x (the final residual, before output_norm) as the lane's hidden of `pos`
     void lane_keep_hidden(uint32_t lane, uint32_t row, uint32_t pos);
+    // the lane's pending prompt rows into its window (before a draft)
+    void lane_win_catch_up(uint32_t lane);
     // forward()'s per-card layer walk over `kv` / `dn` (2026-10-21; forward_stage_verify runs it on a lane's state): ws_[dev].x
     // and .positions hold the T rows; ckp = the per-row DeltaNet checkpoints (null = none); verify = the per-row-exact verify
     // leaves (sgemv's own route follows spec_verify_gemv_ or the calling thread's lane-verify flag); mrope = rope through

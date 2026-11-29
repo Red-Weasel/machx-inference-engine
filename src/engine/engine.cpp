@@ -11,6 +11,7 @@
 #include "ie/lanes_serve.hpp"
 #include "ie/inkling_engine.hpp"
 #include "ie/inkling2_engine.hpp"
+#include "ie/ling32_engine.hpp"
 #include "ie/mimo26_host_rules.hpp"  // mimo26_vision_refusal (vision_status_json)
 #include "ie/vision_required.hpp"   // vision_required_error: the image encoder is part of the load
 #include "ie/ds41_vision.hpp"        // kDs41VisMaxTok (vision_status_json)
@@ -2165,6 +2166,10 @@ std::unique_ptr<Engine> Engine::load(const std::string& gguf_path,
     }
     if (hy4flash_dir(gguf_path)) {                   // Hy4-flash: the engine's directory (8-bit pack), its own runtime
         if (auto m = e->hy4flash_load(gguf_path); !m.empty()) { err = m; return nullptr; }
+        return e;
+    }
+    if (ling32_dir(gguf_path)) {                     // Ling-3.2-air: an FP8 safetensors directory, its own runtime (one card or two), text only
+        if (auto m = e->ling32_load(gguf_path); !m.empty()) { err = m; return nullptr; }
         return e;
     }
     if (inkling2_dir(gguf_path)) {                   // Inkling 2 Mini: a safetensors directory, its own one-card runtime
@@ -5454,7 +5459,11 @@ public:
         if (!fr) return true;                                   // a card that does not report its free memory: as before
         uint64_t need = 0;
         for (uint32_t d = 0; d < m_.n_devices(); ++d) need = std::max(need, m_.lane_bytes(d) + m_.lane_mtp_bytes(d));
-        const bool ok = fr + (cache_ ? cache_->held_bytes_max() : 0) >= need + (uint64_t(1) << 30);
+        bool ok = fr + (cache_ ? cache_->held_bytes_max() : 0) >= need + (uint64_t(1) << 30);
+        if (!ok) {   // 2026-11-29: a lone lane's long rounds give their checkpoints back for the lane (Qwen35SplitModel::drop_long_rounds)
+            const uint64_t lb = m_.long_rounds_bytes();
+            if (lb && fr + lb + (cache_ ? cache_->held_bytes_max() : 0) >= need + (uint64_t(1) << 30)) ok = m_.drop_long_rounds();
+        }
         static std::atomic<bool> said{false};
         if (!ok && !said.exchange(true))
             std::fprintf(stderr, "[lanes] lane %u is not created: the cards have %.2f GiB free and a lane takes %.2f GiB (1 GiB stays free). "
@@ -5668,6 +5677,7 @@ public:
     }
     void set_round_rows(uint32_t rows) { pipe_.set_round_rows(rows); }   // (2026-11-28: rounds of several lanes in one step)
     bool draft_guarded() const override { return true; }   // (sample_draft's guarded rows)
+    void draft_alone(bool alone) override { m_.set_lane_alone(alone); }
     bool draft_rows(std::span<const uint32_t> lanes, std::span<const int32_t> next, std::span<const uint32_t> pos,
                     std::vector<std::vector<int32_t>>& outs) override {
         if (lanes.size() != next.size() || lanes.size() != pos.size()) return false;
@@ -5933,8 +5943,13 @@ std::string Engine::q27_lanes_init() {
     // 30.6 / 53.1. The K-quants took 2 until the c32 rows ran on the hardware dot (2026-10-21): Q4_K_M K=2 38.9 / 67.5, K=3
     // 41.9 / 66.2, K=4 41.0 / 64.2; Q6_K K=2 33.1 / 57.1, K=3 37.4 / 61.7).
     if (spec_ && m.mtp_loaded() && ![] { const char* v = std::getenv("IE_QWEN35_LANES_MTP"); return v && *v == '0'; }()) {
+        // 2026-11-29: with the draft head's context window one lane's own round takes up to 6 rows and picks its count
+        // from how its drafts are doing (Qwen35SplitModel::set_lane_group_rows' note); rounds drafted for several lanes
+        // at once keep `rows`.
         const uint32_t rows = opts_.spec_k_set ? opts_.spec_k : 3u;
-        if (auto e = lm->init_draft(rows); !e.empty())
+        const uint32_t rows_max = opts_.spec_k_set || !m.mtp_window() ? rows : 6u;
+        m.set_lane_group_rows(rows);
+        if (auto e = lm->init_draft(rows_max); !e.empty())
             std::fprintf(stderr, "[qwen35split] lanes MTP OFF: %s\n", e.c_str());
         else {
             so.draft = true;
@@ -6007,6 +6022,7 @@ GenerateResult Engine::generate(const std::string& prompt,
     if (arch_ == ModelArch::kLaguna) return laguna_generate(prompt, sp, on_token);
     if (arch_ == ModelArch::kInkling) return inkling_generate(prompt, sp, on_token);
     if (arch_ == ModelArch::kInkling2) return inkling2_generate(prompt, sp, on_token);
+    if (arch_ == ModelArch::kLing32) return ling32_generate(prompt, sp, on_token);
     if (q4e_ && q4e_->serve) return q4e_generate_lanes(prompt, sp, on_token, cache_prefix_len, shared_prefix_len);
     if (q35m_ && q35m_->serve) return q35m_generate_lanes(prompt, sp, on_token, cache_prefix_len, reply_cache, shared_prefix_len, anchor);
     if (q27_ && q27_->serve) return q35m_generate_lanes(prompt, sp, on_token, cache_prefix_len, reply_cache, shared_prefix_len);   // P4 B18
@@ -8027,6 +8043,9 @@ std::string Engine::vision_status_json() const {
                 tokens = long(inkling2_->vis_max_tokens);
             } else reason = "model not loaded";
             break;
+        case ModelArch::kLing32:
+            reason = "Ling-3.2-air is served text-only in this version (the vision tower is not loaded)";
+            break;
         default:
             reason = "this architecture has no vision input";
     }
@@ -8036,14 +8055,14 @@ std::string Engine::vision_status_json() const {
 }
 
 std::string Engine::reasoning_effort_error(std::string_view effort) const {
-    if (arch_ == ModelArch::kDeepSeek41 || arch_ == ModelArch::kMimo26 || arch_ == ModelArch::kHy4Flash || arch_ == ModelArch::kXing4 || arch_ == ModelArch::kInkling2) return ie::arch_reasoning_effort_error(arch_, {}, effort);   // no GGUF template
+    if (arch_ == ModelArch::kDeepSeek41 || arch_ == ModelArch::kMimo26 || arch_ == ModelArch::kHy4Flash || arch_ == ModelArch::kXing4 || arch_ == ModelArch::kInkling2 || arch_ == ModelArch::kLing32) return ie::arch_reasoning_effort_error(arch_, {}, effort);   // no GGUF template
     const auto* ct=gguf_.find_kv("tokenizer.chat_template");
     return ie::arch_reasoning_effort_error(arch_,
         ct && ct->type==GgufValueType::kString?ct->as_string():std::string_view{},effort);
 }
 
 std::string Engine::gguf_string(std::string_view key) const {
-    if (arch_ == ModelArch::kDeepSeek41 || arch_ == ModelArch::kMimo26 || arch_ == ModelArch::kHy4Flash || arch_ == ModelArch::kXing4 || arch_ == ModelArch::kInkling2) return {};   // no GGUF
+    if (arch_ == ModelArch::kDeepSeek41 || arch_ == ModelArch::kMimo26 || arch_ == ModelArch::kHy4Flash || arch_ == ModelArch::kXing4 || arch_ == ModelArch::kInkling2 || arch_ == ModelArch::kLing32) return {};   // no GGUF
     const auto* ct = gguf_.find_kv(key);
     return ct && ct->type == GgufValueType::kString ? std::string(ct->as_string()) : std::string();
 }
@@ -8072,6 +8091,7 @@ GenerateResult Engine::chat(std::span<const ChatTurn> turns,
     if (arch_ == ModelArch::kLaguna) return laguna_chat(turns, sp, on_token, enable_thinking, tools_json, reasoning_effort);
     if (arch_ == ModelArch::kInkling) return inkling_chat(turns, sp, on_token, enable_thinking, tools_json, reasoning_effort);
     if (arch_ == ModelArch::kInkling2) return inkling2_chat(turns, sp, on_token, enable_thinking, tools_json, reasoning_effort);
+    if (arch_ == ModelArch::kLing32) return ling32_chat(turns, sp, on_token, enable_thinking, tools_json, reasoning_effort);
     // known_bugs 45 (2026-11-05): the request's own text never carries a control token. Every renderer below records the
     // request's byte ranges as it renders (PromptPiece, tokenizer.hpp) and hands them to t_chat_guard, held for this thread
     // until chat() returns; every encode on the way to the forward (encode_served) keeps a spelling inside them text.

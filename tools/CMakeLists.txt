@@ -410,6 +410,16 @@ add_executable(q27_ppl q27_ppl.cpp)
 target_link_libraries(q27_ppl PRIVATE ie_core ie_sycl_flags)
 set_target_properties(q27_ppl PROPERTIES OUTPUT_NAME "ie-q27-ppl")
 
+add_executable(q27_hdump q27_hdump.cpp)
+target_link_libraries(q27_hdump PRIVATE ie_core ie_sycl_flags)
+set_target_properties(q27_hdump PROPERTIES OUTPUT_NAME "ie-q27-hdump")
+
+# 2026-11-29: Ling-3.2-air (FP8 safetensors directory) standalone runner: greedy generation + per-layer dumps
+# against the CPU reference scripts/ling/ling_ref.py (scripts/ling/compare_dump.py)
+add_executable(ling32_run ling32_run.cpp)
+target_link_libraries(ling32_run PRIVATE ie_core ie_sycl_flags)
+set_target_properties(ling32_run PROPERTIES OUTPUT_NAME "ie-ling32-run")
+
 # P4 B18: the 27B split's request-lane steps (forward_stage pieces, forward_stage_rows groups of every size) against
 # --parallel 1's forward / forward_pipelined, bit for bit (GPU; the host rules are tests/unit/q27_lanes_test.cpp).
 add_executable(ie_q27_lanes_equiv q27_lanes_equiv_test.cpp)

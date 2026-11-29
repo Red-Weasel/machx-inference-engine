@@ -70,6 +70,8 @@ struct Mimo26Bundle;
 // Laguna-S-2.1 (kLaguna): the GGUF, the one-card runtime (LagunaModel), the GGUF's tokenizer and chat template.
 // src/engine/laguna_engine.cpp (docs/laguna/00_PORT_PLAN.md P5).
 struct LagunaBundle;
+// Ling-3.2-air (kLing32): a model DIRECTORY (config.json model_type bailing_moe_v3_vl), text only. src/engine/ling32_engine.cpp.
+struct Ling32Bundle;
 // Tencent Hy4-flash (kHy4Flash): a model DIRECTORY (hy4flash_ie.json), the two-card forward with 8-bit experts, the
 // tokenizer.json tokenizer and the checkpoint's chat template. src/engine/hy4flash_engine.cpp.
 struct Hy4FlashBundle;
@@ -296,6 +298,8 @@ public:
     static bool hy4flash_dir(const std::string& path);
     // An Inkling 2 Mini model directory (config.json model_type inkling2_loop)?
     static bool inkling2_dir(const std::string& path);
+    // A Ling-3.2-air model directory (config.json model_type bailing_moe_v3_vl)?
+    static bool ling32_dir(const std::string& path);
     // A Xing4 GGUF (general.architecture xing4_0)?
     static bool xing4_gguf(const std::string& path);
     uint32_t  max_ctx() const noexcept { return opts_.max_ctx; }
@@ -679,6 +683,11 @@ private:
     GenerateResult inkling2_chat(std::span<const ChatTurn> turns, const SamplingParams& sp, const TokenCallback& on_token,
                                  bool enable_thinking, std::string_view tools_json, std::string_view reasoning_effort);
     GenerateResult inkling2_generate(const std::string& prompt, const SamplingParams& sp, const TokenCallback& on_token);
+    // ling32 (src/engine/ling32_engine.cpp): the directory load and the chat/generate routes
+    std::string    ling32_load(const std::string& dir);
+    GenerateResult ling32_chat(std::span<const ChatTurn> turns, const SamplingParams& sp, const TokenCallback& on_token,
+                               bool enable_thinking, std::string_view tools_json, std::string_view reasoning_effort);
+    GenerateResult ling32_generate(const std::string& prompt, const SamplingParams& sp, const TokenCallback& on_token);
     // qwen4exp forward, defined in engine.cpp (Q4eBundle is incomplete here).
     sycl::event q4e_forward(sycl::queue& q, const int32_t* ids, uint32_t T, uint32_t pos);
     // P4 B8: Flash-Next at --parallel N > 1 on two cards -- the request on a lane of the shared lanes module (engine.cpp).
@@ -773,6 +782,8 @@ private:
     std::mutex inkling_mu_;
     std::unique_ptr<Inkling2Bundle> inkling2_;   // inkling2 only; frees its runtime in its own destructor
     std::mutex inkling2_mu_;                     // one request at a time on the one runtime
+    std::unique_ptr<Ling32Bundle> ling32_;       // ling32 only
+    std::mutex ling32_mu_;                       // one request at a time on the one runtime
     uint32_t        ds4_vocab_ = 0;       // cached: vocab() cannot see into Ds4Bundle
     // DeepSeek-V4-Flash-Vision-Exp (docs/deepseek4/70_VISION_EXP_PORT_PLAN.md P3/P4).
     // load() finds the vision sidecar beside the GGUF and uploads the tower on

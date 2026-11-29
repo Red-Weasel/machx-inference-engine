@@ -78,6 +78,7 @@ Dream looks for the engine at `~/machx-inference-engine`; clone both repositorie
 
 **Latest**
 
+- **v0.2.54 — the 27B draft head remembers context, Inkling 2 Mini uses less VRAM, and Ling-3.2-air runs:** [Qwen3.8-27B](#new-in-v0254) goes from 45.3 to 57.3 tok/s greedy on two cards with the same tested replies. Inkling saves about 1.04 GiB across the two cards at the same lane capacities. Ling serves text and tool calls from its original FP8 model folder, one request at a time.
 - **v0.2.53, November 29 — more requests at once on the 27B, Inkling 2 Mini reads prompts faster and guards its tool calls:** [Qwen3.8-27B Q8_0 with four and five requests at once](#new-in-v0253) runs 111.5 and 120.2 tok/s together (88.6 and 104.0), two at once 75.4 (63.0). Inkling 2 Mini reads a prompt at 889 tok/s on one card (690) at the same precision, gets a tool-call guard that honours `tool_choice`, and its main-lane card no longer idles for clients that never ask for it.
 - **v0.2.52, November 28 — the tool-call grammar is enforced on every sampled token of the Qwen request lanes, without losing the drafts:** the grammar was [not applied inside the 27B's draft rounds](#new-in-v0252); it is now, row by row, and in ordinary text the few invalid tokens are ruled out on the card instead of moving the whole logits row to the CPU. A 27B request with a tools list runs at the same 36 tok/s as one without.
 - **v0.2.51, November 28 — Qwen3.8-27B: drafts now pay on the K-quant files, and two requests share each draft round:** with `--spec`, one request on a Q6_K / Q5_K / Q4_K file runs at [50 / 50 / 58 tok/s](#new-in-v0251) (36 / 36 / 39 in v0.2.50, where the drafts gained nothing over plain decoding), and two requests at once run 52 → 63 tok/s on Q8_0 and 60 → 73 on Q6_K, with identical replies.
@@ -286,6 +287,47 @@ class ([New in v0.2.6](#new-in-v026)).
 - **DeepSeek-V4.1.** `IE_DS41_MISS_WAIT_PROFILE=1` reports the remaining upload, disk-reader and CPU-worker waits per layer, plus any pending exchange or prefetch wait on one-row decode with a layer split. The diagnostic synchronizes the compute queue. Use a separate uninstrumented run for serving latency. Expert prefetch remains off by default. In a four-token run at 265000 context with host pinning capped at 96 GiB, the 95th-percentile layer waits were 16.06 ms for disk, 0.75 ms for demand uploads and 0.81 ms for CPU work (160 samples). An earlier run at the automatic 196.8 GiB cap encountered severe host paging and was stopped. These measurements do not establish an optimal pin cap.
 
 On the two-card 27B preset, Q8_0 and Q6_K each made 8/8 expected tool calls with two requests in flight. Both also honored a named tool choice on a solo sampled request. In three greedy coding tasks with reasoning off, both passed the retry decorator and failed the same reversed-range and rollback-DSU tests. Median per-request decode across those three coding answers was 32.4 tok/s for Q8_0 and 38.1 for Q6_K. (Those two figures are from before v0.2.52, when a request with tools ran without draft rounds.) With reasoning enabled at seed 19, each passed an additional tool call. On the range fix, Q8_0 exhausted its 3,072-token budget before producing code. Q6_K finished in 1,237 tokens and still failed the reversed-range check. These small samples support a speed-oriented Q6_K choice for cached conversations.
+
+<a id="new-in-v0254"></a>
+## 🆕 New in v0.2.54
+
+### Qwen3.8-27B: the draft head remembers the conversation
+
+With `--spec`, the model's draft head proposes tokens for the full model to check. It used to start each round with an empty attention cache. Now each request lane keeps up to **1,024 recent positions** for the head (4 MiB per lane). The head picks up the last 64 positions of a freshly read prompt chunk and adds accepted positions as the reply grows. When only one lane is active, the engine chooses how many tokens to check together (2–6 positions) based on how well the drafts have been doing; grouped rounds still check three positions per lane. The engine no longer generates an extra draft that it won't check, and single-lane rounds avoid the matrix path that could cut replies short at `--spec-k 6` or higher.
+
+Measured on two Arc Pro B70s with Q8_0, `IE_QWEN35_TP=1`, `--ctx 222222 --parallel 8 --spec`. For one active request at a time across six 300-token replies, greedy decode went from **45.3 → 51.3 tok/s** with context and fixed three-position rounds, then to **57.3 tok/s** with adaptive rounds. At temperature 0.7 it went from **45.1 → 59.1 tok/s**; the new build measured **55.8 tok/s** at temperature 1.0. All six greedy replies were byte-identical, the quiz scored 45/45 and forced tool choice passed 10/10 checks.
+
+| Simultaneous requests | Before, total tok/s | After, total tok/s |
+|---:|---:|---:|
+| 2 | 73.6 | 77.4 |
+| 3 | 92.9 | 99.8 |
+| 4 | 111.7 | 120.8 |
+| 5 | 127.3 | 139.7 |
+
+With Unsloth UD-Q5_K_XL, one request went from **50.8 → 65.6 tok/s**, and two went from **63.4 → 83.6 tok/s** combined (quiz 45/45). These are small benchmark sets, not expected rates for every workload. `IE_QWEN35_MTP_WINDOW=0` turns off the new context window. Explicit `--parallel 1` and command-line generation still start each draft round without that window; when the server restores a saved prompt, the window starts empty and fills during generation.
+
+### Inkling 2 Mini: lower memory use without shrinking request lanes
+
+Thanks to [Marian Ichimuta (@iki007)](https://github.com/iki007) for [PR #5](https://github.com/Red-Weasel/machx-inference-engine/pull/5). Inkling now shares working buffers for its short convolutions and saves rewind points instead of keeping a full copy of the state at every position. This works with a large main lane and a smaller lane on the same card, even when the cards read prompts in differently sized chunks.
+
+On two Arc Pro B70s at fixed lane capacities (256,000 + 59,392 positions on card 0, four lanes of 59,392 on card 1), model-reported GPU allocations fell by **0.41 GiB on card 0** and **0.63 GiB on card 1**. A short before/after check matched all **47** next-token score fingerprints and the sampled full scores, including interleaved requests and rewinding to continue down a different branch. Six concurrent requests, main-lane prompt reuse and two image requests also passed. This is a memory measurement, not a throughput claim. Reusing an old prefix can mean rereading up to 31 tokens to get back to a saved point, or rereading the prompt if that point is no longer available. Lane capacity is unchanged.
+
+### Ling-3.2-air: FP8 text serving on two cards
+
+Serve the publisher's FP8 safetensors folder directly, without conversion. The port supports text chat, prompt reuse and automatic tool calls, but not images. Requests take turns on a single lane. The tested configuration used **two Arc Pro B70s**, **32,768 tokens of context capacity** and **112.5 GiB of pinned system RAM for expert weights**, in addition to other memory used by the server.
+
+```sh
+ie serve /path/to/Ling-3.2-air --gpus 2 --ctx 32768 --parallel 1 --thinking off
+```
+
+Measured with fixed prompts at that capacity (rates in tokens/s; **32K is the capacity, not the prompt length**):
+
+| Input tokens | Prompt reading, before → after | Reply generation, before → after |
+|---:|---:|---:|
+| 1,447 | 180 → 253 | 29.7 → 35–36.6 |
+| 12,296 | 195 → 808 | 19.0 → 33.55 |
+
+On one 33-token fixture, the final GPU implementation and the float32 CPU reference agreed on the highest-scoring token and all **40 greedy continuation tokens** (next-token score cosine similarity **0.999863**). This is a check on one fixture, not a model quality estimate. In live HTTP tests, a repeated chat prompt reused 43 of 44 tokens. With automatic tool choice, the server returned a structured invoice lookup and used the returned tool result in its reply. Forced and required tool choice and streaming were not covered by that check. A separate 15.5K-token chat correctly looked up a record in a synthetic ledger; another long prompt missed an exact-output requirement.
 
 <a id="new-in-v0253"></a>
 ## 🆕 New in v0.2.53
@@ -2616,8 +2658,9 @@ Coverage below describes this source branch. A standalone runner does not imply
 integration with `ie serve`; experimental ports have narrower qualification than
 the benchmarked models. Prebuilt container images may lag these source updates.
 
-| Family / GGUF architecture | Models | Entry point and coverage |
+| Family / architecture | Models | Entry point and coverage |
 |---|---|---|
+| **Ling-3.2-air** · safetensors folder (`bailing_moe_v3_vl`) | Original FP8 checkpoint | `ie serve <model dir>`; text chat, prompt reuse and automatic tool calls; one request at a time, no images; measured on two Arc Pro B70s at 32K context with 112.5 GiB of pinned host memory for experts ([v0.2.54](#new-in-v0254)) |
 | **GLM-5.3-Flash** · `glm5next` | UD-Q4_K_XL GGUF | `ie serve` and `ie-glm5next-run`; sparse MLA + KDA, host-resident MoE, two-GPU pipelined prefill and MTP draft; kernel and full-model validation in [PERFORMANCE.md](PERFORMANCE.md); request lanes and a two-card lane pipe in a test tool (`ie-glm-lanes-test`, off by default; `ie serve` runs one request at a time) |
 | **DeepSeek-V4.1** · safetensors directory (`deepseek_v41`) | Flash (FP8 dense, MXFP4 experts) | `ie serve <model dir>` and `ie-ds41-run`; a pipeline over two or more cards (`--gpus N`) or opt-in tensor parallel (`IE_DS41_TP=1`), CSA/engram/hyper-connections, three expert tiers (VRAM, pinned host RAM, NVMe), chunked long-context prefill, native DSML tool calls, native vision, prefix cache (memory + disk, keyed by its numerics), prompt-lookup speculation, request lanes and a decode pipe across the cards served with `ie serve --parallel N`; needs ~256 GB of system RAM. |
 | **MiMo-V2.6** · safetensors directory (`mimo_v2`) | Flash-RL (FP8 dense, MXFP4 experts) | `ie serve <model dir>` and `ie-mimo26-run`; two-card pipeline, 9 full-attention + 39 sliding-window layers with sinks (K 192 / V 128) on XMX prefill and split-K decode kernels, FP8-resident dense weights, three expert tiers (VRAM, pinned host RAM, NVMe) with a CPU expert path, the checkpoint's DFlash drafter for speculative decoding (on by default; prompt-lookup speculation when a checkpoint has none), XML tool calls, thinking on/off, native vision (the checkpoint's own tower), conversations kept in host memory and a prompt-end snapshot, request lanes (card-pipelined, row-batched) served with `ie serve --parallel N`, opt-in vital signs; measured with 256 GB of system RAM. Pro not yet qualified |

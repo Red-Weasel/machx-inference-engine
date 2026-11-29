@@ -75,9 +75,13 @@ PfProf27 g_pf27;
 // (forward_stage_verify) while the other card's thread runs a prefill piece, whose T > 1 sgemv must keep the prefill route
 // (the model-wide spec_verify_gemv_ would switch it too).
 thread_local bool t_lane_verify = false;
+// 2026-11-29: the matrix-engine route of a verify product (s8_rows, from rows_s8_min() rows) is taken in the lanes' GROUPED
+// rounds only (forward_stage_verify_rows), where it is checked. One lane's own round reached it at --spec-k 6 or more and
+// got wrong rows there (replies cut after a few tokens, 1.01 tokens a round; cause not found).
+thread_local bool t_rounds_s8 = false;
 struct LaneVerifyScope {
-    LaneVerifyScope() { t_lane_verify = true; }
-    ~LaneVerifyScope() { t_lane_verify = false; }
+    explicit LaneVerifyScope(bool s8 = false) { t_lane_verify = true; t_rounds_s8 = s8; }
+    ~LaneVerifyScope() { t_lane_verify = false; t_rounds_s8 = false; }
 };
 
 // 2026-11-21 tensor parallel: one card's half of a GGUF tensor, cut on the host before the usual upload. rows = output
@@ -342,6 +346,7 @@ void Qwen35SplitModel::free_all() {
     free_slot_banks();
     lane_kv_.clear(); lane_dn_.clear();   // (P4 B18 lanes; their logits buffers are in owned_)
     ss_ = SpecStep{};                     // (P4 B48: its checkpoints free through the fleet; its buffers are in owned_)
+    long_ck_.clear();
     lmtp_.clear(); lmtp_V_ = 0; lmtp_bytes_.clear();   // (2026-10-21: the lanes' MTP rounds; their head buffers are in owned_)
     vrows_partials_.clear(); vrows_table_.clear();
     lane_logits_ = rows_logits_ = nullptr;
@@ -940,7 +945,7 @@ sycl::event Qwen35SplitModel::sgemv(uint32_t dev, const sycl::half* A, const Spl
     // dequant→gemm path below would re-materialize the whole weight per verify round
     // (~28.5 GB), destroying the amortization spec exists to buy.
     if (verify_rows && w.q8_qs && T >= 2 && T <= 16) {
-        if (rows_s8_min() && T >= rows_s8_min()) { sycl::event e8; if (s8_rows(dev, A, w, out, K, N, T, e8)) return e8; }
+        if (t_rounds_s8 && rows_s8_min() && T >= rows_s8_min()) { sycl::event e8; if (s8_rows(dev, A, w, out, K, N, T, e8)) return e8; }
         quantize_q8_1(q, A, act_q8_[dev], uint32_t(uint64_t(T) * K));
         return gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev], w.q8_qs, w.q8_d, out, K, N, T);
     }
@@ -2175,8 +2180,15 @@ std::string Qwen35SplitModel::lane_mtp_alloc(uint32_t lane) {
     if (m.kvsnap.size() != n_dev_) m.kvsnap.assign(n_dev_, {});
     for (uint32_t dev = 0; dev < n_dev_; ++dev) {
         if (lane_dn(lane, dev).ready())
-            if (auto e = m.ck[dev].init(fleet_->dev(dev), lane_dn(lane, dev), lmtp_V_); !e.empty())
+        {
+            if (auto e = m.ck[dev].init(fleet_->dev(dev), lane_dn(lane, dev), lane_group_rows()); !e.empty())
                 return "MTP rounds: lane " + std::to_string(lane) + " checkpoints on card " + std::to_string(dev) + ": " + e;
+            if (long_ck_.size() != n_dev_) long_ck_.resize(n_dev_);
+            if (lmtp_V_ > lane_group_rows())   // (sized once: every lane's DeltaNet state has the same shape)
+                if (std::lock_guard<std::mutex> lk(long_mu_); !long_off_)
+                if (auto e = long_ck_[dev].init(fleet_->dev(dev), lane_dn(lane, dev), lmtp_V_); !e.empty())
+                    return "MTP rounds: the long round's checkpoints on card " + std::to_string(dev) + ": " + e;
+        }
         if (lane_kv(lane, dev).ready()) m.kvsnap[dev].assign(lane_kv(lane, dev).config().n_layers_full, 0);
     }
     m.ready = true;
@@ -2337,6 +2349,18 @@ std::string Qwen35SplitModel::forward_stage(uint32_t dev, uint32_t lane, const i
     if (dev != head_stage()) { fleet_->dev(dev).d2h(x_host, w.x, xb); return {}; }
     // (tensor parallel: both cards hold the summed residual after the last block; the head reads card head_dev's copy)
     const uint32_t hd = plan_.head_dev; Workspace& wh = ws_[hd]; auto& qh = fleet_->dev(hd).queue();
+    if (lmtp_V_ && lane < lmtp_.size() && lmtp_[lane].win.kc && ids) {   // 2026-11-29: the draft head's context rows
+        LaneMtp& lm = lmtp_[lane];
+        if (T > 1) {            // a prompt piece: its newest rows wait for the lane's first draft (lane_win_catch_up)
+            const uint32_t n = std::min<uint32_t>(T - 1, LaneMtp::kPfRows), r0 = T - 1 - n;
+            qh.memcpy(lm.pf_h, wh.x + uint64_t(r0) * H, uint64_t(n) * H * sizeof(sycl::half));
+            lm.pf_tok.assign(ids + r0 + 1, ids + T);
+            lm.pf_n = n; lm.pf_pos0 = pos0 + r0;
+        } else if (lm.have_h && lm.h_pos + 1 == pos0) {   // a plain step: the row of the position before it
+            lane_win_catch_up(lane);
+            mtp_.ingest_rows(qh, lm.win, lm.h_last, ids, 1, int64_t(lm.h_pos));
+        }
+    }
     lane_keep_hidden(lane, T - 1, pos0 + T - 1);   // (2026-10-21: the next MTP round's conditioning; no-op without rounds)
     rms_norm_f32w(qh, wh.x + uint64_t(T - 1) * H, output_norm_, wh.x_normed, 1, H, cfg_.dense.rms_eps);
     sgemv(hd, wh.x_normed, output_, lane_logits_, H, cfg_.dense.vocab, 1).wait();
@@ -2405,6 +2429,48 @@ void Qwen35SplitModel::lane_keep_hidden(uint32_t lane, uint32_t row, uint32_t po
     fleet_->dev(plan_.head_dev).queue().memcpy(m.h_last, ws_[plan_.head_dev].x + uint64_t(row) * H, uint64_t(H) * sizeof(sycl::half));
     m.have_h = true;
     m.h_pos = pos;
+    long_round_done(lane);   // (a prompt piece or a plain step: no round of this lane is in flight)
+}
+
+uint64_t Qwen35SplitModel::long_rounds_bytes() const {
+    std::lock_guard<std::mutex> lk(long_mu_);
+    uint64_t mx = 0;
+    for (const auto& c : long_ck_)
+        if (c.ckpt_state) mx = std::max<uint64_t>(mx, uint64_t(c.K) * c.n_lin * (c.state_elems * sizeof(float) + c.conv_elems * sizeof(sycl::half)));
+    return mx;
+}
+
+bool Qwen35SplitModel::drop_long_rounds() {
+    std::lock_guard<std::mutex> lk(long_mu_);
+    long_off_ = true;
+    if (long_busy_) return false;
+    bool any = false;
+    for (uint32_t d = 0; d < long_ck_.size(); ++d) {
+        if (!long_ck_[d].ckpt_state) continue;
+        fleet_->dev(d).queue().wait();   // (a kept round's copies out of it may still be queued)
+        long_ck_[d].free_storage(); any = true;
+    }
+    if (any) std::fprintf(stderr, "[qwen35split] the long rounds' checkpoints are given back for a new lane (rounds of %u rows from here)\n", lane_group_rows());
+    return any;
+}
+
+void Qwen35SplitModel::long_round_done(uint32_t lane) {
+    std::lock_guard<std::mutex> lk(long_mu_);
+    if (long_busy_ != lane + 1) return;
+    long_busy_ = 0;
+    if (long_off_)
+        for (uint32_t d = 0; d < long_ck_.size(); ++d) {
+            if (!long_ck_[d].ckpt_state) continue;
+            fleet_->dev(d).queue().wait();
+            long_ck_[d].free_storage();
+        }
+}
+
+void Qwen35SplitModel::lane_win_catch_up(uint32_t lane) {
+    LaneMtp& m = lmtp_[lane];
+    if (!m.pf_n || !m.win.kc) return;
+    mtp_.ingest_rows(fleet_->dev(plan_.head_dev).queue(), m.win, m.pf_h, m.pf_tok.data(), m.pf_n, int64_t(m.pf_pos0));
+    m.pf_n = 0;
 }
 
 uint64_t Qwen35SplitModel::lane_mtp_bytes(uint32_t dev) const {
@@ -2423,7 +2489,9 @@ std::string Qwen35SplitModel::init_lane_mtp(uint32_t V) {
     for (uint32_t dev = 0; dev < n_dev_; ++dev) {
         if (dn_[dev].ready()) {
             const auto& d = dn_[dev];
-            need[dev] += uint64_t(n) * V * d.config().n_layers_linear *
+            const uint32_t gv = lmtp_group_V_ >= 2 ? std::min(lmtp_group_V_, V) : V;   // (+ the one long set, spread over the lanes)
+            need[dev] += (uint64_t(n) * gv + (V > gv ? V : 0)) * d.config().n_layers_linear *
+
                          (d.state_elems_per_layer() * sizeof(float) + d.conv_elems_per_layer() * sizeof(sycl::half));
         }
         if (dev == hd) need[dev] += uint64_t(n) * (uint64_t(V) * (vocab + H) + H) * sizeof(sycl::half);
@@ -2449,10 +2517,18 @@ std::string Qwen35SplitModel::init_lane_mtp(uint32_t V) {
         m.d_all  = static_cast<sycl::half*>(ha.malloc(uint64_t(V) * vocab * sizeof(sycl::half)));
         m.d_hid  = static_cast<sycl::half*>(ha.malloc(uint64_t(V) * H * sizeof(sycl::half)));
         m.h_last = static_cast<sycl::half*>(ha.malloc(uint64_t(H) * sizeof(sycl::half)));
+        if (mtp_.win_alloc(m.win)) {   // (owned by the head; without it the lane drafts on the burst-private cache)
+            m.pf_h = static_cast<sycl::half*>(ha.malloc(uint64_t(LaneMtp::kPfRows) * H * sizeof(sycl::half)));
+            if (m.pf_h) owned_[plan_.head_dev].push_back(m.pf_h); else m.win.kc = m.win.vc = nullptr;
+        }
         for (void* p : {static_cast<void*>(m.d_all), static_cast<void*>(m.d_hid), static_cast<void*>(m.h_last)})
             if (p) owned_[hd].push_back(p);
         if (!m.d_all || !m.d_hid || !m.h_last) { lmtp_.clear(); lmtp_V_ = 0; return "MTP rounds: lane " + std::to_string(lane) + " buffers alloc failed"; }
     }
+    for (uint32_t dev = 0; dev < n_dev_; ++dev)   // (a lane's bytes: without the one long set)
+        if (dn_[dev].ready() && V > lane_group_rows())
+            need[dev] -= uint64_t(V) * dn_[dev].config().n_layers_linear *
+                         (dn_[dev].state_elems_per_layer() * sizeof(float) + dn_[dev].conv_elems_per_layer() * sizeof(sycl::half));
     lmtp_bytes_ = need;
     return {};
 }
@@ -2470,12 +2546,38 @@ std::string Qwen35SplitModel::lane_draft(uint32_t lane, int32_t next, uint32_t p
     // draft head's top token is kept with p(top). Both are exact (the reply is always the model's own sample).
     // IE_QWEN35_DRAFT_SAMPLED=1 = the sampled drafts as before; default: the top token at every temperature.
     static const bool sampled = [] { const char* v = std::getenv("IE_QWEN35_DRAFT_SAMPLED"); return v && *v == '1'; }();
+    lane_win_catch_up(lane);
+    MtpHead::Win* w = m.win.kc ? &m.win : nullptr;
+    // the round's rows: the count with the most expected tokens per millisecond (the header's note). (The head used to
+    // make lmtp_V_ drafts and the round used lmtp_V_ - 1: one draft step, ~1.9 ms, for nothing.)
+    static const bool adapt = [] { const char* v = std::getenv("IE_QWEN35_ROUND_ADAPT"); return !(v && *v == '0'); }();
+    long_round_done(lane);
+    uint32_t Vmax = lane_group_rows();
+    bool long_ok = false;
+    if (lmtp_alone_ && lmtp_V_ > Vmax) {
+        std::lock_guard<std::mutex> lk(long_mu_);
+        long_ok = !long_off_ && !long_busy_ && long_ck_.size() == n_dev_;
+        for (uint32_t dv = 0; dv < n_dev_ && long_ok; ++dv) if (lane_dn(lane, dv).ready() && !long_ck_[dv].ckpt_state) long_ok = false;
+        if (long_ok) { Vmax = lmtp_V_; long_busy_ = lane + 1; }   // (released below when the round is short after all)
+    }
+    uint32_t R = Vmax;
+    if (adapt && lmtp_alone_ && Vmax > 2) {
+        double best = 0, tokens = 1, reach = 1;
+        for (uint32_t r = 2; r <= Vmax; ++r) {
+            reach *= double(m.acc[r - 2]); tokens += reach;
+            const double rate = tokens / (32.0 + 4.2 * double(r));
+            if (rate > best) { best = rate; R = r; }
+        }
+    }
+    const uint32_t Kd = R - 1;
+    if (long_ok && R <= lane_group_rows()) long_round_done(lane);
     if (ds.temperature > 0.f && sampled)
-        mtp_.draft_device_sampled(qh, m.h_last, next, /*p_base=*/0, lmtp_V_, d, ds.temperature, ds.top_k, ds.top_p, ds.min_p, ds.seed);
+        mtp_.draft_device_sampled(qh, m.h_last, next, /*p_base=*/0, Kd, d, ds.temperature, ds.top_k, ds.top_p, ds.min_p, ds.seed, w, int64_t(m.h_pos));
     else
-        mtp_.draft_device_argmax(qh, m.h_last, next, /*p_base=*/0, lmtp_V_, d);
-    if (d.size() + 1 < lmtp_V_) return "lane_draft: the draft head gave " + std::to_string(d.size()) + " tokens";
-    out.assign(d.begin(), d.begin() + (lmtp_V_ - 1));
+        mtp_.draft_device_argmax(qh, m.h_last, next, /*p_base=*/0, Kd, d, w, int64_t(m.h_pos));
+    if (d.size() < Kd) return "lane_draft: the draft head gave " + std::to_string(d.size()) + " tokens";
+    out.assign(d.begin(), d.begin() + Kd);
+    m.round_tok.assign(1, next); m.round_tok.insert(m.round_tok.end(), out.begin(), out.end());
     return {};
 }
 
@@ -2486,17 +2588,24 @@ bool Qwen35SplitModel::lane_draft_rows(std::span<const uint32_t> lanes, const in
     static const bool off = [] { const char* v = std::getenv("IE_QWEN35_DRAFT_ROWS"); return v && *v == '0'; }();
     if (!lmtp_V_ || lmtp_V_ < 2 || sampled || off) return false;
     const sycl::half* hl[MtpHead::kRowsMax]; int32_t tn[MtpHead::kRowsMax]; uint32_t at[MtpHead::kRowsMax], G = 0;
+    MtpHead::Win* wn[MtpHead::kRowsMax]; int64_t ap[MtpHead::kRowsMax];
     for (size_t i = 0; i < lanes.size(); ++i) {
         if (lanes[i] >= lmtp_.size()) return false;
-        const LaneMtp& m = lmtp_[lanes[i]];
+        LaneMtp& m = lmtp_[lanes[i]];
         if (!m.have_h || m.h_pos + 1 != pos[i]) continue;   // no hidden for pos - 1: this lane takes a plain step
         if (G == MtpHead::kRowsMax) return false;
-        hl[G] = m.h_last; tn[G] = next[i]; at[G] = uint32_t(i); ++G;
+        hl[G] = m.h_last; tn[G] = next[i]; at[G] = uint32_t(i); wn[G] = &m.win; ap[G] = int64_t(m.h_pos); ++G;
     }
     if (G < 2) return false;
+    for (uint32_t g = 0; g < G; ++g) lane_win_catch_up(lanes[at[g]]);
     std::vector<std::vector<int32_t>> d;
-    if (!mtp_.draft_rows_argmax(fleet_->dev(plan_.head_dev).queue(), G, hl, tn, lmtp_V_ - 1, d)) return false;
-    for (uint32_t g = 0; g < G; ++g) outs[at[g]] = std::move(d[g]);
+    const uint32_t gV = lmtp_group_V_ >= 2 ? std::min(lmtp_group_V_, lmtp_V_) : lmtp_V_;
+    if (!mtp_.draft_rows_argmax(fleet_->dev(plan_.head_dev).queue(), G, hl, tn, gV - 1, d, wn, ap)) return false;
+    for (uint32_t g = 0; g < G; ++g) {
+        LaneMtp& m = lmtp_[lanes[at[g]]];
+        m.round_tok.assign(1, tn[g]); m.round_tok.insert(m.round_tok.end(), d[g].begin(), d[g].end());
+        outs[at[g]] = std::move(d[g]);
+    }
     return true;
 }
 
@@ -2531,13 +2640,14 @@ std::string Qwen35SplitModel::forward_stage_verify(uint32_t dev, uint32_t lane, 
     else fleet_->dev(dev).h2d(w.x, x_host, xb);
     if (tp_) tp_bcast_x(T);
     LaneMtp& m = lmtp_[lane];
+    if (dev == 0 || tp_) m.long_round = T > lane_group_rows();   // (set at the round's first stage)
     const std::function<std::string(uint32_t)> walk = [&](uint32_t d) -> std::string {
         KvCache& kv = lane_kv(lane, d);
         DeltaNetState& dn = lane_dn(lane, d);
         for (uint32_t l = 0; l < uint32_t(m.kvsnap[d].size()); ++l) m.kvsnap[d][l] = kv.length(l);
         LaneVerifyScope verify_scope;   // sgemv's verify route on this card's thread only (each tensor-parallel thread sets its own)
         const bool rows_attn = kv.ready() && d < rows_partials_.size() && rows_partials_[d];
-        card_layers(d, T, pos0, kv, dn, dn.ready() ? &m.ck[d] : nullptr, /*verify=*/true, /*mrope=*/false,
+        card_layers(d, T, pos0, kv, dn, dn.ready() ? (m.long_round ? &long_ck_[d] : &m.ck[d]) : nullptr, /*verify=*/true, /*mrope=*/false,
                     rows_attn ? rows_partials_[d] : nullptr, rows_attn ? rows_table_[d] : nullptr, rows_partials_floats_, nullptr);
         return {};
     };
@@ -2765,10 +2875,11 @@ std::string Qwen35SplitModel::forward_stage_verify_rows(uint32_t dev, std::span<
         for (uint32_t g = 0; g < G; ++g) {
             LaneMtp& m = lmtp_[lanes[g]];
             kv[g] = &lane_kv(lanes[g], d); dn[g] = &lane_dn(lanes[g], d);
-            ck[g] = dn[g]->ready() ? &m.ck[d] : nullptr;
+            m.long_round = T[g] > lane_group_rows();
+            ck[g] = dn[g]->ready() ? (m.long_round ? &long_ck_[d] : &m.ck[d]) : nullptr;
             for (uint32_t l = 0; l < uint32_t(m.kvsnap[d].size()); ++l) m.kvsnap[d][l] = kv[g]->length(l);
         }
-        LaneVerifyScope verify_scope;   // (each card's thread sets its own)
+        LaneVerifyScope verify_scope(true);   // (each card's thread sets its own)
         card_layers_rounds(d, G, T, off, pos0, kv, dn, ck);
         return {};
     };
@@ -2780,7 +2891,7 @@ std::string Qwen35SplitModel::forward_stage_verify_rows(uint32_t dev, std::span<
         qh.memcpy(lmtp_[lanes[g]].d_hid, wh.x + uint64_t(off[g]) * H, uint64_t(T[g]) * H * sizeof(sycl::half));
     rms_norm_f32w(qh, wh.x, output_norm_, wh.x_normed, R, H, cfg_.dense.rms_eps);
     {
-        LaneVerifyScope head_scope;
+        LaneVerifyScope head_scope(true);
         sgemv(hd, wh.x_normed, output_, rows_logits_, H, V, R);
     }
     sycl::event e;
@@ -2807,7 +2918,7 @@ std::string Qwen35SplitModel::lane_round_keep(uint32_t lane, uint32_t kept) {
             auto& q = fleet_->dev(dev).queue();
             DeltaNetState& dn = lane_dn(lane, dev);
             if (dn.ready()) {
-                const Qwen35SpecCheckpoint& ck = m.ck[dev];
+                const Qwen35SpecCheckpoint& ck = m.long_round ? long_ck_[dev] : m.ck[dev];
                 const uint64_t s_off = uint64_t(kept - 1) * ck.n_lin * ck.state_elems;
                 const uint64_t c_off = uint64_t(kept - 1) * ck.n_lin * ck.conv_elems;
                 q.memcpy(dn.state_ptr(), ck.ckpt_state + s_off, uint64_t(ck.n_lin) * ck.state_elems * sizeof(float));
@@ -2817,10 +2928,17 @@ std::string Qwen35SplitModel::lane_round_keep(uint32_t lane, uint32_t kept) {
             for (uint32_t l = 0; l < uint32_t(m.kvsnap[dev].size()); ++l) kv.set_length(l, m.kvsnap[dev][l] + kept);
         }
     const uint32_t H = cfg_.dense.hidden;
+    // 2026-11-29: the kept positions' context rows for the draft head (all but the last: the next burst's step 0 makes it).
+    // Row r is position base + r; the token after it is the round's input r + 1 (a followed draft).
+    for (uint32_t j = 1; j < m.rows && j <= kept && j <= 16; ++j)   // draft j was checked (the drafts before it right): right?
+        m.acc[j - 1] = 0.92f * m.acc[j - 1] + 0.08f * (kept > j ? 1.f : 0.f);
+    if (m.win.kc && kept > 1 && m.round_tok.size() >= kept)
+        mtp_.ingest_rows(fleet_->dev(plan_.head_dev).queue(), m.win, m.d_hid, m.round_tok.data() + 1, kept - 1, int64_t(m.base));
     fleet_->dev(plan_.head_dev).queue().memcpy(m.h_last, m.d_hid + uint64_t(kept - 1) * H, uint64_t(H) * sizeof(sycl::half));
     m.have_h = true;
     m.h_pos = m.base + kept - 1;
     m.rows = 0;
+    if (m.long_round) { m.long_round = false; long_round_done(lane); }
     return {};
 }
 

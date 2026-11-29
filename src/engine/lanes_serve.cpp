@@ -756,6 +756,7 @@ bool LanesServe::draft_try(Lane& l, uint32_t li) {
     std::vector<int32_t> d;
     std::string e;
     const auto rs_t0 = Clock::now();
+    m_.draft_alone(decoding() <= 1);
     try { e = m_.draft(li, l.next, l.pos, l.rq->sp, l.rq->rng + l.n_new, d); }
     catch (const std::exception& x) { e = std::string("threw: ") + x.what(); }
     l.rs_draft_ms = ms_since(rs_t0);

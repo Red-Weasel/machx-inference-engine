@@ -25,6 +25,7 @@
 
 #include <thread>
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <cmath>
 #include <cstdio>
@@ -1627,6 +1628,13 @@ std::string MtpHead::load(DeviceAllocator& a, const GgufReader& g,
     mtp_vc = A(uint64_t(n_kv_heads) * kv_ctx * HD);
     if (!d_logits1 || !mtp_kc || !mtp_vc || !d_pos1 || !d_tok1 || !d_draft_ids)
         return "MTP head scratch alloc failed";
+    {   // the context windows (the header's note): every block weight must have its SoA copy (ingest_rows' batched products)
+        uint32_t wc = 1024;
+        if (const char* e = std::getenv("IE_QWEN35_MTP_WINDOW")) wc = uint32_t(std::max(0, std::atoi(e)));
+        if (wc && wc < 64) wc = 64;
+        win_cap = (wc && s_eh.qs && s_q.qs && s_k.qs && s_v.qs && s_ao.qs && s_fg.qs && s_fu.qs && s_fd.qs && d_act_q8) ? std::min(wc, 8192u) : 0;
+        if (wc) std::fprintf(stderr, win_cap ? "[mtp] context window: %u rows a conversation\n" : "[mtp] context window off: a head weight has no SoA copy\n", win_cap);
+    }
 
     loaded = true;
     return {};
@@ -1703,7 +1711,13 @@ void MtpHead::mg(sycl::queue& q, const sycl::half* in, const sycl::half* f16w,
 
 void MtpHead::run_layer(sycl::queue& q, int32_t pos) {
     if (pos < 0 || uint32_t(pos) >= kv_ctx) return;   // past the burst window: no draft row (a draft is only a guess the target checks)
-    q.memcpy(d_pos1, &pos, sizeof(int32_t));
+    run_layer_at(q, pos, uint32_t(pos), mtp_kc, mtp_vc, kv_ctx);
+}
+
+void MtpHead::run_layer_at(sycl::queue& q, int32_t rope_pos, uint32_t idx, sycl::half* kc, sycl::half* vc, uint32_t stride) {
+    if (idx >= stride) return;
+    pos_host_ = rope_pos;
+    q.memcpy(d_pos1, &pos_host_, sizeof(int32_t));
     rms_norm_f32w(q, d_x, attn_norm, d_xn, 1, H, eps);
     mg(q, d_xn, w_attn_q, s_q, d_qg, H, N_qg);
     split_q_gate_per_head(q, d_qg, d_q, d_gate, 1, n_q_heads, HD);
@@ -1713,8 +1727,7 @@ void MtpHead::run_layer(sycl::queue& q, int32_t pos) {
     rms_norm_f32w(q, d_k, attn_k_norm, d_k, n_kv_heads, HD, eps);
     rope_partial(q, d_q, d_pos1, d_q, 1, n_q_heads,  HD, rope_n, rope_theta);
     rope_partial(q, d_k, d_pos1, d_k, 1, n_kv_heads, HD, rope_n, rope_theta);
-    full_attention(q, d_q, d_k, d_v, mtp_kc, mtp_vc, d_ao,
-                   1, uint32_t(pos), n_q_heads, n_kv_heads, HD, kv_ctx);
+    full_attention(q, d_q, d_k, d_v, kc, vc, d_ao, 1, idx, n_q_heads, n_kv_heads, HD, stride);
     sigmoid_gate(q, d_ao, d_gate, d_ao, uint64_t(N_q));
     mg(q, d_ao, w_attn_out, s_ao, d_blk, N_q, H);
     residual_add(q, d_x, d_blk, d_x, uint64_t(H));
@@ -1793,49 +1806,157 @@ void MtpHead::draft(sycl::queue& q, const sycl::half* h_last, int32_t tn,
 
 void MtpHead::draft_device_argmax(sycl::queue& q, const sycl::half* h_last,
                                   int32_t tn, uint32_t p_base, uint32_t K,
-                                  std::vector<int32_t>& out) {
+                                  std::vector<int32_t>& out, Win* win, int64_t abs_pos) {
     out.clear();
     if (K == 0 || K > 16) return;
+    if (win && !win->kc) win = nullptr;
+    if (win) win_prepare(q, *win, abs_pos, K);
     set_tok1(q, tn);
     const sycl::half* h_src = h_last;
     for (uint32_t j = 0; j < K; ++j) {
         const int32_t* e_tok = j == 0 ? d_tok1 : d_draft_ids + (j - 1);
         build_x_device(q, h_src, e_tok);
-        run_layer(q, int32_t(p_base + j));
+        if (win) run_layer_at(q, int32_t(abs_pos + j), win->n + j, win->kc, win->vc, win_cap);
+        else run_layer(q, int32_t(p_base + j));
         mtp_argmax_device(q, d_logits1,
                           draft_vocab ? std::min(draft_vocab, vocab) : vocab,
                           d_draft_ids + j);
         h_src = d_x;     // build_x_device copies d_x to d_h before overwriting it
     }
+    if (win) { win->n += 1; win->last = abs_pos; }   // step 0's row is position abs_pos's context row; the others are overwritten
     out.resize(K);
     d2h(q, out.data(), d_draft_ids, uint64_t(K) * sizeof(int32_t));
 }
 
+bool MtpHead::win_alloc(Win& w) {
+    if (!win_cap || !alloc) return false;
+    if (w.kc && w.vc) return true;
+    auto& q = alloc->queue();
+    const uint64_t n = uint64_t(n_kv_heads) * win_cap * HD;
+    w.kc = sycl::malloc_device<sycl::half>(n, q);
+    w.vc = sycl::malloc_device<sycl::half>(n, q);
+    if (!w.kc || !w.vc) {
+        if (w.kc) sycl::free(w.kc, q);
+        if (w.vc) sycl::free(w.vc, q);
+        w.kc = w.vc = nullptr;
+        return false;
+    }
+    owned.push_back(w.kc); owned.push_back(w.vc);
+    w.n = 0; w.last = -2;
+    return true;
+}
+
+void MtpHead::win_prepare(sycl::queue& q, Win& w, int64_t abs_pos, uint32_t need) {
+    if (w.last + 1 != abs_pos) w.n = 0;                 // another conversation, a rewind, or positions without a row
+    if (w.n + need <= win_cap) return;
+    // full: the newer rows move to the front (source and destination do not overlap: keep <= n / 2)
+    const uint32_t keep = std::min(w.n / 2, (win_cap - std::min(win_cap, need + 16)) / 2);
+    for (uint32_t kv = 0; kv < n_kv_heads && keep; ++kv)
+        for (sycl::half* c : {w.kc, w.vc}) {
+            sycl::half* base = c + uint64_t(kv) * win_cap * HD;
+            q.memcpy(base, base + uint64_t(w.n - keep) * HD, uint64_t(keep) * HD * sizeof(sycl::half));
+        }
+    w.n = keep;
+}
+
+bool MtpHead::rows_ready(sycl::queue& q) {
+    Rows& r = rows_;
+    if (r.ready) return true;
+    if (!loaded || !alloc) return false;
+    const uint32_t dv = draft_vocab ? std::min(draft_vocab, vocab) : vocab;
+    auto Hh = [&](uint64_t n) { auto* p = sycl::malloc_device<sycl::half>(n, q); if (p) owned.push_back(p); return p; };
+    const uint64_t R = kRowsMax;
+    r.h = Hh(R * H); r.e = Hh(R * H); r.hn = Hh(R * H); r.en = Hh(R * H); r.cat = Hh(R * 2 * H); r.x = Hh(R * H); r.xn = Hh(R * H);
+    r.qg = Hh(R * N_qg); r.qv = Hh(R * N_q); r.gate = Hh(R * N_q); r.k = Hh(R * N_kv); r.v = Hh(R * N_kv); r.ao = Hh(R * N_q);
+    r.blk = Hh(R * H); r.fg = Hh(R * F); r.fu = Hh(R * F); r.fh = Hh(R * F); r.logits = Hh(R * dv);
+    bool ok = r.h && r.e && r.hn && r.en && r.cat && r.x && r.xn && r.qg && r.qv && r.gate && r.k && r.v && r.ao && r.blk && r.fg && r.fu && r.fh && r.logits;
+    for (uint32_t g = 0; g < kRowsMax; ++g) {
+        r.kc[g] = Hh(uint64_t(n_kv_heads) * kv_ctx * HD); r.vc[g] = Hh(uint64_t(n_kv_heads) * kv_ctx * HD);
+        ok = ok && r.kc[g] && r.vc[g];
+    }
+    const uint64_t kmax = std::max<uint64_t>({2ull * H, F, N_q, H});
+    r.act = sycl::malloc_device<unsigned char>(R * (kmax / 32) * sizeof(block_q8_1x), q);
+    r.tok = sycl::malloc_device<int32_t>(R, q); r.ids = sycl::malloc_device<int32_t>(R * 16, q); r.pos = sycl::malloc_device<int32_t>(R, q);
+    for (void* p : {r.act, static_cast<void*>(r.tok), static_cast<void*>(r.ids), static_cast<void*>(r.pos)}) if (p) owned.push_back(p);
+    if (!ok || !r.act || !r.tok || !r.ids || !r.pos) return false;
+    r.ready = true;
+    return true;
+}
+
+void MtpHead::ingest_rows(sycl::queue& q, Win& w, const sycl::half* h_rows, const int32_t* next_tok, uint32_t n, int64_t pos0) {
+    if (!n || !w.kc || !win_cap || !rows_ready(q)) return;
+    if (w.last + 1 != pos0) w.n = 0;
+    if (n > win_cap / 2) {                              // more rows than a window keeps: the newest
+        const uint32_t cut = n - win_cap / 2;
+        h_rows += uint64_t(cut) * H; next_tok += cut; pos0 += cut; n -= cut; w.n = 0;
+    }
+    Rows& r = rows_;
+    const uint32_t Hl = H, NKV = n_kv_heads, HDl = HD, cap = win_cap;
+    for (uint32_t at = 0; at < n; at += kRowsMax) {
+        const uint32_t G = std::min<uint32_t>(kRowsMax, n - at);
+        if (w.n + G > win_cap) win_prepare(q, w, w.last + 1, G);
+        auto mgr = [&](const sycl::half* in, const SoaW& ws, sycl::half* o, uint32_t Kk, uint32_t N) {
+            quantize_q8_1(q, in, r.act, uint32_t(uint64_t(G) * Kk));
+            gemv_q8_0_soa_q8_batched_sel(q, r.act, ws.qs, ws.d, o, Kk, N, G);
+        };
+        std::array<int32_t, kRowsMax> tok0{}, pos{};   // (captured by value below: no host wait in a lane's turn)
+        for (uint32_t g = 0; g < G; ++g) {
+            int32_t t = next_tok[at + g];
+            if (t < 0 || uint32_t(t) >= vocab) t = 0;
+            if (uint32_t(t) >= te_rows) {
+                q.memcpy(static_cast<uint8_t*>(te_dev) + te_row_bytes * (te_rows + g), te_host + te_row_bytes * uint64_t(t), te_row_bytes);
+                t = int32_t(te_rows + g);
+            }
+            tok0[g] = t; pos[g] = int32_t(pos0 + at + g);
+        }
+        q.memcpy(r.h, h_rows + uint64_t(at) * H, uint64_t(G) * H * sizeof(sycl::half));
+        {
+            int32_t* tk = r.tok; int32_t* pp = r.pos;
+            q.parallel_for(sycl::range<1>(G), [=](sycl::id<1> g) { tk[g] = tok0[g[0]]; pp[g] = pos[g[0]]; });
+        }
+        if (te_dtype == DType::kQ4_K)      embedding_lookup_q4k(q, r.tok, te_dev, r.e, G, H);
+        else if (te_dtype == DType::kQ6_K) embedding_lookup_q6k(q, r.tok, te_dev, r.e, G, H);
+        else if (te_dtype == DType::kQ5_K) embedding_lookup_q5k(q, r.tok, te_dev, r.e, G, H);
+        else                               embedding_lookup_q8_0(q, r.tok, te_dev, r.e, G, H);
+        rms_norm_f32w(q, r.e, enorm, r.en, G, H, eps);
+        rms_norm_f32w(q, r.h, hnorm, r.hn, G, H, eps);
+        {
+            const sycl::half* en = r.en; const sycl::half* hn = r.hn; sycl::half* cat = r.cat;
+            q.parallel_for(sycl::range<2>(G, Hl), [=](sycl::id<2> id) {
+                cat[id[0] * 2 * Hl + id[1]]      = en[id[0] * Hl + id[1]];
+                cat[id[0] * 2 * Hl + Hl + id[1]] = hn[id[0] * Hl + id[1]];
+            });
+        }
+        mgr(r.cat, s_eh, r.x, 2u * H, H);
+        rms_norm_f32w(q, r.x, attn_norm, r.xn, G, H, eps);
+        mgr(r.xn, s_k, r.k, H, N_kv);
+        mgr(r.xn, s_v, r.v, H, N_kv);
+        rms_norm_f32w(q, r.k, attn_k_norm, r.k, G * n_kv_heads, HD, eps);
+        rope_partial(q, r.k, r.pos, r.k, G, n_kv_heads, HD, rope_n, rope_theta);
+        {
+            const sycl::half* k = r.k; const sycl::half* v = r.v; sycl::half* kc = w.kc; sycl::half* vc = w.vc; const uint32_t n0 = w.n;
+            q.parallel_for(sycl::range<2>(uint64_t(G) * NKV, HDl), [=](sycl::id<2> id) {
+                const uint64_t g = id[0] / NKV, kv = id[0] % NKV;
+                const uint64_t o = (kv * cap + n0 + g) * HDl + id[1];
+                kc[o] = k[id[0] * HDl + id[1]];
+                vc[o] = v[id[0] * HDl + id[1]];
+            });
+        }
+        w.n += G; w.last = pos0 + int64_t(at) + G - 1;
+    }
+}
+
 bool MtpHead::draft_rows_argmax(sycl::queue& q, uint32_t G, const sycl::half* const* h_last, const int32_t* tn, uint32_t K,
-                                std::vector<std::vector<int32_t>>& out) {
+                                std::vector<std::vector<int32_t>>& out, Win* const* win, const int64_t* abs_pos) {
     out.assign(G, {});
     if (G < 2 || G > kRowsMax || K == 0 || K > 16 || !loaded || !alloc) return false;
+    if (win) for (uint32_t g = 0; g < G; ++g) if (!win[g] || !win[g]->kc) { win = nullptr; break; }
+    if (!abs_pos) win = nullptr;
     if (!(s_eh.qs && s_q.qs && s_k.qs && s_v.qs && s_ao.qs && s_fg.qs && s_fu.qs && s_fd.qs && lm_q8_qs)) return false;
     const uint32_t dv = draft_vocab ? std::min(draft_vocab, vocab) : vocab;
+    if (!rows_ready(q)) return false;
     Rows& r = rows_;
-    if (!r.ready) {
-        auto Hh = [&](uint64_t n) { auto* p = sycl::malloc_device<sycl::half>(n, q); if (p) owned.push_back(p); return p; };
-        const uint64_t R = kRowsMax;
-        r.h = Hh(R * H); r.e = Hh(R * H); r.hn = Hh(R * H); r.en = Hh(R * H); r.cat = Hh(R * 2 * H); r.x = Hh(R * H); r.xn = Hh(R * H);
-        r.qg = Hh(R * N_qg); r.qv = Hh(R * N_q); r.gate = Hh(R * N_q); r.k = Hh(R * N_kv); r.v = Hh(R * N_kv); r.ao = Hh(R * N_q);
-        r.blk = Hh(R * H); r.fg = Hh(R * F); r.fu = Hh(R * F); r.fh = Hh(R * F); r.logits = Hh(R * dv);
-        bool ok = r.h && r.e && r.hn && r.en && r.cat && r.x && r.xn && r.qg && r.qv && r.gate && r.k && r.v && r.ao && r.blk && r.fg && r.fu && r.fh && r.logits;
-        for (uint32_t g = 0; g < kRowsMax; ++g) {
-            r.kc[g] = Hh(uint64_t(n_kv_heads) * kv_ctx * HD); r.vc[g] = Hh(uint64_t(n_kv_heads) * kv_ctx * HD);
-            ok = ok && r.kc[g] && r.vc[g];
-        }
-        const uint64_t kmax = std::max<uint64_t>({2ull * H, F, N_q, H});
-        r.act = sycl::malloc_device<unsigned char>(R * (kmax / 32) * sizeof(block_q8_1x), q);
-        r.tok = sycl::malloc_device<int32_t>(R, q); r.ids = sycl::malloc_device<int32_t>(R * 16, q); r.pos = sycl::malloc_device<int32_t>(R, q);
-        for (void* p : {r.act, static_cast<void*>(r.tok), static_cast<void*>(r.ids), static_cast<void*>(r.pos)}) if (p) owned.push_back(p);
-        if (!ok || !r.act || !r.tok || !r.ids || !r.pos) return false;
-        r.ready = true;
-    }
+    if (win) for (uint32_t g = 0; g < G; ++g) win_prepare(q, *win[g], abs_pos[g], K);
     // a weight product over the G rows: the inputs' 8-bit blocks, then the batched integer dot
     auto mgr = [&](const sycl::half* in, const SoaW& w, sycl::half* o, uint32_t Kk, uint32_t N) {
         quantize_q8_1(q, in, r.act, uint32_t(uint64_t(G) * Kk));
@@ -1878,8 +1999,15 @@ bool MtpHead::draft_rows_argmax(sycl::queue& q, uint32_t G, const sycl::half* co
         mgr(r.cat, s_eh, r.x, 2u * H, H);
         // run_layer over the rows, every lane at burst position j on its own private cache
         {
-            int32_t* pp = r.pos; const int32_t pj = int32_t(j);
-            q.parallel_for(sycl::range<1>(G), [=](sycl::id<1> g) { pp[g] = pj; });
+            if (win) {
+                std::array<int32_t, kRowsMax> ap{};
+                for (uint32_t g = 0; g < G; ++g) ap[g] = int32_t(abs_pos[g] + j);
+                int32_t* pp = r.pos;
+                q.parallel_for(sycl::range<1>(G), [=](sycl::id<1> g) { pp[g] = ap[g[0]]; });
+            } else {
+                int32_t* pp = r.pos; const int32_t pj = int32_t(j);
+                q.parallel_for(sycl::range<1>(G), [=](sycl::id<1> g) { pp[g] = pj; });
+            }
         }
         rms_norm_f32w(q, r.x, attn_norm, r.xn, G, H, eps);
         mgr(r.xn, s_q, r.qg, H, N_qg);
@@ -1891,7 +2019,9 @@ bool MtpHead::draft_rows_argmax(sycl::queue& q, uint32_t G, const sycl::half* co
         rope_partial(q, r.qv, r.pos, r.qv, G, n_q_heads, HD, rope_n, rope_theta);
         rope_partial(q, r.k, r.pos, r.k, G, n_kv_heads, HD, rope_n, rope_theta);
         for (uint32_t g = 0; g < G; ++g)
-            full_attention(q, r.qv + uint64_t(g) * N_q, r.k + uint64_t(g) * N_kv, r.v + uint64_t(g) * N_kv, r.kc[g], r.vc[g],
+            if (win) full_attention(q, r.qv + uint64_t(g) * N_q, r.k + uint64_t(g) * N_kv, r.v + uint64_t(g) * N_kv, win[g]->kc, win[g]->vc,
+                                    r.ao + uint64_t(g) * N_q, 1, win[g]->n + j, n_q_heads, n_kv_heads, HD, win_cap);
+            else full_attention(q, r.qv + uint64_t(g) * N_q, r.k + uint64_t(g) * N_kv, r.v + uint64_t(g) * N_kv, r.kc[g], r.vc[g],
                            r.ao + uint64_t(g) * N_q, 1, j, n_q_heads, n_kv_heads, HD, kv_ctx);
         sigmoid_gate(q, r.ao, r.gate, r.ao, uint64_t(G) * N_q);
         mgr(r.ao, s_ao, r.blk, N_q, H);
@@ -1910,25 +2040,31 @@ bool MtpHead::draft_rows_argmax(sycl::queue& q, uint32_t G, const sycl::half* co
     std::vector<int32_t> all(uint64_t(G) * 16);
     d2h(q, all.data(), r.ids, all.size() * sizeof(int32_t));
     for (uint32_t g = 0; g < G; ++g) out[g].assign(all.begin() + g * 16, all.begin() + g * 16 + K);
+    if (win) for (uint32_t g = 0; g < G; ++g) { win[g]->n += 1; win[g]->last = abs_pos[g]; }
     return true;
 }
 
 void MtpHead::draft_device_sampled(sycl::queue& q, const sycl::half* h_last,
                                    int32_t tn, uint32_t p_base, uint32_t K,
                                    std::vector<int32_t>& out,
-                                   float temperature, uint32_t top_k, float top_p, float min_p, uint64_t seed0) {
+                                   float temperature, uint32_t top_k, float top_p, float min_p, uint64_t seed0,
+                                   Win* win, int64_t abs_pos) {
     out.clear();
     if (K == 0 || K > 16) return;
+    if (win && !win->kc) win = nullptr;
+    if (win) win_prepare(q, *win, abs_pos, K);
     set_tok1(q, tn);
     const sycl::half* h_src = h_last;
     const uint32_t nv = draft_vocab ? std::min(draft_vocab, vocab) : vocab;
     for (uint32_t j = 0; j < K; ++j) {
         const int32_t* e_tok = j == 0 ? d_tok1 : d_draft_ids + (j - 1);
         build_x_device(q, h_src, e_tok);
-        run_layer(q, int32_t(p_base + j));
+        if (win) run_layer_at(q, int32_t(abs_pos + j), win->n + j, win->kc, win->vc, win_cap);
+        else run_layer(q, int32_t(p_base + j));
         sample_softmax_topk_topp(q, d_logits1, d_draft_ids + j, nv, temperature, top_k, top_p, min_p, seed0 + j);
         h_src = d_x;     // build_x_device copies d_x to d_h before overwriting it
     }
+    if (win) { win->n += 1; win->last = abs_pos; }
     out.resize(K);
     d2h(q, out.data(), d_draft_ids, uint64_t(K) * sizeof(int32_t));
 }

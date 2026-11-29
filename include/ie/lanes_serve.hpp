@@ -321,6 +321,8 @@ public:
     }
     // true = sample_draft honours LanesSampling::filter / advance row by row; false = a guarded request takes plain steps
     virtual bool draft_guarded() const { return false; }
+    // 2026-11-29: before a lane's own draft: is it the only lane decoding? (an arch may give a lone lane longer rounds)
+    virtual void draft_alone(bool) {}
     virtual std::string draft(uint32_t lane, int32_t next, uint32_t pos, const LanesSampling& sp, uint64_t seed,
                               std::vector<int32_t>& out) {
         (void)lane; (void)next; (void)pos; (void)sp; (void)seed;

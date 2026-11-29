@@ -245,8 +245,31 @@ struct MtpHead {
     // are the single-lane draft's (the batched kernels form a row's sums as the one-row kernels do). false: not possible
     // here (a weight without its SoA copy, G out of range, an allocation) -- the caller drafts lane by lane.
     static constexpr uint32_t kRowsMax = 8;
+    // one conversation's context rows of the head (the note at win_cap below)
+    struct Win { sycl::half* kc = nullptr; sycl::half* vc = nullptr; uint32_t n = 0; int64_t last = -2; };
     bool draft_rows_argmax(sycl::queue& q, uint32_t G, const sycl::half* const* h_last, const int32_t* tn, uint32_t K,
-                           std::vector<std::vector<int32_t>>& out);
+                           std::vector<std::vector<int32_t>>& out, Win* const* win = nullptr, const int64_t* abs_pos = nullptr);
+
+    // ---- 2026-11-29: the head's CONTEXT WINDOW ----------------------------------------------------------------------
+    // The draft head is one transformer layer trained with causal attention over the whole sequence: at position t its
+    // input is (embedding of token t+1, the model's final hidden of t) and its attention reads the same layer's keys /
+    // values of every earlier position. The engine ran it with a burst-private cache: step 0 of every burst attended to
+    // itself only. Measured offline on the model's own replies (scripts/train/mtp27/head.py, 102 replies, 56K tokens,
+    // no training): the first draft right 60.3 % -> 76.3 % with the context rows, the second 47.9 -> 70.6 %, tokens a
+    // 3-row round 1.89 -> 2.30. A Win holds one conversation's rows (a lane's): the last positions' keys / values of
+    // step 0, at most win_cap of them (compacted to the newer half when full). A burst's step 0 leaves its row (it IS
+    // position abs_pos's context row); the rows of the positions a round kept are added by ingest_rows from the round's
+    // hidden rows; steps >= 1 write the rows after the window and are overwritten. Positions are absolute (the
+    // rotations' differences are what the attention sees). A draft is only a guess: none of this can change a reply.
+    // IE_QWEN35_MTP_WINDOW=N rows (default 1024; 0 = the burst-private cache as before).
+    uint32_t win_cap = 0;                     // 0: no windows (off, or a weight without its SoA copy)
+    bool win_alloc(Win& w);                   // false: off or the allocation failed (the caller drafts without a window)
+    // room for `need` more rows; a window whose newest row is not position abs_pos - 1 starts over
+    void win_prepare(sycl::queue& q, Win& w, int64_t abs_pos, uint32_t need);
+    // the context rows of positions pos0 .. pos0 + n - 1: h_rows [n, H] on the head's device = the model's final hidden
+    // (before the output norm) of those positions, next_tok[i] = the token at position pos0 + i + 1 (host)
+    void ingest_rows(sycl::queue& q, Win& w, const sycl::half* h_rows, const int32_t* next_tok, uint32_t n, int64_t pos0);
+    bool rows_ready(sycl::queue& q);
     struct Rows {   // the rows' scratch (allocated at the first group)
         sycl::half *h = nullptr, *e = nullptr, *hn = nullptr, *en = nullptr, *cat = nullptr, *x = nullptr, *xn = nullptr, *qg = nullptr,
                    *qv = nullptr, *gate = nullptr, *k = nullptr, *v = nullptr, *ao = nullptr, *blk = nullptr, *fg = nullptr, *fu = nullptr,
@@ -315,6 +338,9 @@ struct MtpHead {
     void build_x_device(sycl::queue& q, const sycl::half* h_src,
                         const int32_t* e_tok);
     void run_layer(sycl::queue& q, int32_t pos);
+    // rope at `rope_pos`, the row at index `idx` of the cache kc / vc ([kv head][stride][head dim]), attending rows 0..idx
+    void run_layer_at(sycl::queue& q, int32_t rope_pos, uint32_t idx, sycl::half* kc, sycl::half* vc, uint32_t stride);
+    int32_t pos_host_ = 0;   // (host source of the position copy)
 
     // Draft K tokens from (h_last device-ptr, tn). Fills `out` with g_1..g_K,
     // growing the MTP KV from pos = p_base (use 0 for a fresh burst).
@@ -329,7 +355,7 @@ struct MtpHead {
     // steps; the K winning IDs make one device-to-host transfer at burst end.
     void draft_device_argmax(sycl::queue& q, const sycl::half* h_last, int32_t tn,
                              uint32_t p_base, uint32_t K,
-                             std::vector<int32_t>& out);
+                             std::vector<int32_t>& out, Win* win = nullptr, int64_t abs_pos = 0);
 
     // P4 B48: the same burst with each draft SAMPLED by the caller's sampler and the seed the caller will use for that
     // position (seed0 + j), so that a draft follows the randomness of the token it tries to predict. temperature <= 0
@@ -337,7 +363,8 @@ struct MtpHead {
     // logits. Measured on the 27B split (2026-10-04): accepted slightly less often than argmax drafts; opt-in.
     void draft_device_sampled(sycl::queue& q, const sycl::half* h_last, int32_t tn,
                               uint32_t p_base, uint32_t K, std::vector<int32_t>& out,
-                              float temperature, uint32_t top_k, float top_p, float min_p, uint64_t seed0);
+                              float temperature, uint32_t top_k, float top_p, float min_p, uint64_t seed0,
+                              Win* win = nullptr, int64_t abs_pos = 0);
 
     // Device argmax over one vocab row (bit-faithful to the host scan: strict >,
     // first-index ties, row[0]-NaN corner). For verify-row argmax off-TU.
