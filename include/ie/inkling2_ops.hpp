@@ -57,6 +57,14 @@ sycl::event i2_linear_bf16_multi(sycl::queue& q, uint32_t n, const I2LinSeg* seg
 sycl::event i2_linear_bf16(sycl::queue& q, const float* x, uint32_t T, uint32_t K, const uint16_t* W, uint32_t N,
                            float* y, bool round, bool fast = true, bool rowwise = false);
 
+// 2026-11-29 (experiment, IE_INKLING2_DENSE_Q8=1): an 8-bit twin of a dense bf16 matrix -- qs [N, K] int8, d [N, K / 32]
+// fp16 bits (one scale per 32 weights: max|w| / 127), registered under the bf16 buffer's address. With a twin for every
+// segment and T <= 16, i2_linear_bf16_multi quantises the inputs to 8 bits a 32-block (as the Qwen dense path does) and
+// runs integer dot products: half the weight bytes a token, which is what a decode step waits for. Not bit-equal to the
+// bf16 kernels. The caller owns the buffers; unregister before freeing them.
+void i2_dense_q8_register(const uint16_t* bf16_key, const int8_t* qs, const uint16_t* d, uint32_t N, uint32_t K);
+void i2_dense_q8_unregister(const uint16_t* bf16_key);
+
 // SPEC 1.1 / 1.2. y[r] = (w ?) w * (x[r] * rsqrt(mean(x[r]^2) + eps)). x [rows, dim]; y row r at y + r * y_stride.
 sycl::event i2_rmsnorm(sycl::queue& q, const float* x, uint32_t rows, uint32_t dim, const float* w, float eps,
                        float* y, uint32_t y_stride, bool round);

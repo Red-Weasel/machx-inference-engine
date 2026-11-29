@@ -703,6 +703,10 @@ add_test(NAME hy4flash_template_test COMMAND hy4flash_template_test WORKING_DIRE
 add_executable(inkling2_serve_test unit/inkling2_serve_test.cpp)
 target_link_libraries(inkling2_serve_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME inkling2_serve_test COMMAND inkling2_serve_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+# Ink2Json (2026-11-29): the prefix rule of Inkling 2's tool-call body. Header only, no device.
+add_executable(inkling2_json_test unit/inkling2_json_test.cpp)
+target_include_directories(inkling2_json_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME inkling2_json_test COMMAND inkling2_json_test)
 # speculative sampling's accept / resample step: the returned token follows the model's distribution (host-only, Monte Carlo).
 add_executable(spec_accept_test unit/spec_accept_test.cpp)
 target_link_libraries(spec_accept_test PRIVATE ie_core ie_sycl_flags)

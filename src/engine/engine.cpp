@@ -522,6 +522,7 @@ struct Q4eBundle {
         std::vector<Dist> q;             // q[k]: draft k + 1's distribution
         std::vector<int32_t> out;        // the outcomes of rows 0 .. K-1
     } ss;
+    const LaneGuard* guard = nullptr;   // 2026-11-30: this request's tool-call guard at one lane (Engine::generate sets and clears it)
     void ss_setup(const SamplingParams& sp) {
         ss.sp = sp;
         const bool greedy = sp.temperature <= 0.f || sp.top_k == 1;
@@ -640,7 +641,26 @@ struct Q4eBundle {
                 ss.out[j] = ss_draw(rid, rp);
                 break;   // the rows after a rejection are moot
             }
-            ss_onehot(logits_host, ss.out[0]);
+            // 2026-11-30: a guarded request (one lane): the decided outcomes against a copy of the guard, in order. The
+            // round ends at the first one the guard refuses: that row reaches the engine's sampler as the real logits
+            // (the last row's path in look_step), where the guard masks it.
+            uint32_t n_rows = Kd + 1;
+            if (guard) {
+                LaneGuard gc = *guard;
+                for (uint32_t j = 0; j < Kd && ss.out[j] >= 0; ++j) {
+                    const int32_t id = ss.out[j];
+                    bool ok;
+                    if (gc.stop && gc.stop(id)) ok = gc.g->may_stop(gc.st);
+                    else if (size_t(id) >= gc.pieces->size()) ok = false;
+                    else { ToolGuard::State t = gc.st; ok = gc.g->feed(t, (*gc.pieces)[size_t(id)]); }
+                    if (!ok) { n_rows = j + 1; break; }
+                    gc.advance(id);
+                }
+            }
+            if (n_rows == 1) tail().queue().memcpy(logits_host, look.d_all, uint64_t(look.V) * sizeof(sycl::half)).wait();
+            else ss_onehot(logits_host, ss.out[0]);
+            s.base = pos; s.n = n_rows; s.next = 1; ++s.rounds;
+            return {};
         } else tail().queue().memcpy(logits_host, look.d_all, uint64_t(look.V) * sizeof(sycl::half)).wait();
         s.base = pos; s.n = Kd + 1; s.next = 1; ++s.rounds;
         return {};
@@ -982,6 +1002,7 @@ public:
         g.sampled = sampled;
         return {};
     }
+    bool draft_guarded() const override { return true; }   // (sample_draft's guarded rows)
     std::string pipe_submit_draft(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0) override {
         if (!draft_V_ || lane >= round_.size() || T < 2 || T > draft_V_) return "MTP rounds are off";
         rids_[lane].assign(ids, ids + T);
@@ -998,6 +1019,26 @@ public:
         const uint32_t V = b_.cfg.vocab;
         sycl::half* all = rl_[lane];
         const Guard& g = guard_[lane];
+        if (sp.filter) {   // 2026-11-29: a guarded round (draft_guarded), as the 27B's: row by row, the tool-call guard
+                           // advancing with each pick. Always the compare rule (the row's own draw against the draft):
+                           // exact for any drafter, whether the drafts were sampled or not.
+            if (!sp.advance) return "sample_draft: a guarded round needs the advance hook";
+            try {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    sycl::half* lg = all + uint64_t(r) * V;
+                    if (!windows[r].empty()) q.memcpy(recent_[lane], windows[r].data(), windows[r].size() * sizeof(int32_t)).wait();
+                    if (!guard_mask_half(q, lg, V, sp, recent_[lane], uint32_t(windows[r].size()))) {
+                        for (uint32_t k = r; k < rows; ++k) picks[k] = kLanesNoSelectableToken;   // (commit ends the lane at row r)
+                        return {};
+                    }
+                    sample_softmax_topk_topp(q, lg, dpicks_ + r, V, sp.temperature, sp.top_k, sp.top_p, sp.min_p, seeds[r]);
+                    q.memcpy(dpicks_host_ + r, dpicks_ + r, sizeof(int32_t)).wait();
+                    picks[r] = dpicks_host_[r];
+                    (*sp.advance)(picks[r]);
+                }
+            } catch (const sycl::exception& x) { return x.what(); }
+            return {};
+        }
         try {
             if (!g.sampled) {   // the compare path: the request's sampler on each row (penalties, then the cut)
                 for (uint32_t r = 0; r < rows; ++r) {
@@ -5627,6 +5668,11 @@ public:
     }
     void set_round_rows(uint32_t rows) { pipe_.set_round_rows(rows); }   // (2026-11-28: rounds of several lanes in one step)
     bool draft_guarded() const override { return true; }   // (sample_draft's guarded rows)
+    bool draft_rows(std::span<const uint32_t> lanes, std::span<const int32_t> next, std::span<const uint32_t> pos,
+                    std::vector<std::vector<int32_t>>& outs) override {
+        if (lanes.size() != next.size() || lanes.size() != pos.size()) return false;
+        return m_.lane_draft_rows(lanes, next.data(), pos.data(), outs);
+    }
     std::string pipe_submit_draft(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0) override {
         if (!draft_V_ || lane >= round_.size()) return "MTP rounds are off";
         { std::lock_guard<std::mutex> g(round_mu_); round_[lane] = {T, pos0}; }
@@ -5898,17 +5944,25 @@ std::string Engine::q27_lanes_init() {
             so.draft_max = std::min(m.n_stages(), m.n_lanes());
             // 2026-11-28: on ONE stage (tensor parallel, one card) the rounds of several lanes share a step -- every weight
             // read once for all their rows (Glm5LanePipe::set_round_rows, forward_stage_verify_rows) -- so more lanes may
-            // draft at once: as many as fit the 16-row step, at most IE_QWEN35_ROUND_LANES (default 2: measured below).
-            // IE_QWEN35_ROUND_GROUPS=0 = each round alone, as before.
+            // draft at once: as many as fit the 16-row step, at most IE_QWEN35_ROUND_LANES. IE_QWEN35_ROUND_GROUPS=0 = each
+            // round alone, as before. Default (2026-11-29): 5 on an all-Q8_0 file, where a 9..15-row step has the matrix
+            // engine (s8_rows) and the lanes' drafts are made in one pass (lane_draft_rows): Q8_0 2 / 3 / 4 / 5 at once
+            // 75.4 / 89.4 / 108.7 / 116.6 tok/s together against 67.5 / 72.0 / 88.5 / 103.0 with 2. A file with K-quant
+            // tensors keeps 2: its rows are ALU-bound above 8 (Q6_K with 5: 74.9 / 77.3 / 76.8 against 82.1 / 99.7 / 114.2).
             uint32_t round_lanes = 1;
             if (m.n_stages() == 1 && ![] { const char* v = std::getenv("IE_QWEN35_ROUND_GROUPS"); return v && *v == '0'; }()) {
-                round_lanes = 2;
+                round_lanes = m.rows_all_q8() ? 5 : 2;
                 if (const char* v = std::getenv("IE_QWEN35_ROUND_LANES")) round_lanes = uint32_t(std::clamp(std::atoi(v), 1, 16));
                 round_lanes = std::min({round_lanes, Qwen35SplitModel::kMaxRows / rows, m.n_lanes()});
                 if (round_lanes >= 2) { lm->set_round_rows(Qwen35SplitModel::kMaxRows); so.draft_max = round_lanes; }
             }
             if (const char* v = std::getenv("IE_QWEN35_LANES_MTP_MAX"))
                 so.draft_max = uint32_t(std::clamp(std::atoi(v), 1, int(m.n_lanes())));
+            // rounds while the decoding lanes' contexts sum to at most this many tokens (LanesServe::Options::
+            // draft_ctx_budget; measured break-even ~100K: a row's attention ~0.33 ms per 1K of context against a
+            // 36 ms step). IE_QWEN35_ROUND_CTX_BUDGET (0 = no limit).
+            so.draft_ctx_budget = 100000;
+            if (const char* v = std::getenv("IE_QWEN35_ROUND_CTX_BUDGET")) so.draft_ctx_budget = uint64_t(std::max(0ll, std::atoll(v)));
             std::string per_card;
             for (uint32_t d = 0; d < m.n_devices(); ++d) {
                 char b[64];
@@ -5959,6 +6013,37 @@ GenerateResult Engine::generate(const std::string& prompt,
     GenerateResult res;
     auto& q = alloc_.queue();
     qvis_active_ = false;   // re-armed below iff this request carries images
+    // 2026-11-30: the tool-call guard at ONE request lane (--parallel 1) for the Qwen family (Flash-Next, the 27B, the 35B),
+    // which only the lanes had. The decode loop below masks each step's logits with it before the sampler and advances it
+    // with the pick, so the drafts that hand the loop a real logits row (the 27B's spec step, the lookup rows, greedy MTP
+    // rounds) stay on: a draft the guarded pick does not follow is rolled back as any other. Flash-Next's sampled rounds
+    // decide their rows ahead of the loop, so the bundle checks them against a copy (Q4eBundle::guard). The greedy-only
+    // branches with their own loops and the slot-bank stepper step aside for a guarded request. IE_TOOL_GUARD=0: off.
+    std::unique_ptr<LaneGuard> sguard;
+    struct SGuardScope { Q4eBundle* b; ~SGuardScope() { if (b) b->guard = nullptr; } } sguard_scope{nullptr};
+    if (!t_guard_tools.empty() && (q4e_ || arch_ == ModelArch::kQwen35Moe || arch_ == ModelArch::kQwen35Dense) &&
+        !(std::getenv("IE_TOOL_GUARD") && *std::getenv("IE_TOOL_GUARD") == '0')) {
+        std::string gerr;
+        std::shared_ptr<const ToolGuard> g = ToolGuard::make_xml(t_guard_tools, gerr);
+        if (!gerr.empty()) std::fprintf(stderr, "[guard] tool-call guard off for this request: %s\n", gerr.c_str());
+        if (g && !t_guard_choice.empty()) {
+            g = g->with_choice(t_guard_choice, gerr);
+            if (!g) { res.finish_reason = "error: " + gerr; return res; }
+        }
+        if (g) {
+            std::call_once(sguard_once_, [&] {
+                const auto t0 = std::chrono::steady_clock::now();
+                sguard_pieces_ = tool_guard_pieces(vocab(), [&](const int32_t* p, size_t n) {
+                    return tok_.decode(std::span<const int32_t>(p, n), /*skip_special=*/false); });
+                std::fprintf(stderr, "[guard] tool-call guard (one lane): %u token texts in %.0f ms\n", vocab(),
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            });
+            sguard = std::make_unique<LaneGuard>();
+            sguard->g = g.get(); sguard->keep = g; sguard->st = g->start(t_guard_think); sguard->pieces = &sguard_pieces_;
+            sguard->stop = [this](int32_t id) { return id == tok_.eos_token_id() || id == stop_ids_[0] || id == stop_ids_[1]; };
+            if (q4e_) { q4e_->guard = sguard.get(); sguard_scope.b = q4e_.get(); }
+        }
+    }
     ds4_vis_active_ = false;
     auto ids = encode_served(tok_, prompt);   // known_bugs 45: chat()'s content ranges when this is a chat, none for a raw prompt
     if (ds4_ && !ds4_pending_imgs_.empty()) {
@@ -6060,7 +6145,7 @@ GenerateResult Engine::generate(const std::string& prompt,
     //     flips a rare near-tie token vs plain greedy (2026-10-15); temperature>0 falls through to
     //     plain decode. Takes precedence over --spec (MTP) when both are set. ---
     if (spec_draft_ && dspark_drafter_ && dspark_drafter_->loaded &&
-        arch_ == ModelArch::kQwen35Dense && !qwen35_split_ && !qwen35_tp_ &&
+        arch_ == ModelArch::kQwen35Dense && !qwen35_split_ && !qwen35_tp_ && !sguard &&
         sp.temperature == 0.0f &&
         (sp.repeat_window == 0 || (sp.repeat_penalty == 1.f && sp.presence_penalty == 0.f && sp.frequency_penalty == 0.f))) {
         const uint32_t H    = qwen35_.config().dense.hidden;
@@ -6202,7 +6287,7 @@ GenerateResult Engine::generate(const std::string& prompt,
     const bool q27_step = q27_step_env && spec_ && qwen35_split_ && !qwen35_tp_ && qwen35_split_model_.mtp_loaded() &&
                           !qvis_active_ && !opts_.int8_kv && qwen35_split_model_.n_lanes() <= 1 &&
                           qwen35_split_model_.n_slot_banks() == 0;
-    if (spec_ && fleet_spec_loaded && !qvis_active_ && !q27_step &&
+    if (spec_ && fleet_spec_loaded && !qvis_active_ && !q27_step && !sguard &&
         arch_ == ModelArch::kQwen35Dense && sp.temperature == 0.0f &&
         (sp.repeat_window == 0 || (sp.repeat_penalty == 1.f && sp.presence_penalty == 0.f && sp.frequency_penalty == 0.f)) &&
         uint32_t(ids.size()) <= spec_max_prompt) {
@@ -6275,7 +6360,7 @@ GenerateResult Engine::generate(const std::string& prompt,
     // Only when spec is loaded AND sampling is greedy (temperature == 0): the
     // lossless guarantee holds for argmax decode only. Any temperature > 0 falls
     // through to the normal sampled decode below (byte-identical to non-spec).
-    if (spec_ && qwen35_.mtp_loaded() && arch_ == ModelArch::kQwen35Dense &&
+    if (spec_ && qwen35_.mtp_loaded() && arch_ == ModelArch::kQwen35Dense && !sguard &&
         !qwen35_split_ && !qwen35_tp_ && sp.temperature == 0.0f &&
         (sp.repeat_window == 0 || (sp.repeat_penalty == 1.f && sp.presence_penalty == 0.f && sp.frequency_penalty == 0.f))) {
         const uint32_t H = vocab() ? qwen35_.config().dense.hidden : 0;
@@ -7145,7 +7230,7 @@ GenerateResult Engine::generate(const std::string& prompt,
     // stash-yield loop below serves --parallel 1 (banks absent) AND any
     // request whose context is too deep for a slot bank — a prompt past
     // slot_ctx falls back to time-slicing instead of failing at bank_store.
-    if (qwen35_split_ && qwen35_split_model_.n_slot_banks() > 0 &&
+    if (qwen35_split_ && qwen35_split_model_.n_slot_banks() > 0 && !sguard &&
         uint64_t(ids.size()) + max_new + 8 <= qwen35_split_model_.slot_ctx()) {
         auto dec_ms = [&] {
             return std::chrono::duration<double, std::milli>(
@@ -7418,6 +7503,13 @@ GenerateResult Engine::generate(const std::string& prompt,
         // In-order queue: the sampler is ordered after the forward that wrote
         // d_logits_, so the 4-byte pick readback below is the ONE host sync per
         // token (was four: sampler wait, pick D2H, pick H2D, forward wait).
+        if (sguard) {   // 2026-11-30: the tool-call guard at one request lane (after the penalties, as on the lanes)
+            LanesSampling gs;
+            gs.filter = sguard.get();
+            if (!guard_mask_half(q, d_logits_, vocab(), gs, nullptr, 0)) {
+                res.finish_reason = "error: tool guard: no selectable token"; break;
+            }
+        }
         sample_softmax_topk_topp(q, d_logits_, d_pick_, vocab(),
                                  sp.temperature, sp.top_k, sp.top_p, sp.min_p,
                                  rng + step);
@@ -7448,6 +7540,7 @@ GenerateResult Engine::generate(const std::string& prompt,
             res.finish_reason = "stop"; break;
         }
         generated.push_back(pick);
+        if (sguard) sguard->advance(pick);   // (before the forward: a sampled round checks its rows from this state)
         // Cooperative yield (Phase 1b): when other requests hold gate tickets,
         // hand the GPUs over at slice boundaries — stash to host RAM, release,
         // re-acquire (FIFO puts us behind the waiters), restore, continue. The

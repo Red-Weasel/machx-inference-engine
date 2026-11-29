@@ -17,6 +17,7 @@
 
 #include "ie/deepseek41_generate.hpp"   // Ds41Generator::sample (the host sampler the other directory runtimes use)
 #include "ie/inkling2_engine.hpp"
+#include "ie/inkling2_json.hpp"     // Ink2Json: a tool call's body checked while it is written
 #include "ie/inkling2_vision.hpp"
 #include "ie/lanes_auto.hpp"
 #include "ie/tokenizer.hpp"
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <concepts>
@@ -35,6 +37,7 @@
 #include <fstream>
 #include <filesystem>
 #include <future>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -427,10 +430,172 @@ static uint32_t ink2_loop_period(const std::vector<int32_t>& g) {
     return 0;
 }
 
+
+// ------------------------------------------------------------------------------------------------- the tool-call guard
+// 2026-11-29. Inkling's reply is blocks opened by marker TOKENS: <|message_model|>NAME<|content_invoke_tool_json|>
+// {"name": "NAME", "args": {...}}<|end_message|>. The other archs' guard (ToolGuard) checks text tags; this one follows
+// the marker ids and checks a call's body as JSON while it is written:
+//   - inside a call body: only text that keeps the body a prefix of {"name": <string>, "args" | "arguments": <object>}
+//     (valid JSON throughout), <|end_message|> only once that object is complete, no stop token and no other marker;
+//   - tool_choice "none": no call may open; "required" / a function: the reply cannot end, nor open an answer, before a
+//     call was written, and a named function is the only name its header and body may spell.
+// Names and argument keys are NOT held to the tools list (a harness may list tools in its prompt; the model's own schema
+// adherence stays the model's): the guard is about a call that parses and a forced choice that is honoured.
+struct Ink2Vocab {
+    std::vector<std::string> piece;   // each id's text inside a reply ("" for the specials)
+    std::vector<uint8_t> mark;        // Ink2Mark per id
+    std::vector<uint8_t> stop;        // a stop id
+    std::vector<uint8_t> safe;        // a non-empty piece that any JSON string may hold as it is (no quote, backslash, control byte)
+};
+std::shared_ptr<const Ink2Vocab> ink2_vocab(const Inkling2Bundle& b, size_t V) {
+    static std::mutex mu;
+    static std::map<const Inkling2Bundle*, std::shared_ptr<const Ink2Vocab>> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(&b);
+    if (it != cache.end() && it->second->piece.size() == V) return it->second;
+    auto v = std::make_shared<Ink2Vocab>();
+    v->piece.resize(V); v->mark.assign(V, uint8_t(Ink2Mark::kNone)); v->stop.assign(V, 0); v->safe.assign(V, 0);
+    for (size_t id = 0; id < V; ++id) {
+        const Ink2Mark m = b.mark_of(int32_t(id));
+        v->mark[id] = uint8_t(m);
+        if (m != Ink2Mark::kNone) continue;
+        v->piece[id] = b.tok.decode(std::vector<int32_t>{int32_t(id)});
+        bool safe = !v->piece[id].empty();
+        for (unsigned char c : v->piece[id]) if (c == '"' || c == '\\' || c < 0x20) { safe = false; break; }
+        v->safe[id] = safe;
+    }
+    for (int32_t t : b.stop) if (t >= 0 && size_t(t) < V) v->stop[size_t(t)] = 1;
+    cache[&b] = v;
+    return v;
+}
+
+class Ink2Guard {
+public:
+    // Null with err empty: nothing to guard (no tools and no tool_choice). choice: SamplingParams::tool_choice.
+    static std::unique_ptr<Ink2Guard> make(const Inkling2Bundle& b, size_t V, std::string_view tools_json, std::string_view choice,
+                                           bool open_turn, std::string& err) {
+        const ojson tools = tools_json.empty() ? ojson() : ojson::parse(tools_json, nullptr, false);
+        if (tools.is_discarded()) { err = "inkling2: tools is not JSON"; return nullptr; }
+        const bool have = tools.is_array() && !tools.empty();
+        if (!have && choice.empty()) return nullptr;
+        auto g = std::unique_ptr<Ink2Guard>(new Ink2Guard());
+        if (have)
+            for (const auto& t : tools)
+                if (t.is_object() && t.contains("function") && t["function"].is_object() && t["function"].contains("name") &&
+                    t["function"]["name"].is_string()) g->names_.push_back(t["function"]["name"].get<std::string>());
+        if (choice == "none") g->none_ = true;
+        else if (choice == "required") g->need_ = true;
+        else if (choice.starts_with("fn:")) {
+            g->need_ = true; g->only_ = std::string(choice.substr(3));
+            if (std::find(g->names_.begin(), g->names_.end(), g->only_) == g->names_.end()) { err = "tool_choice names " + g->only_ + ", which is not in tools"; return nullptr; }
+        }
+        if (g->need_ && !have) { err = "tool_choice needs tools"; return nullptr; }
+        g->v_ = ink2_vocab(b, V);
+        if (open_turn) g->s_ = kHeader;
+        return g;
+    }
+    // Something may be ruled out at this position (else the row needs no look: the card may draw it)
+    bool constrained() const { return s_ == kCall || none_ || (need_ && calls_ == 0); }
+    uint64_t masked() const { return masked_; }
+    void apply(float* lg, size_t V) const {
+        const size_t n = std::min(V, v_->piece.size());
+        for (size_t id = 0; id < n; ++id)
+            if (!allowed(id)) { lg[id] = std::min(lg[id], -1e30f); ++masked_; }
+    }
+    void advance(int32_t id) {
+        if (id < 0 || size_t(id) >= v_->piece.size() || v_->stop[size_t(id)]) return;
+        switch (Ink2Mark(v_->mark[size_t(id)])) {
+        case Ink2Mark::kNone:
+            if (s_ == kStart) s_ = kAnswer;
+            else if (s_ == kHeader) hdr_ += v_->piece[size_t(id)];
+            else if (s_ == kCall) {
+                for (char c : v_->piece[size_t(id)])
+                    if (!js_.step(c, only_)) { s_ = kAnswer; break; }   // (an unchecked token broke the body: the guard lets go of it)
+            }
+            break;
+        case Ink2Mark::kModel:    s_ = kHeader; hdr_.clear(); break;
+        case Ink2Mark::kThinking: s_ = kThink; break;
+        case Ink2Mark::kText: case Ink2Mark::kToolError: case Ink2Mark::kToolText: s_ = kAnswer; break;
+        case Ink2Mark::kToolJson: s_ = kCall; js_ = Ink2Json{}; break;
+        case Ink2Mark::kEnd:      if (s_ == kCall) ++calls_; else if (s_ == kThink) thought_ = true; s_ = kStart; hdr_.clear(); break;
+        case Ink2Mark::kEos:      s_ = kStart; hdr_.clear(); break;
+        default: break;
+        }
+    }
+
+private:
+    enum S : uint8_t { kStart, kHeader, kThink, kAnswer, kCall };
+    static std::string_view trim(std::string_view t) {
+        while (!t.empty() && std::isspace(uint8_t(t.front()))) t.remove_prefix(1);
+        while (!t.empty() && std::isspace(uint8_t(t.back()))) t.remove_suffix(1);
+        return t;
+    }
+    bool header_prefix_ok(std::string_view t) const {      // a header being written while a call is owed: a tool's name
+        while (!t.empty() && std::isspace(uint8_t(t.front()))) t.remove_prefix(1);
+        if (t.empty()) return true;
+        const std::string_view core = trim(t);
+        const bool tail_ws = core.size() < t.size();        // whitespace after the name: the name must be whole
+        auto ok = [&](std::string_view n) { return tail_ws ? core == n : Ink2Json::prefix_of(core, n); };
+        if (!only_.empty()) return ok(only_);
+        for (const auto& n : names_) if (ok(n)) return true;
+        return false;
+    }
+    bool header_final_ok() const {
+        const std::string_view h = trim(hdr_);
+        if (h.empty()) return true;
+        if (!only_.empty()) return h == only_;
+        return std::find(names_.begin(), names_.end(), h) != names_.end();
+    }
+    bool allowed(size_t id) const {
+        const Ink2Mark m = Ink2Mark(v_->mark[id]);
+        const bool stop = v_->stop[id] != 0;
+        if (s_ == kCall) {
+            if (m == Ink2Mark::kEnd) {
+                if (!js_.complete()) return false;
+                const std::string_view nm = js_.has_name ? std::string_view(js_.name) : trim(hdr_);
+                return !nm.empty() && (only_.empty() || nm == only_);
+            }
+            if (stop || m != Ink2Mark::kNone) return false;
+            if (js_.st == Ink2Json::kStr && !js_.esc && !js_.uni && !js_.track) return v_->safe[id] || feed_ok(id);
+            return feed_ok(id);
+        }
+        if (none_ && m == Ink2Mark::kToolJson) return false;
+        if (!(need_ && calls_ == 0)) return true;
+        // a call is owed: the reply cannot end or open an answer first
+        if (stop || m == Ink2Mark::kEos || m == Ink2Mark::kOther) return false;
+        if (m == Ink2Mark::kText || m == Ink2Mark::kToolError || m == Ink2Mark::kToolText) return false;
+        switch (s_) {
+        case kStart:  return m == Ink2Mark::kModel || (m == Ink2Mark::kThinking && !thought_);   // (one reasoning block, then the call)
+        case kHeader:
+            if (m == Ink2Mark::kNone) return header_prefix_ok(hdr_ + v_->piece[id]);
+            if (m == Ink2Mark::kToolJson) return header_final_ok();
+            return (m == Ink2Mark::kThinking && !thought_) || m == Ink2Mark::kModel;
+        default: return true;                                // thinking: its text, its end, the next block
+        }
+    }
+    bool feed_ok(size_t id) const {
+        const std::string& p = v_->piece[id];
+        if (p.empty()) return false;
+        Ink2Json t = js_;
+        for (char c : p) if (!t.step(c, only_)) return false;
+        return true;
+    }
+    Ink2Guard() = default;
+    std::shared_ptr<const Ink2Vocab> v_;
+    std::vector<std::string> names_;
+    std::string only_, hdr_;
+    bool none_ = false, need_ = false;
+    S s_ = kStart;
+    Ink2Json js_;
+    uint32_t calls_ = 0;
+    bool thought_ = false;      // a reasoning block has ended (a call is owed: no second one before it)
+    mutable uint64_t masked_ = 0;
+};
+
 // Prefill (reusing the live sequence's longest common prefix) + sampling loop. chat: the reply is parsed (parser) and the
 // stream is the parser's translation; raw generate: the decoded text as it comes.
 GenerateResult inkling2_run(Inkling2Bundle& b, const std::vector<int32_t>& ids, const SamplingParams& sp, const TokenCallback& on_token,
-                            Inkling2ReplyParser* parser, const Ink2Images* im = nullptr) {
+                            Inkling2ReplyParser* parser, const Ink2Images* im = nullptr, Ink2Guard* guard = nullptr) {
     GenerateResult r;
     const std::vector<int32_t> keyed = ink2_keyed(ids, im);
     r.prompt_tokens = uint32_t(ids.size());
@@ -492,6 +657,7 @@ GenerateResult inkling2_run(Inkling2Bundle& b, const std::vector<int32_t>& ids, 
     const bool pf_pen = (sp.presence_penalty != 0.f || sp.frequency_penalty != 0.f) && window > 0;
     std::unordered_map<int32_t, uint32_t> counts;
     auto pick = [&](std::vector<float>& lg) {
+        if (guard && guard->constrained()) guard->apply(lg.data(), lg.size());   // the tool-call guard (Ink2Guard)
         if (parser && parser->in_call()) {                    // a tool call's JSON: no penalties (Inkling2ReplyParser::in_call)
             Ds41SampleParams q = p; q.repeat_penalty = 1.f;
             return Ds41Generator::sample(lg, recent, q, rng);
@@ -539,6 +705,7 @@ GenerateResult inkling2_run(Inkling2Bundle& b, const std::vector<int32_t>& ids, 
             return true;
         }
         ++r.completion_tokens;
+        if (guard) guard->advance(t);
         recent.push_back(t);
         if (recent.size() > window) recent.erase(recent.begin());
         const Ink2Mark mk = b.mark_of(t);
@@ -563,7 +730,7 @@ GenerateResult inkling2_run(Inkling2Bundle& b, const std::vector<int32_t>& ids, 
     static const uint32_t gate_hold = [] { const char* v = std::getenv("IE_INKLING2_GATE_HOLD"); return uint32_t(std::clamp(v && *v ? std::atoi(v) : 16, 2, 64)); }();
     uint32_t gate_back = 0;
     bool reply_done = false;
-    if (gate_th > 0.0 && !gate_unchecked && sp.temperature <= 0.f && sp.repeat_penalty == 1.f && !pf_pen) {
+    if (gate_th > 0.0 && !guard && !gate_unchecked && sp.temperature <= 0.f && sp.repeat_penalty == 1.f && !pf_pen) {   // (a guarded reply: the plain loop, the guard advances token by token)
         std::vector<int32_t> hold;                            // fed to the model, not confirmed yet
         for (;;) {
             if (hold.empty() && is_stop(id)) { emit(id); reply_done = true; break; }   // a confirmed end token: not fed
@@ -597,7 +764,7 @@ GenerateResult inkling2_run(Inkling2Bundle& b, const std::vector<int32_t>& ids, 
     }
     while (!reply_done) {
         if (emit(id)) break;
-        if (gate_th > 0.0) {                                  // the unchecked gate (IE_INKLING2_GATE, see gate_th above)
+        if (gate_th > 0.0 && !guard) {                        // the unchecked gate (IE_INKLING2_GATE, see gate_th above)
             bool deep = false;
             if (auto e = b.model.gated_step(id, gate_th, res.last_logits, &deep); !e.empty()) {
                 if (e.rfind("gated depth:", 0) != 0) return fail("decode: " + e);
@@ -643,6 +810,7 @@ struct Ink2Job {
     Ink2Images im;                                     // the request's images (empty: none)
     SamplingParams sp;
     Inkling2ReplyParser* parser = nullptr;             // chat: the reply parser (owned by the request's thread); raw: null
+    Ink2Guard* guard = nullptr;                        // the tool-call guard (owned by the request's thread); null: none
     // the worker's (only the card's worker touches these after submission)
     uint32_t slot = 0, at = 0, k = 0, max_new = 0;
     int      phase = 0;                                // 0 waiting, 1 reading the prompt, 2 decoding
@@ -692,6 +860,11 @@ struct Ink2Serve {
     std::vector<std::unique_ptr<Ink2Card>> cards;
     std::mutex route_mu;
     bool main_lane = false;   // card 0 = ONE full-context lane for the main conversation; card 1+ = the sub-agents' lanes
+    // 2026-11-29: no request has asked for the main lane yet ("ie_lane": "main"). Until one does, card 0's lane serves
+    // unmarked requests like any other lane when it is free -- a client that never marks a main conversation (a
+    // benchmark, another harness) otherwise leaves card 0 idle: on 4 cards a user measured prompt reading capped at 3
+    // streams and a 4th request waiting a whole prefill behind them. The first "main" request reserves the card for good.
+    std::atomic<bool> main_claimed{false};
     uint32_t total_slots() const { uint32_t n = 0; for (const auto& c : cards) n += c->slots; return n; }
     ~Ink2Serve() {
         for (auto& c : cards) { { std::lock_guard<std::mutex> lk(c->mu); c->stop = true; } c->cv.notify_all(); }
@@ -748,6 +921,7 @@ void Ink2Card::loop() {
     // the draw alone (touches only this request's state and row: several rows may draw at once); -1: non-finite logits
     auto pick = [&](Ink2Job& j, float* lgp) -> int32_t {
         if (!finite(lgp, V)) return -1;
+        if (j.guard && j.guard->constrained()) j.guard->apply(lgp, V);   // the tool-call guard (Ink2Guard)
         if (j.parser && j.parser->in_call()) {         // a tool call's JSON: no penalties (Inkling2ReplyParser::in_call)
             Ds41SampleParams q = j.p; q.repeat_penalty = 1.f;
             return Ds41Generator::sample_row(lgp, V, j.recent, q, j.rng);
@@ -770,6 +944,7 @@ void Ink2Card::loop() {
             return;
         }
         ++j.r.completion_tokens;
+        if (j.guard) j.guard->advance(id);
         j.recent.push_back(id);
         if (j.recent.size() > j.window) j.recent.erase(j.recent.begin());
         const Ink2Mark mk = b->mark_of(id);
@@ -925,7 +1100,11 @@ void Ink2Card::loop() {
             // the draws on the card (2026-11-23): every row's temperature / top-k / top-p / min-p / repetition and
             // presence / frequency penalties go with the step, only the ids come back (not 0.8 MB of logits a row, and
             // no host sampling: ~1.5 ms a row of CPU at temperature > 0). IE_INKLING2_DEVICE_SAMPLING=0: the host path.
-            static const bool dev_sample = [] { const char* e = std::getenv("IE_INKLING2_DEVICE_SAMPLING"); return !(e && *e == '0'); }();
+            static const bool dev_sample_env = [] { const char* e = std::getenv("IE_INKLING2_DEVICE_SAMPLING"); return !(e && *e == '0'); }();
+            // (2026-11-29: a step in which some row's guard may rule tokens out -- inside a call's body, or while a call is
+            // owed -- draws on the host, where the guard masks that row; every other step stays on the card)
+            bool dev_sample = dev_sample_env;
+            for (auto* j : dec) if (j->guard && j->guard->constrained()) { dev_sample = false; break; }
             std::vector<int32_t> sids;
             const auto t0 = clk::now();
             std::string e;
@@ -998,7 +1177,7 @@ static inline uint32_t ids_size_of(const Ink2Job& j) { return uint32_t(j.ids.siz
 
 // The request's side: route, wait for the stream text, probe the connection, take the result.
 GenerateResult ink2_serve_run(Inkling2Bundle& b, std::vector<int32_t> ids, const SamplingParams& sp, const TokenCallback& on_token,
-                              Inkling2ReplyParser* parser, const Ink2Images* im = nullptr) {
+                              Inkling2ReplyParser* parser, const Ink2Images* im = nullptr, Ink2Guard* guard = nullptr) {
     Ink2Serve& sv = *b.serve;
     GenerateResult r0;
     r0.prompt_tokens = uint32_t(ids.size());
@@ -1012,6 +1191,7 @@ GenerateResult ink2_serve_run(Inkling2Bundle& b, std::vector<int32_t> ids, const
     job->ids = std::move(ids);
     job->sp = sp;
     job->parser = parser;
+    job->guard = guard;
     Ink2Card* card = nullptr;
     {   // the card: the one holding the longest common prefix in a free slot (>= 64 tokens), else the less loaded one.
         // Main lane: "ie_lane": "main" always goes to card 0's full-context lane; any other request to card 1+ (the
@@ -1020,13 +1200,16 @@ GenerateResult ink2_serve_run(Inkling2Bundle& b, std::vector<int32_t> ids, const
         auto eligible = [&](const Ink2Card& c) {
             if (!sv.main_lane) return c.ctx > ids_size_of(*job);
             if (sp.lane == "main") {   // the main lane; a second "main" conversation takes a free sub-agent lane meanwhile
+                sv.main_claimed.store(true);
                 const Ink2Card& m = *sv.cards[0];
                 const bool main_busy = m.load.load() >= m.slots;
                 return c.idx == 0 || (main_busy && c.ctx > ids_size_of(*job) && c.load.load() < c.slots);
             }
             bool small_fits = false;
             for (const auto& o : sv.cards) small_fits |= o->idx != 0 && o->ctx > ids_size_of(*job);
-            return small_fits ? (c.idx != 0 && c.ctx > ids_size_of(*job)) : c.idx == 0;
+            if (!small_fits) return c.idx == 0;
+            if (c.idx == 0) return !sv.main_claimed.load() && c.load.load() < c.slots;   // (unclaimed and free: the note at main_claimed)
+            return c.ctx > ids_size_of(*job);
         };
         uint32_t best = 0;
         for (auto& c : sv.cards) {
@@ -1122,7 +1305,7 @@ std::string inkling2_serve_start_impl(const std::string& dir, Inkling2Bundle& b,
             want = k == 0 ? 1u : rest / others + (k - 1 < rest % others ? 1u : 0u);
             if (dv.has(sycl::aspect::ext_intel_free_memory)) {
                 const uint64_t fr = dv.get_info<sycl::ext::intel::info::device::free_memory>();
-                const uint32_t ch = chunk_set ? chunk : big;
+                const uint32_t ch = chunk_set ? chunk : (k == 0 && b.chunk0 > big ? b.chunk0 : big);   // (card 0: the main lane's larger chunk)
                 uint32_t got = 0;                                         // the most positions (1024 steps) that fit `want` lanes
                 const uint32_t top = (k > 0 && slot_ctx_opt) ? std::min(slot_ctx_opt, max_ctx) : max_ctx;   // sub-agents: --slot-ctx
                 for (uint32_t t = top & ~1023u; t >= 4096 && !got; t -= 1024)
@@ -1305,7 +1488,40 @@ std::string Engine::inkling2_load(const std::string& dir) {
     if (many) b->rollback = b->chunk;                       // the one-request state is unused: its smallest rings
     ink2_set_rollback(lo, b->rollback);
     lo.tp_queue = b->q2.get();
-    if (auto e = b->model.load(dir, *b->q, lo); !e.empty()) return "inkling2: " + e;
+    // 2026-11-29: the MAIN lane's card reads prompts in larger chunks from memory nothing else can use. Card 0 holds one
+    // lane capped at --ctx, so several GiB stay free there, while the sub-agents' cards are filled with lanes. A prompt
+    // chunk of 512 rows reads 12 % faster than 256 (the experts' weights are read once a chunk whatever its rows) for
+    // ~0.7 GiB of scratch and rings. Taken when card 0's free memory covers the model file, the lane at --ctx and that
+    // scratch with 3 GiB to spare; else 512, else as the other cards. --prefill-chunk / IE_INKLING2_SLOT_CHUNK set it.
+    Inkling2LoadOptions lo0 = lo;
+    b->chunk0 = 0;
+    if (many && n_cards >= 2 && opts_.parallel >= 2 && !opts_.prefill_chunk_set && !std::getenv("IE_INKLING2_SLOT_CHUNK")) {
+        const char* mlv = std::getenv("IE_INKLING2_MAIN_LANE");
+        const uint32_t sctx_p = std::max<uint32_t>(512, std::min<uint32_t>(opts_.max_ctx, opts_.slot_ctx ? opts_.slot_ctx : 32768u));
+        Inkling2Config cc;
+        if (opts_.max_ctx > sctx_p && !(mlv && std::string(mlv) == "0") && cards[0].has(sycl::aspect::ext_intel_free_memory) &&
+            inkling2_read_config(dir, cc).empty()) {
+            uint64_t file = 0;
+            std::error_code ec;
+            for (const auto& de : std::filesystem::directory_iterator(dir, ec))
+                if (de.path().extension() == ".safetensors" && de.path().filename().string().rfind("model", 0) == 0) file += de.file_size(ec);
+            const uint64_t fr = cards[0].get_info<sycl::ext::intel::info::device::free_memory>();
+            // (1,024 was tried: 1,049 tok/s, but the card ended at 31.2 of 32 GiB with the tower and the run-time
+            // scratch the estimate does not count; 512 leaves ~2 GiB)
+            for (uint32_t m : {512u}) {
+                const uint64_t need = file + Inkling2Model::scratch_bytes_for(cc, m, false) +
+                                      Inkling2Model::batch_slot_bytes(cc, opts_.max_ctx, m, /*kv_bf16=*/true) + (3ull << 30);
+                if (fr >= need) { b->chunk0 = m; break; }
+            }
+            if (b->chunk0 > b->chunk) {
+                lo0.max_chunk = b->chunk0;
+                ink2_set_rollback(lo0, b->chunk0);
+                std::fprintf(stderr, "[inkling2] the main lane's card reads prompts in chunks of %u (%llu MiB free before the load; the other "
+                                     "cards %u)\n", b->chunk0, static_cast<unsigned long long>(fr >> 20), b->chunk);
+            } else b->chunk0 = 0;
+        }
+    }
+    if (auto e = b->model.load(dir, *b->q, lo0); !e.empty()) return "inkling2: " + e;
     std::fprintf(stderr, "[inkling2] %s; this load uses the %s\n", b->model.kv_note().c_str(),
                  many ? "batch slots (--parallel N > 1)" : "one-conversation state (--parallel 1)");
     {   // the vision tower on card 0 (its own queue in the model's context); IE_INKLING2_VISION=0: text only
@@ -1452,7 +1668,15 @@ GenerateResult Engine::inkling2_chat(std::span<const ChatTurn> turns, const Samp
     const Ink2Images* iip = ii.at.empty() ? nullptr : &ii;
     Inkling2ReplyParser parser(enable_thinking);
     if (b.open_turn) parser.feed(Ink2Mark::kModel);
-    r = b.serve ? ink2_serve_run(b, ids, sp, on_token, &parser, iip) : inkling2_run(b, ids, sp, on_token, &parser, iip);
+    // the tool-call guard: a call that parses, a tool_choice that is honoured (Ink2Guard; "ie_tool_guard": false = off)
+    std::unique_ptr<Ink2Guard> guard;
+    if (sp.tool_guard) {
+        std::string gerr;
+        guard = Ink2Guard::make(b, b.model.config().vocab_unpadded, tools_json, sp.tool_choice, b.open_turn, gerr);
+        if (!gerr.empty()) { r.finish_reason = "error: " + gerr; return r; }
+    }
+    r = b.serve ? ink2_serve_run(b, ids, sp, on_token, &parser, iip, guard.get()) : inkling2_run(b, ids, sp, on_token, &parser, iip, guard.get());
+    if (guard && guard->masked()) std::fprintf(stderr, "[inkling2] tool guard: %llu candidate tokens ruled out in this reply\n", (unsigned long long)guard->masked());
     if (r.finish_reason.starts_with("error") || r.finish_reason == "context_length_exceeded") return r;
     r.text = parser.content();
     r.reasoning_content = parser.reasoning();

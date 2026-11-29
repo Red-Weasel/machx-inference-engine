@@ -239,6 +239,22 @@ struct MtpHead {
     uint32_t te_rows = 0; uint64_t te_row_bytes = 0; const uint8_t* te_host = nullptr;
     int32_t tok1_host_ = 0;
     void set_tok1(sycl::queue& q, int32_t tok);   // d_tok1 = the index to look up for token `tok`
+    // 2026-11-29: the drafts of G lanes (2..kRowsMax) in ONE pass -- every weight of the head block and the head read
+    // once for all the lanes' rows (a lane's draft alone is 5.25 ms of weight reads; four in a row held a 12-row round
+    // step back by 21 ms). Row g: h_last[g], its first input tn[g]; K argmax drafts each into out[g]. Each row's values
+    // are the single-lane draft's (the batched kernels form a row's sums as the one-row kernels do). false: not possible
+    // here (a weight without its SoA copy, G out of range, an allocation) -- the caller drafts lane by lane.
+    static constexpr uint32_t kRowsMax = 8;
+    bool draft_rows_argmax(sycl::queue& q, uint32_t G, const sycl::half* const* h_last, const int32_t* tn, uint32_t K,
+                           std::vector<std::vector<int32_t>>& out);
+    struct Rows {   // the rows' scratch (allocated at the first group)
+        sycl::half *h = nullptr, *e = nullptr, *hn = nullptr, *en = nullptr, *cat = nullptr, *x = nullptr, *xn = nullptr, *qg = nullptr,
+                   *qv = nullptr, *gate = nullptr, *k = nullptr, *v = nullptr, *ao = nullptr, *blk = nullptr, *fg = nullptr, *fu = nullptr,
+                   *fh = nullptr, *logits = nullptr, *kc[kRowsMax] = {}, *vc[kRowsMax] = {};
+        void* act = nullptr;
+        int32_t *tok = nullptr, *ids = nullptr, *pos = nullptr;
+        bool ready = false;
+    } rows_;
 
     // private 1-layer KV (sized max_ctx — only the per-burst window is ever used)
     sycl::half *mtp_kc = nullptr, *mtp_vc = nullptr;

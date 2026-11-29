@@ -107,6 +107,8 @@ public:
     uint32_t    head_dev()        const noexcept { return plan_.head_dev; }
     // the STAGE that ends in the head: tensor parallel is one stage (0) driving both cards, its head on card head_dev()
     uint32_t    head_stage()      const noexcept { return tp_ ? 0u : plan_.head_dev; }
+    // every layer's large projections are Q8_0 (a row group of any size then has the matrix-engine route: s8_rows)
+    bool        rows_all_q8() const;
 
     // One decode step for N active slots: ids[i] is slot i's pending token at
     // sequence position positions[i] (arbitrary, per slot); slot state is read
@@ -284,6 +286,10 @@ public:
     // out = the V - 1 drafts, or empty when the lane has no hidden for position pos - 1 (a restore, a reset, the lane
     // never stepped since): the caller takes a plain step, which leaves one.
     std::string lane_draft(uint32_t lane, int32_t next, uint32_t pos, const SpecDraftSampling& ds, std::vector<int32_t>& out);
+    // 2026-11-29: the drafts of several lanes in one pass (MtpHead::draft_rows_argmax). outs[i] is lane lanes[i]'s
+    // drafts, empty when it has no hidden for pos - 1 (a plain step). false: not possible (sampled drafts asked for,
+    // fewer than two lanes ready, the head's limits) -- nothing was done and the caller drafts lane by lane.
+    bool lane_draft_rows(std::span<const uint32_t> lanes, const int32_t* next, const uint32_t* pos, std::vector<std::vector<int32_t>>& outs);
     // 2026-11-28: the draft rounds of SEVERAL lanes in one step (one stage only: tensor parallel, or one card). Lane
     // lanes[g] runs T[g] rows at pos0[g]; ids = the lanes' rows one after the other. Every weight is read once for all
     // the rows; a lane's stateful parts (the DeltaNet conv and scan with their checkpoints, the KV append and the
@@ -409,6 +415,10 @@ private:
         sycl::half *ffn_up = nullptr;    // [T, F]
         sycl::half *ffn_h = nullptr;     // [T, F]
         sycl::half *tp_rx[2] = {nullptr, nullptr};   // tensor parallel: the other card's partial sums land here ([T, hidden], two in turn)
+        // 2026-11-29: this card's partial sums on their way to the other card, in pinned host memory of the shared
+        // context ([T, hidden], two in turn). A prompt chunk's sum is 5 MB each way: the peer copy moves it at 5.45 GB/s
+        // (960 us), card -> host -> card at ~27 GB/s a hop (390 us), and a chunk makes 128 of them.
+        sycl::half *tp_host[2] = {nullptr, nullptr};
     };
 
     DeviceFleet*  fleet_ = nullptr;
@@ -501,6 +511,12 @@ private:
     void free_ws(uint32_t dev);
     static bool attn_gemm_on();                       // P4 B48: on; IE_QWEN35_ATTN_GEMM=0 off
     static bool s8_prefill_on();                      // P4 B48: on; IE_QWEN35_S8_PREFILL=0 off
+    // 2026-11-29: a row group of this many rows or more (a lanes group, several lanes' draft rounds) multiplies its
+    // Q8_0 weights on the matrix engine (the prompt chunks' in-place matmul, M = the rows) instead of the batched
+    // integer dot, which is ALU-bound from ~6 rows up (ffn_down: 212 us at 4 rows, 388 at 8, 788 at 16). 0 = never.
+    // IE_QWEN35_ROWS_S8_MIN (default 6). Such rows are not bit-equal to the same rows decoded alone.
+    static uint32_t rows_s8_min();
+    bool s8_rows(uint32_t dev, const sycl::half* A, const SplitW& w, sycl::half* out, uint32_t K, uint32_t N, uint32_t T, sycl::event& e);
     static bool dn_scan_on();                         // P4 B48: on; IE_QWEN35_DN_SCAN=0 off
     void card_layers_rounds(uint32_t dev, uint32_t G, const uint32_t* T, const uint32_t* off, const uint32_t* pos0,
                             KvCache* const* kv, DeltaNetState* const* dn, Qwen35SpecCheckpoint* const* ck);

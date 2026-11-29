@@ -59,6 +59,7 @@ struct Inkling2Bundle {
     std::vector<int32_t>         stop;    // EOS 200006, <|endoftext|> and the non-model message openers
     std::vector<std::pair<int32_t, Ink2Mark>> marks;   // special token id -> marker
     uint32_t ctx = 0, chunk = 256, rollback = 0;   // rollback: how far truncate() can rewind behind the furthest position written
+    uint32_t chunk0 = 0;                   // card 0's model prompt chunk when it holds the MAIN lane (2026-11-29; 0 = chunk)
     bool     reuse = true;                // --no-prompt-cache: every request reads its whole prompt
     bool     open_turn = false;           // append <|message_model|> to the prompt (IE_INKLING2_OPEN_TURN=1; off: the reference)
     Ink2Mark mark_of(int32_t id) const;

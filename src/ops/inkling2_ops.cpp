@@ -7,8 +7,14 @@
 // resolve to one kernel).
 
 #include "ie/inkling2_ops.hpp"
+#include "ie/dp4a.hpp"
+#include "ie/quant_blocks.hpp"
+#include "ie/ops.hpp"   // gemm_nt_f16_onednn (the prompt chunks' dense projections)
 
 #include "ie/kernel_profiler.hpp"
+#include <type_traits>
+#include <unordered_map>
+#include <mutex>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 
@@ -307,8 +313,260 @@ bool i2_lin_sg_ok(uint32_t T, uint32_t K, const void* W, const float* x) {
 }
 }  // namespace
 
+// ---- 2026-11-29: the 8-bit twins (the header's note) -------------------------------------------------------------
+namespace {
+struct I2Q8Twin { const int8_t* qs; const uint16_t* d; uint32_t N, K; };
+std::mutex g_q8_mu;
+std::unordered_map<const uint16_t*, I2Q8Twin> g_q8;
+struct I2Q8Scratch { ie::block_q8_1x* x = nullptr; uint64_t cap = 0; };
+I2Q8Scratch& i2_q8_scratch(sycl::queue& q) {
+    static std::mutex mu;
+    static std::unordered_map<sycl::queue, I2Q8Scratch> all;
+    std::lock_guard<std::mutex> lk(mu);
+    return all[q];
+}
+struct I2Q8Pack {
+    const ie::block_q8_1x* x[8];
+    const int8_t* qs[8];
+    const uint16_t* d[8];
+    float* y[8];
+    uint32_t N[8];
+    uint32_t g0[9];
+    uint32_t n = 0;
+};
+// fp32 rows -> block_q8_1x (quantize_q8_1's rule: d = max|x| / 127 per 32, round to nearest)
+sycl::event i2_quantize_q8_f32(sycl::queue& q, const float* x, ie::block_q8_1x* out, uint64_t n_blocks) {
+    return ie::ps(q, "i2_quant_q8", [&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(n_blocks * 32, 32), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const uint64_t b = it.get_group(0);
+            const uint32_t lane = uint32_t(it.get_local_id(0));
+            auto sg = it.get_sub_group();
+            const float v = x[b * 32 + lane];
+            const float amax = sycl::reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
+            const float inv = amax > 0.f ? 127.0f / amax : 0.f;
+            const int32_t qi = int32_t(sycl::round(v * inv));
+            out[b].qs[lane] = int8_t(qi);
+            const int32_t qsum = sycl::reduce_over_group(sg, qi, sycl::plus<int32_t>());
+            if (lane == 0) { out[b].d = amax / 127.0f; out[b].s = (amax / 127.0f) * float(qsum); }
+        });
+    });
+}
+// Every segment's rows in one launch: a 16-lane sub-group per output row, a lane per 32-block stride; each weight block
+// is read once and dotted with all T rows' blocks (row t's sum is formed as with T = 1: the same blocks in the same order).
+template <uint32_t TM>
+sycl::event i2_linear_q8_rows(sycl::queue& q, const I2Q8Pack& pk, uint32_t T, uint32_t K) {
+    constexpr uint32_t SG = 16, NPW = 16, WG = SG * NPW;
+    const uint32_t bpc = K / 32, groups = pk.g0[pk.n];
+    return ie::ps(q, TM == 1 ? "i2_linear_q8" : "i2_linear_q8_rows", [&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(uint64_t(groups) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const uint32_t lid = uint32_t(it.get_local_id(0)), g = uint32_t(it.get_group(0));
+            const uint32_t lane = lid % SG;
+            uint32_t si = 0;
+            while (si + 1 < pk.n && g >= pk.g0[si + 1]) ++si;
+            const uint32_t n = (g - pk.g0[si]) * NPW + lid / SG;
+            if (n >= pk.N[si]) return;
+            const int8_t* wcol = pk.qs[si] + uint64_t(n) * K;
+            const uint16_t* dcol = pk.d[si] + uint64_t(n) * bpc;
+            const ie::block_q8_1x* X = pk.x[si];
+            float acc[TM];
+#pragma unroll
+            for (uint32_t t = 0; t < TM; ++t) acc[t] = 0.f;
+            for (uint32_t b = lane; b < bpc; b += SG) {
+                const uint32_t* wq = reinterpret_cast<const uint32_t*>(wcol + uint64_t(b) * 32);
+                uint32_t ww[8];
+#pragma unroll
+                for (int w = 0; w < 8; ++w) ww[w] = wq[w];
+                const float dw = float(sycl::bit_cast<sycl::half>(dcol[b]));
+#pragma unroll
+                for (uint32_t t = 0; t < TM; ++t) {
+                    if (t >= T) break;
+                    const ie::block_q8_1x& xb = X[uint64_t(t) * bpc + b];
+                    const uint32_t* xq = reinterpret_cast<const uint32_t*>(xb.qs);
+                    int32_t idot = 0;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) idot = ie::dp4a_ss(int32_t(ww[w]), int32_t(xq[w]), idot);
+                    acc[t] += dw * xb.d * float(idot);
+                }
+            }
+#pragma unroll
+            for (uint32_t t = 0; t < TM; ++t) {
+                if (t >= T) break;
+                const float r = sycl::reduce_over_group(it.get_sub_group(), acc[t], sycl::plus<float>());
+                if (lane == 0) pk.y[si][uint64_t(t) * pk.N[si] + n] = r;
+            }
+        });
+    });
+}
+// true: every segment has a twin and the launch was made
+bool i2_linear_q8_try(sycl::queue& q, uint32_t n, const I2LinSeg* seg, uint32_t T, uint32_t K, sycl::event& ev) {
+    if (K % 32 || T == 0 || T > 16 || n > 8) return false;
+    I2Q8Pack pk{};
+    {
+        std::lock_guard<std::mutex> lk(g_q8_mu);
+        if (g_q8.empty()) return false;
+        for (uint32_t i = 0; i < n; ++i) {
+            auto it = g_q8.find(seg[i].W);
+            if (it == g_q8.end() || it->second.K != K || it->second.N != seg[i].N) return false;
+            pk.qs[i] = it->second.qs; pk.d[i] = it->second.d;
+        }
+    }
+    const float* xs[8]; uint32_t nx = 0, xi[8];
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t j = 0;
+        while (j < nx && xs[j] != seg[i].x) ++j;
+        if (j == nx) xs[nx++] = seg[i].x;
+        xi[i] = j;
+    }
+    const uint64_t bpr = uint64_t(T) * (K / 32);
+    I2Q8Scratch& sc = i2_q8_scratch(q);
+    if (nx * bpr > sc.cap) {
+        q.wait();
+        if (sc.x) sycl::free(sc.x, q);
+        sc.x = sycl::malloc_device<ie::block_q8_1x>(nx * bpr, q);
+        sc.cap = sc.x ? nx * bpr : 0;
+        if (!sc.x) return false;
+    }
+    for (uint32_t j = 0; j < nx; ++j) i2_quantize_q8_f32(q, xs[j], sc.x + j * bpr, bpr);
+    pk.n = n; pk.g0[0] = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        pk.x[i] = sc.x + xi[i] * bpr; pk.y[i] = seg[i].y; pk.N[i] = seg[i].N;
+        pk.g0[i + 1] = pk.g0[i] + (seg[i].N + 15) / 16;
+    }
+    ev = T == 1 ? i2_linear_q8_rows<1>(q, pk, T, K) : T <= 4 ? i2_linear_q8_rows<4>(q, pk, T, K)
+       : T <= 8 ? i2_linear_q8_rows<8>(q, pk, T, K) : i2_linear_q8_rows<16>(q, pk, T, K);
+    return true;
+}
+}  // namespace
+void i2_dense_q8_register(const uint16_t* key, const int8_t* qs, const uint16_t* d, uint32_t N, uint32_t K) {
+    std::lock_guard<std::mutex> lk(g_q8_mu);
+    g_q8[key] = I2Q8Twin{qs, d, N, K};
+}
+void i2_dense_q8_unregister(const uint16_t* key) {
+    std::lock_guard<std::mutex> lk(g_q8_mu);
+    g_q8.erase(key);
+}
+
+// 2026-11-29: a prompt chunk's dense projections through oneDNN's matmul. The tiled fp32 kernel below it runs at
+// ~1.4e12 multiply-adds a second (x traffic limits it); these projections were 40 % of a prompt read (690 tok/s at 8K).
+// The weights' bf16 are rewritten into a scratch per call (no stored copy: VRAM unchanged) and multiplied by the chunk's
+// rows. Default: strict fp32 (the note in i2_linear_bf16_gemm); IE_INKLING2_LINEAR_GEMM_F16=1: fp16 on the matrix engine
+// with a remainder pass. Rows beyond a multiple of 16 take the kernels below (few primitive shapes). A prompt chunk's
+// rows are not bit-equal to the same tokens fed one at a time (another summation order); decode steps and row groups
+// are untouched. IE_INKLING2_LINEAR_GEMM=0 = the tiled kernel.
+namespace {
+struct I2GemmScratch { sycl::half* a = nullptr; uint64_t a_cap = 0; sycl::half* w = nullptr; uint64_t w_cap = 0; float* y2 = nullptr; uint64_t y_cap = 0; };
+I2GemmScratch& i2_gemm_scratch(sycl::queue& q) {
+    static std::mutex mu;
+    static std::unordered_map<sycl::queue, I2GemmScratch> all;
+    std::lock_guard<std::mutex> lk(mu);
+    return all[q];   // (one worker thread a queue: the entry itself needs no lock)
+}
+bool i2_gemm_on() { static const bool on = [] { const char* e = std::getenv("IE_INKLING2_LINEAR_GEMM"); return !(e && *e == '0'); }(); return on; }
+uint32_t i2_gemm_min_t() { static const uint32_t v = [] { const char* e = std::getenv("IE_INKLING2_LINEAR_GEMM_MINT"); return e ? uint32_t(std::max(16, std::atoi(e))) : 32u; }(); return v; }
+// The remainder pass (default on; IE_INKLING2_LINEAR_GEMM_SPLIT=0 = fp16 inputs alone): x = hi + lo with hi = fp16(x),
+// lo = fp16(x - hi); both halves go through ONE matmul as 2 Tm rows and are added in fp32. Measured after an 8K prompt
+// against the pure fp32 path: logits rel L2 4.9e-2 / KL 3.3e-3 with fp16 inputs alone -- too much for a prompt's keys
+// and values, which every later token reads.
+bool i2_gemm_split() { static const bool on = [] { const char* e = std::getenv("IE_INKLING2_LINEAR_GEMM_SPLIT"); return !(e && *e == '0'); }(); return on; }
+
+// The first Tm rows (a multiple of 16) of every segment; false: a scratch could not be allocated (the caller's kernels run)
+bool i2_linear_bf16_gemm(sycl::queue& q, uint32_t n, const I2LinSeg* seg, uint32_t Tm, uint32_t K, sycl::event& ev) {
+    I2GemmScratch& sc = i2_gemm_scratch(q);
+    // THE DEFAULT (2026-11-29): the product in strict fp32 -- the weights' bf16 rewritten as fp32 into the scratch (exact),
+    // the inputs as they are, oneDNN's fp32 matmul. Against the pure fp32 path after an 8K prompt: logits rel L2 9.6e-5,
+    // KL 1.8e-8 -- what the tiled kernel gave -- at 888.6 tok/s (the tiled kernel 690.6). The fp16 route below
+    // (IE_INKLING2_LINEAR_GEMM_F16=1) is 6 % faster still (938.8) and costs rel L2 2.0e-2 / KL 1.0e-3: the loss is the
+    // fp16 matmul's own arithmetic, not the inputs' rounding (the remainder pass covers that).
+    static const bool f32 = [] { const char* e = std::getenv("IE_INKLING2_LINEAR_GEMM_F16"); return !(e && *e == '1'); }();
+    if (f32) {
+        uint64_t wn = 0;
+        for (uint32_t i = 0; i < n; ++i) wn = std::max<uint64_t>(wn, uint64_t(seg[i].N) * K);
+        if (wn * 2 > sc.w_cap) {
+            q.wait();
+            if (sc.w) sycl::free(sc.w, q);
+            sc.w = sycl::malloc_device<sycl::half>(wn * 2, q);
+            sc.w_cap = sc.w ? wn * 2 : 0;
+            if (!sc.w) return false;
+        }
+        float* w32 = reinterpret_cast<float*>(sc.w);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint16_t* W = seg[i].W;
+            q.parallel_for(sycl::range<1>(uint64_t(seg[i].N) * K), [=](sycl::id<1> id) { w32[id[0]] = sycl::bit_cast<float>(uint32_t(W[id[0]]) << 16); });
+            ev = gemm_nt_f32_onednn(q, seg[i].x, w32, seg[i].y, Tm, seg[i].N, K);
+        }
+        return true;
+    }
+    const bool split = i2_gemm_split();
+    const uint32_t Ta = split ? 2 * Tm : Tm;        // the matmul's rows: hi, then lo
+    const float* xs[8]; uint32_t nx = 0, xi[8];
+    uint64_t wn = 0, woff[8], ymax = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t j = 0;
+        while (j < nx && xs[j] != seg[i].x) ++j;
+        if (j == nx) xs[nx++] = seg[i].x;
+        xi[i] = j;
+        woff[i] = wn; wn += uint64_t(seg[i].N) * K;
+        ymax = std::max<uint64_t>(ymax, uint64_t(Ta) * seg[i].N);
+    }
+    const uint64_t an = uint64_t(nx) * Ta * K;
+    auto grow = [&](auto*& p, uint64_t& cap, uint64_t need) {
+        if (need <= cap) return true;
+        q.wait();   // a queued matmul may still read the old scratch
+        if (p) sycl::free(p, q);
+        p = sycl::malloc_device<std::remove_pointer_t<std::remove_reference_t<decltype(p)>>>(need, q);
+        cap = p ? need : 0;
+        return p != nullptr;
+    };
+    if (!grow(sc.a, sc.a_cap, an) || !grow(sc.w, sc.w_cap, wn) || (split && !grow(sc.y2, sc.y_cap, ymax))) return false;
+    for (uint32_t j = 0; j < nx; ++j) {
+        const float* x = xs[j]; sycl::half* a = sc.a + uint64_t(j) * Ta * K;
+        const uint64_t lo = split ? uint64_t(Tm) * K : 0;
+        ie::ps(q, "i2_gemm_act_f16", [&](sycl::handler& h) {
+            h.parallel_for(sycl::range<1>(uint64_t(Tm) * K), [=](sycl::id<1> id) {
+                const float v = sycl::clamp(x[id[0]], -65504.f, 65504.f);
+                const sycl::half hi(v);
+                a[id[0]] = hi;
+                if (lo) a[lo + id[0]] = sycl::half(v - float(hi));
+            });
+        });
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint16_t* W = seg[i].W; sycl::half* w = sc.w + woff[i];
+        ie::ps(q, "i2_gemm_w_f16", [&](sycl::handler& h) {
+            h.parallel_for(sycl::range<1>(uint64_t(seg[i].N) * K), [=](sycl::id<1> id) {
+                w[id[0]] = sycl::half(sycl::bit_cast<float>(uint32_t(W[id[0]]) << 16));
+            });
+        });
+        const sycl::half* a = sc.a + uint64_t(xi[i]) * Ta * K;
+        if (!split) { ev = gemm_nt_f16_onednn(q, a, w, seg[i].y, Tm, seg[i].N, K); continue; }
+        gemm_nt_f16_onednn(q, a, w, sc.y2, Ta, seg[i].N, K);
+        const float* y2 = sc.y2; float* y = seg[i].y; const uint64_t half = uint64_t(Tm) * seg[i].N;
+        ev = ie::ps(q, "i2_gemm_sum", [&](sycl::handler& h) {
+            h.parallel_for(sycl::range<1>(half), [=](sycl::id<1> id) { y[id[0]] = y2[id[0]] + y2[half + id[0]]; });
+        });
+    }
+    return true;
+}
+}  // namespace
+
 sycl::event i2_linear_bf16_multi(sycl::queue& q, uint32_t n, const I2LinSeg* seg, uint32_t T, uint32_t K, bool round,
                                  bool fast, bool rowwise) {
+    if (fast && !round) {   // the 8-bit twins (IE_INKLING2_DENSE_Q8=1): decode steps and row groups
+        sycl::event e8;
+        if (i2_linear_q8_try(q, n, seg, T, K, e8)) return e8;
+    }
+    if (fast && !round && !rowwise && n <= 8 && T >= i2_gemm_min_t() && i2_gemm_on()) {
+        bool fits = true;
+        for (uint32_t i = 0; i < n; ++i) fits = fits && uint64_t(seg[i].N) * K <= (uint64_t(64) << 20);   // (not the unembedding)
+        const uint32_t Tm = T & ~15u;
+        sycl::event ev;
+        if (fits && i2_linear_bf16_gemm(q, n, seg, Tm, K, ev)) {
+            if (Tm == T) return ev;
+            I2LinSeg rest[8];
+            for (uint32_t i = 0; i < n; ++i) rest[i] = {seg[i].x + uint64_t(Tm) * K, seg[i].W, seg[i].N, seg[i].y + uint64_t(Tm) * seg[i].N};
+            return i2_linear_bf16_multi(q, n, rest, T - Tm, K, round, fast, rowwise);
+        }
+    }
     bool ok = fast && n <= 8;
     for (uint32_t i = 0; ok && i < n; ++i) ok = i2_lin_sg_ok(T, K, seg[i].W, seg[i].x);
     if (!ok) {

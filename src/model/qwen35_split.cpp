@@ -716,6 +716,7 @@ void Qwen35SplitModel::free_ws(uint32_t dev) {
                     static_cast<void*>(w.ffn_gate), static_cast<void*>(w.ffn_up),
                     static_cast<void*>(w.ffn_h), static_cast<void*>(w.tp_rx[0]), static_cast<void*>(w.tp_rx[1])})
         if (p) alloc.free(p);
+    for (sycl::half* p : w.tp_host) if (p) sycl::free(p, alloc.queue().get_context());
     w = Workspace{};
 }
 
@@ -780,6 +781,8 @@ std::string Qwen35SplitModel::ensure_ws(uint32_t dev, uint32_t max_T) {
         w.tp_rx[0] = ah(T * H);
         w.tp_rx[1] = ah(T * H);
         if (!w.tp_rx[0] || !w.tp_rx[1]) return "qwen35split tensor-parallel receive buffers alloc failed on dev " + std::to_string(dev);
+        // (optional: without them the sums take the peer copy)
+        for (auto& p : w.tp_host) p = sycl::malloc_host<sycl::half>(uint64_t(T) * H, alloc.queue().get_context());
     }
 
     if (!w.x || !w.x_normed || !w.attn_block || !w.positions || !w.positions3 || !w.qg || !w.q ||
@@ -822,6 +825,40 @@ std::string Qwen35SplitModel::ensure_ws(uint32_t dev, uint32_t max_T) {
 // streaming kernels.
 // P4 B48: Q8_0 weights read in place by the prefill matmul (gemm_nt_s8_f16_onednn). On by default (gated 2026-10-04);
 // IE_QWEN35_S8_PREFILL=0 = the expand-to-fp16 route.
+uint32_t Qwen35SplitModel::rows_s8_min() {
+    static const uint32_t v = [] { const char* e = std::getenv("IE_QWEN35_ROWS_S8_MIN"); return e ? uint32_t(std::max(0, std::atoi(e))) : 6u; }();
+    return v;
+}
+bool Qwen35SplitModel::rows_all_q8() const {
+    if (!rows_s8_min() || !s8_prefill_on()) return false;
+    auto ok = [](const LayerW& w) {
+        if (!(w.ffn_gate.q8_qs && w.ffn_up.q8_qs && w.ffn_down.q8_qs)) return false;
+        return w.is_linear ? (w.attn_qkv.q8_qs && w.attn_gate.q8_qs && w.ssm_out.q8_qs)
+                           : (w.attn_q.q8_qs && w.attn_k.q8_qs && w.attn_v.q8_qs && w.attn_output.q8_qs);
+    };
+    for (const auto& w : layers_) if (!ok(w)) return false;
+    for (const auto& w : layers1_) if (!ok(w)) return false;
+    return output_.q8_qs != nullptr && !layers_.empty();
+}
+
+// T rows of a Q8_0 weight on the matrix engine, exactly T rows written (sgemv's in-place matmul without the row padding)
+bool Qwen35SplitModel::s8_rows(uint32_t dev, const sycl::half* A, const SplitW& w, sycl::half* out, uint32_t K, uint32_t N, uint32_t T,
+                               sycl::event& e) {
+    if (!w.q8_qs || !s8_prefill_on() || K % 32u) return false;
+    auto& alloc = fleet_->dev(dev);
+    auto& q = alloc.queue();
+    const uint64_t nd = uint64_t(N) * (K / 32u);
+    if (nd > prefill_dt_cap_[dev]) {
+        q.wait();   // a queued matmul may still read the old plane
+        if (prefill_dt_[dev]) alloc.free(prefill_dt_[dev]);
+        prefill_dt_[dev] = static_cast<sycl::half*>(alloc.malloc(nd * sizeof(sycl::half)));
+        prefill_dt_cap_[dev] = prefill_dt_[dev] ? nd : 0;
+    }
+    if (!prefill_dt_[dev]) return false;
+    q8_scales_kb_major(q, w.q8_d, prefill_dt_[dev], N, K / 32u);
+    return gemm_nt_s8_f16_onednn(q, A, w.q8_qs, prefill_dt_[dev], out, T, N, K, 32, &e);
+}
+
 bool Qwen35SplitModel::s8_prefill_on() {
     static const bool on = [] {
         const char* e = std::getenv("IE_QWEN35_S8_PREFILL");
@@ -903,6 +940,7 @@ sycl::event Qwen35SplitModel::sgemv(uint32_t dev, const sycl::half* A, const Spl
     // dequant→gemm path below would re-materialize the whole weight per verify round
     // (~28.5 GB), destroying the amortization spec exists to buy.
     if (verify_rows && w.q8_qs && T >= 2 && T <= 16) {
+        if (rows_s8_min() && T >= rows_s8_min()) { sycl::event e8; if (s8_rows(dev, A, w, out, K, N, T, e8)) return e8; }
         quantize_q8_1(q, A, act_q8_[dev], uint32_t(uint64_t(T) * K));
         return gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev], w.q8_qs, w.q8_d, out, K, N, T);
     }
@@ -1621,6 +1659,7 @@ sycl::event Qwen35SplitModel::sgemv_rows(uint32_t dev, const sycl::half* A, cons
                                          uint32_t N, uint32_t T) {
     if (w.q8_qs && T >= 2 && T <= 16) {
         auto& q = fleet_->dev(dev).queue();
+        if (rows_s8_min() && T >= rows_s8_min()) { sycl::event e8; if (s8_rows(dev, A, w, out, K, N, T, e8)) return e8; }
         quantize_q8_1(q, A, act_q8_[dev], uint32_t(uint64_t(T) * K));
         return gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev], w.q8_qs, w.q8_d, out, K, N, T);
     }
@@ -1758,7 +1797,7 @@ std::string Qwen35SplitModel::stage_card_rows(uint32_t dev, uint32_t T, const ui
                     state_slot, w.dn_out + uint64_t(i) * Vd,
                     /*B=*/1, /*T=*/1, SVH, SHD, SHD);
             }
-            if (T >= 2 && T <= 16 && w_l.attn_gate.q8_qs) {
+            if (T >= 2 && T <= 16 && w_l.attn_gate.q8_qs && !(rows_s8_min() && T >= rows_s8_min())) {   // (the matrix-engine rows: sgemv_rows below)
                 gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev],
                     w_l.attn_gate.q8_qs, w_l.attn_gate.q8_d, w.dn_z, H, SI, T);
             } else {
@@ -1768,7 +1807,7 @@ std::string Qwen35SplitModel::stage_card_rows(uint32_t dev, uint32_t T, const ui
                            T * SVH, SHD, eps);
             sgemv_rows(dev, w.dn_qkv, w_l.ssm_out, w.attn_block, SI, H, T);
         } else {
-            if (T >= 2 && T <= 16 &&
+            if (T >= 2 && T <= 16 && !(rows_s8_min() && T >= rows_s8_min()) &&
                 w_l.attn_q.q8_qs && w_l.attn_k.q8_qs && w_l.attn_v.q8_qs) {
                 quantize_q8_1(q, w.x_normed, act_q8_[dev],
                               uint32_t(uint64_t(T) * H));
@@ -1826,7 +1865,7 @@ std::string Qwen35SplitModel::stage_card_rows(uint32_t dev, uint32_t T, const ui
         tp_ar(dev, w.attn_block, uint64_t(T) * H);
         residual_add_rms_norm_fused(q, w.x, w.attn_block, w_l.post_attn_norm,
                                     w.x_normed, T, H, eps);
-        if (T >= 2 && T <= 16 && w_l.ffn_gate.q8_qs && w_l.ffn_up.q8_qs) {
+        if (T >= 2 && T <= 16 && !(rows_s8_min() && T >= rows_s8_min()) && w_l.ffn_gate.q8_qs && w_l.ffn_up.q8_qs) {
             quantize_q8_1(q, w.x_normed, act_q8_[dev],
                           uint32_t(uint64_t(T) * H));
             gemv_q8_0_soa_q8_batched_dual_sel(q, act_q8_[dev],
@@ -2440,6 +2479,27 @@ std::string Qwen35SplitModel::lane_draft(uint32_t lane, int32_t next, uint32_t p
     return {};
 }
 
+bool Qwen35SplitModel::lane_draft_rows(std::span<const uint32_t> lanes, const int32_t* next, const uint32_t* pos,
+                                       std::vector<std::vector<int32_t>>& outs) {
+    outs.assign(lanes.size(), {});
+    static const bool sampled = [] { const char* v = std::getenv("IE_QWEN35_DRAFT_SAMPLED"); return v && *v == '1'; }();
+    static const bool off = [] { const char* v = std::getenv("IE_QWEN35_DRAFT_ROWS"); return v && *v == '0'; }();
+    if (!lmtp_V_ || lmtp_V_ < 2 || sampled || off) return false;
+    const sycl::half* hl[MtpHead::kRowsMax]; int32_t tn[MtpHead::kRowsMax]; uint32_t at[MtpHead::kRowsMax], G = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (lanes[i] >= lmtp_.size()) return false;
+        const LaneMtp& m = lmtp_[lanes[i]];
+        if (!m.have_h || m.h_pos + 1 != pos[i]) continue;   // no hidden for pos - 1: this lane takes a plain step
+        if (G == MtpHead::kRowsMax) return false;
+        hl[G] = m.h_last; tn[G] = next[i]; at[G] = uint32_t(i); ++G;
+    }
+    if (G < 2) return false;
+    std::vector<std::vector<int32_t>> d;
+    if (!mtp_.draft_rows_argmax(fleet_->dev(plan_.head_dev).queue(), G, hl, tn, lmtp_V_ - 1, d)) return false;
+    for (uint32_t g = 0; g < G; ++g) outs[at[g]] = std::move(d[g]);
+    return true;
+}
+
 std::string Qwen35SplitModel::forward_stage_verify(uint32_t dev, uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0,
                                                    sycl::half* x_host) {
     if (!lmtp_V_ || lane >= lmtp_.size()) return "forward_stage_verify: no MTP rounds on the lanes (init_lane_mtp)";
@@ -2787,7 +2847,14 @@ void Qwen35SplitModel::tp_ar(uint32_t dev, sycl::half* buf, uint64_t n) {
     auto& q = fleet_->dev(dev).queue();
     const uint64_t s = tp_n_[dev]++;
     const uint32_t k = uint32_t(s & 1), peer = dev ^ 1u;
-    tp_ev_[dev][k] = q.memcpy(ws_[peer].tp_rx[k], buf, n * sizeof(sycl::half));
+    // 2026-11-29: a large sum (a prompt chunk's rows) goes through pinned host memory -- this card writes its half there,
+    // the other card reads it from its own queue once that write has landed (the header's note at tp_host). Both cards
+    // see the same n, so both take the same route. A decode step's 10 KB stays on the peer copy (12-15 us either way).
+    static const uint64_t host_min = [] { const char* e = std::getenv("IE_QWEN35_TP_HOST_MIN_KB"); return uint64_t(e ? std::max(0, std::atoi(e)) : 256) * 1024; }();
+    const bool via_host = host_min && n * sizeof(sycl::half) >= host_min && ws_[0].tp_host[k] && ws_[1].tp_host[k] &&
+                          n <= uint64_t(std::min(ws_[0].T, ws_[1].T)) * cfg_.dense.hidden;
+    tp_ev_[dev][k] = via_host ? q.memcpy(ws_[dev].tp_host[k], buf, n * sizeof(sycl::half))
+                              : q.memcpy(ws_[peer].tp_rx[k], buf, n * sizeof(sycl::half));
     tp_seq_[dev].store(s + 1, std::memory_order_release);
     while (tp_seq_[peer].load(std::memory_order_acquire) <= s) {
         if (tp_abort_.load(std::memory_order_relaxed)) throw std::runtime_error("the other card's walk stopped");
@@ -2800,6 +2867,7 @@ void Qwen35SplitModel::tp_ar(uint32_t dev, sycl::half* buf, uint64_t n) {
     // the push had landed -- its own half alone -- and every layer after it was garbage). So this card's THREAD waits
     // for the push; the add then goes into its in-order queue behind the kernels that made its own half.
     sycl::event(got).wait();
+    if (via_host) q.memcpy(ws_[dev].tp_rx[k], ws_[peer].tp_host[k], n * sizeof(sycl::half));   // (in order: before the add)
     q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { buf[i] = sycl::half(float(buf[i]) + float(rx[i])); });    trace();
 }
 

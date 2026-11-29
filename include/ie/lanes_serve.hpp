@@ -312,6 +312,13 @@ public:
     // before its next step). Unlike lookup rounds, rounds of different lanes may be in flight together, and nothing runs
     // again: the model keeps a state per row.
     virtual uint32_t draft_rows() const { return 0; }
+    // 2026-11-29: the drafts of several lanes in one call (the lanes of a landed group that want a round). outs[i] for
+    // lanes[i]: its drafts, or empty = no round for it now. false = not possible: LanesServe drafts lane by lane.
+    virtual bool draft_rows(std::span<const uint32_t> lanes, std::span<const int32_t> next, std::span<const uint32_t> pos,
+                            std::vector<std::vector<int32_t>>& outs) {
+        (void)lanes; (void)next; (void)pos; (void)outs;
+        return false;
+    }
     // true = sample_draft honours LanesSampling::filter / advance row by row; false = a guarded request takes plain steps
     virtual bool draft_guarded() const { return false; }
     virtual std::string draft(uint32_t lane, int32_t next, uint32_t pos, const LanesSampling& sp, uint64_t seed,
@@ -474,6 +481,12 @@ public:
         // are, and the reply follows them while the sampled id is the drafted one.
         bool     draft = false;
         uint32_t draft_max = 1;
+        // 2026-11-29: rounds only while the decoding lanes' positions sum to at most this (0 = no limit). A round's rows
+        // each pay their lane's attention over its whole context, the weights are paid once a step: with W the weights'
+        // time and a(ctx) a row's attention, V-row rounds beat plain rows while a < ~0.94 W / lanes. The 27B at 36K
+        // tokens a lane: four lanes in shared rounds 32.5 tok/s together against 33.8 in plain rows (at 12K: 54.7
+        // against 50.8; two lanes at 36K still gain, 41.1 against 36.1).
+        uint64_t draft_ctx_budget = 0;
     };
     LanesServe(LanesModel& m, Options o);
     ~LanesServe();
@@ -537,6 +550,8 @@ public:
         uint32_t look_streak = 0, look_blocked = 0, look_block_len = 0, look_grow = 0;
         // 2026-10-21 MTP draft rounds
         std::vector<int32_t> draft_ids;             // the round's inputs
+        std::vector<int32_t> predraft;              // 2026-11-29: drafts made for the lane in a group's rows draft
+        bool have_predraft = false;
         uint32_t draft_n = 0, draft_base = 0;       // a round of draft_n rows at draft_base is in the pipe
     };
 
@@ -571,7 +586,11 @@ private:
     void look_landed(Lane& l, uint32_t li);       // the round's callback: sample its rows, follow them, roll back or go on
     void decode_next(Lane& l, uint32_t li);       // a decode lane's next step is due (abort / park / submit)
     bool draft_try(Lane& l, uint32_t li);         // 2026-10-21: an MTP round is due: draft_ids / draft_n / draft_base are set
-    void draft_landed(Lane& l, uint32_t li);      // the round's callback: sample its rows, follow them, keep that many
+    void draft_landed(Lane& l, uint32_t li);
+    bool draft_ok(const Lane& l) const;           // the lane may run a round now (draft_try's rule, before any draft)
+    void flush_drafts();                          // the lanes a group's callback left waiting: one rows draft, then their steps
+    bool draft_collect_ = false;
+    std::vector<uint32_t> draft_wait_;      // the round's callback: sample its rows, follow them, keep that many
     // row r's sampler for a round's rows (lookup or draft) as if rows 0..r-1 were followed: the windows over hist ++ ids[1..],
     // the seeds of the (n_new + r)-th ids; `ext` holds the windows' storage
     void round_samplers(const Lane& l, const std::vector<int32_t>& ids, uint32_t R, std::vector<int32_t>& ext,

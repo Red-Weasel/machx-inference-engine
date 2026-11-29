@@ -514,6 +514,8 @@ void LanesServe::on_done_rows(std::span<const uint32_t> lanes) {
     std::lock_guard<std::mutex> lk(mu_);
     struct Kick { LanesServe* s; ~Kick() { s->fifo_kick(); } } kick{this};
     const auto t_cb = Clock::now();
+    draft_collect_ = true;   // (flush_drafts at the end: the group's lanes that go on with a round draft together)
+    struct Flush { LanesServe* s; ~Flush() { s->flush_drafts(); } } flush{this};
     std::vector<uint32_t> dec;
     dec.reserve(lanes.size());
     for (uint32_t li : lanes) {
@@ -624,6 +626,8 @@ bool LanesServe::step_landed(Lane& l, uint32_t li) {
 void LanesServe::decode_next(Lane& l, uint32_t li) {
     if (l.want_stop) { end_lane(l, "abort", /*lost=*/l.redo_n != 0); return; }   // (rows not rolled back: the lane is forgotten)
     if (pause_ || stopping_) { l.parked = true; cv_.notify_all(); return; }
+    // (2026-11-29: inside a group's callback, a lane that will run a round waits for the others: one draft for them all)
+    if (draft_collect_ && !l.redo_n && l.phase == Lane::Phase::kDecode && draft_ok(l)) { draft_wait_.push_back(li); return; }
     submit(l, li);
     cv_.notify_all();
 }
@@ -717,7 +721,7 @@ void LanesServe::round_samplers(const Lane& l, const std::vector<int32_t>& ids, 
 
 // ---- 2026-10-21: MTP draft rounds (mu held throughout) -------------------------------------------------------------------------
 
-bool LanesServe::draft_try(Lane& l, uint32_t li) {
+bool LanesServe::draft_ok(const Lane& l) const {
     // A round samples all its rows before any token commits. A guarded request drafts only where the arch samples a
     // round's rows one by one against a guard that advances between them (draft_guarded; draft_landed gives it a copy of
     // the lane's guard); elsewhere it takes plain steps. (2026-11-28: plain steps for every request with tools cost the
@@ -727,6 +731,28 @@ bool LanesServe::draft_try(Lane& l, uint32_t li) {
     if (V < 2 || decoding() > o_.draft_max) return false;
     const uint32_t room = std::min(l.max_new - l.n_new, l.cap > l.pos ? l.cap - l.pos : 0u);   // a row may give one id
     if (room < V) return false;
+    if (o_.draft_ctx_budget) {   // (the note at Options::draft_ctx_budget)
+        uint64_t sum = 0;
+        for (const Lane& x : lanes_) if (x.busy && x.phase == Lane::Phase::kDecode) sum += x.pos;
+        if (sum > o_.draft_ctx_budget) return false;
+    }
+    return true;
+}
+
+bool LanesServe::draft_try(Lane& l, uint32_t li) {
+    if (!draft_ok(l)) return false;
+    const uint32_t V = m_.draft_rows();
+    if (l.have_predraft) {   // drafted with the other lanes of its group (flush_drafts)
+        l.have_predraft = false;
+        std::vector<int32_t> d = std::move(l.predraft);
+        l.predraft.clear();
+        if (d.empty() || d.size() + 1 > V) return false;
+        l.draft_ids.assign(1, l.next);
+        l.draft_ids.insert(l.draft_ids.end(), d.begin(), d.end());
+        l.draft_n = uint32_t(d.size() + 1); l.draft_base = l.pos;
+        ++draft_rounds_; draft_drafted_ += uint32_t(d.size());
+        return true;
+    }
     std::vector<int32_t> d;
     std::string e;
     const auto rs_t0 = Clock::now();
@@ -746,6 +772,34 @@ bool LanesServe::draft_try(Lane& l, uint32_t li) {
     l.draft_n = uint32_t(d.size() + 1); l.draft_base = l.pos;
     ++draft_rounds_; draft_drafted_ += uint32_t(d.size());
     return true;
+}
+
+void LanesServe::flush_drafts() {
+    draft_collect_ = false;
+    std::vector<uint32_t> w;
+    w.swap(draft_wait_);
+    if (w.size() >= 2) {
+        std::vector<int32_t> next(w.size());
+        std::vector<uint32_t> pos(w.size());
+        for (size_t i = 0; i < w.size(); ++i) { next[i] = lanes_[w[i]].next; pos[i] = lanes_[w[i]].pos; }
+        std::vector<std::vector<int32_t>> outs;
+        const auto t0 = Clock::now();
+        bool ok = false;
+        try { ok = m_.draft_rows(w, next, pos, outs); } catch (const std::exception&) { ok = false; }
+        if (ok && outs.size() == w.size()) {
+            const double ms = ms_since(t0) / double(w.size());
+            for (size_t i = 0; i < w.size(); ++i) {
+                Lane& l = lanes_[w[i]];
+                l.predraft = std::move(outs[i]); l.have_predraft = !l.predraft.empty();
+                submit(l, w[i]);
+                l.rs_draft_ms = ms;   // (submit cleared it: this round's share of the rows draft)
+            }
+            cv_.notify_all();
+            return;
+        }
+    }
+    for (uint32_t li : w) submit(lanes_[li], li);   // one lane, or no rows draft here: each drafts for itself
+    if (!w.empty()) cv_.notify_all();
 }
 
 void LanesServe::draft_landed(Lane& l, uint32_t li) {

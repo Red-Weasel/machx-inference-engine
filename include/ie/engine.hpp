@@ -493,6 +493,9 @@ private:
     // IE_QWEN35_SPEC_DRAFT_SAMPLED=1 (off by default: measured no better than argmax drafts, engine.cpp).
     Qwen35SplitModel::SpecDraftSampling q27_draft_;
     bool q27_draft_on_ = false;
+    // 2026-11-30: the tool-call guard's token texts at one request lane (Engine::generate; the lanes keep their own)
+    std::vector<std::string> sguard_pieces_;
+    std::once_flag sguard_once_;
     // Arch-tagged backend pair (no virtual interface yet — two backends):
     // model_ is engaged when arch_ == kQwen35Moe (crown path, unchanged);
     // dense_ when arch_ == kQwen3Dense (dn_ stays uninit — reset() no-ops).

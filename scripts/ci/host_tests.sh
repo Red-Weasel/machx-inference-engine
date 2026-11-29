@@ -32,6 +32,7 @@ TESTS=(
   "idle_spin_test: src/server/idle_spin.cpp"
   "q4e_lane_ladder_test:"
   "qwen4exp_prefill_wave_test:"
+  "inkling2_json_test:"
 )
 build_one() {
   local name="${1%%:*}" extra="${1#*:}"

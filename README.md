@@ -78,6 +78,7 @@ Dream looks for the engine at `~/machx-inference-engine`; clone both repositorie
 
 **Latest**
 
+- **v0.2.53, November 29 — more requests at once on the 27B, Inkling 2 Mini reads prompts faster and guards its tool calls:** [Qwen3.8-27B Q8_0 with four and five requests at once](#new-in-v0253) runs 111.5 and 120.2 tok/s together (88.6 and 104.0), two at once 75.4 (63.0). Inkling 2 Mini reads a prompt at 889 tok/s on one card (690) at the same precision, gets a tool-call guard that honours `tool_choice`, and its main-lane card no longer idles for clients that never ask for it.
 - **v0.2.52, November 28 — the tool-call grammar is enforced on every sampled token of the Qwen request lanes, without losing the drafts:** the grammar was [not applied inside the 27B's draft rounds](#new-in-v0252); it is now, row by row, and in ordinary text the few invalid tokens are ruled out on the card instead of moving the whole logits row to the CPU. A 27B request with a tools list runs at the same 36 tok/s as one without.
 - **v0.2.51, November 28 — Qwen3.8-27B: drafts now pay on the K-quant files, and two requests share each draft round:** with `--spec`, one request on a Q6_K / Q5_K / Q4_K file runs at [50 / 50 / 58 tok/s](#new-in-v0251) (36 / 36 / 39 in v0.2.50, where the drafts gained nothing over plain decoding), and two requests at once run 52 → 63 tok/s on Q8_0 and 60 → 73 on Q6_K, with identical replies.
 - **v0.2.50, November 28 — Qwen3.8-27B: five lanes, faster pairs, and Unsloth's mixed quants at full speed with several requests:** the draft head keeps only the embedding rows it can use, so [a fifth request lane fits](#new-in-v0250) (five at once 102.5 tok/s together); two requests at once run 41 → 52 tok/s in the both-cards mode; and a file with a few IQ4 tensors (Unsloth's UD-Q5_K_XL) no longer drops to 33.6 tok/s total as soon as two requests overlap (now 63 / 102 / 104 at 2 / 4 / 8).
@@ -278,13 +279,59 @@ class ([New in v0.2.6](#new-in-v026)).
 
 ### Serving and evaluation notes
 
-- **Guarded Qwen request lanes.** Flash-Next, 35B-A3B and 27B apply the request's grammar to every sampled token. On the 27B a guarded request keeps its draft rounds: the grammar is applied row by row inside the round ([v0.2.52](#new-in-v0252)). On Flash-Next a guarded request uses ordinary decoding so the grammar advances between picks; other requests still use draft rounds. A single active request on a lane server is covered. Explicit `--parallel 1` takes a separate serial path.
+- **Guarded Qwen request lanes.** Flash-Next, 35B-A3B and 27B apply the request's grammar to every sampled token. On the 27B a guarded request keeps its draft rounds: the grammar is applied row by row inside the round ([v0.2.52](#new-in-v0252)). On Flash-Next a guarded request uses ordinary decoding so the grammar advances between picks; other requests still use draft rounds. A single active request on a lane server is covered. Explicit `--parallel 1` takes a separate serial path, guarded since [v0.2.53](#new-in-v0253).
 - **27B placement.** On two B70s, use `IE_QWEN35_TP=1` for cached conversations. For fresh long prompts the layer split reads faster. At the 222222-token Q8_0 preset, tensor parallel measured 46.2 tok/s greedy decode and 1504 tok/s cold prefill. The layer split measured 30.8 and 2467 respectively.
 - **27B evaluation.** `ie-q27-ppl` puts the output head on the serving card in both modes. Its reference identifies the evaluated token sequence and ordered vocabulary. Regenerate older references with `--ref-out` before comparing another quant with `--ref-in`. Across 511 next-token predictions on coding prompts, Q8_0 and Q6_K measured perplexity 3.2186 and 3.2246. Top-token agreement was 98.43%, with 0.00176 nats of KL over the 64 reference tokens and the remaining vocabulary grouped together.
 - **Flash-Next continuations.** `IE_Q4E_PREFILL_STATS=1` reports resident jobs, uploaded bytes and wave counts. On three cached tool returns, `IE_Q4E_PF_RETAIN_FREQ=1` cut expert upload payload from 57.18 to 53.78 GiB. Median prefill was 2.962 s by default, 2.956 s with retention and 2.984 s with the separate `IE_Q4E_PF_HITS_FIRST=1` wave split. Both experiments remain opt-in. [Measurement procedure](tools/qwen4exp_prefill_measurement.md).
 - **DeepSeek-V4.1.** `IE_DS41_MISS_WAIT_PROFILE=1` reports the remaining upload, disk-reader and CPU-worker waits per layer, plus any pending exchange or prefetch wait on one-row decode with a layer split. The diagnostic synchronizes the compute queue. Use a separate uninstrumented run for serving latency. Expert prefetch remains off by default. In a four-token run at 265000 context with host pinning capped at 96 GiB, the 95th-percentile layer waits were 16.06 ms for disk, 0.75 ms for demand uploads and 0.81 ms for CPU work (160 samples). An earlier run at the automatic 196.8 GiB cap encountered severe host paging and was stopped. These measurements do not establish an optimal pin cap.
 
 On the two-card 27B preset, Q8_0 and Q6_K each made 8/8 expected tool calls with two requests in flight. Both also honored a named tool choice on a solo sampled request. In three greedy coding tasks with reasoning off, both passed the retry decorator and failed the same reversed-range and rollback-DSU tests. Median per-request decode across those three coding answers was 32.4 tok/s for Q8_0 and 38.1 for Q6_K. (Those two figures are from before v0.2.52, when a request with tools ran without draft rounds.) With reasoning enabled at seed 19, each passed an additional tool call. On the range fix, Q8_0 exhausted its 3,072-token budget before producing code. Q6_K finished in 1,237 tokens and still failed the reversed-range check. These small samples support a speed-oriented Q6_K choice for cached conversations.
+
+<a id="new-in-v0253"></a>
+## 🆕 New in v0.2.53
+
+### Qwen3.8-27B: several requests at once, with drafts
+
+With `--spec`, requests that decode together can share one step in which each checks its own drafts. Three or more doing so used to be slower than not drafting at all, for two reasons that are both fixed:
+
+- **Row groups of six or more rows use the matrix engine.** The batched integer dot reads the weights at full bandwidth up to about four rows and is compute-bound above that (`ffn_down`: 212 µs at 4 rows, 388 at 8, 788 at 16). From six rows a group now takes the in-place 8-bit matmul the prompt chunks use (`IE_QWEN35_ROWS_S8_MIN`, default 6).
+- **The lanes' drafts are made in one pass.** Each lane's draft reads the whole draft head; they ran one after another while the cards waited. Now two to eight lanes draft together, each weight read once.
+
+Measured on 2 × Arc Pro B70, November 29, Q8_0, `IE_QWEN35_TP=1 --gpus 2 --ctx 222222 --parallel 8 --slot-ctx 60000 --spec`, greedy, tok/s of all requests together:
+
+| Requests at once | v0.2.52 | v0.2.53 |
+|---|---|---|
+| 1 | 43.9 | 43.9 |
+| 2 | 63.0 | **75.4** |
+| 3 | 72.1 | **89.4** |
+| 4 | 88.6 | **111.5** |
+| 5 | 104.0 | **120.2** |
+| 8 <sub>(five lanes, the rest queue)</sub> | not measured | 110.9 |
+
+- **On an all-Q8_0 file** up to five lanes share draft rounds (`IE_QWEN35_ROUND_LANES`). **A file with K-quant tensors keeps two**: its row kernel has no matrix-engine route, and five lanes in shared rounds measured slower there (Q6_K: 77 against 114 tok/s at five). Two at once on Q6_K: 72.7 → 82.5.
+- **These are short-prompt figures; the gain shrinks with context.** A round's rows each pay their request's attention over its whole context, while the weights are read once a step. With four 40K-token conversations already read and decoding together, shared rounds give 54.2 tok/s and plain shared steps 59.3. So lanes share rounds only while their contexts sum to at most 100,000 tokens (`IE_QWEN35_ROUND_CTX_BUDGET`); above that they decode in plain shared steps as before. One request alone at 40K: 24.6 tok/s without drafts (27.7 at a short context).
+- **Checked:** the 45-question quiz, 45 of 45 with the same token count; tool calls 4 of 4 and 2 of 2; a staggered pair in both modes. A request that shares a step is not bit-equal to the same request alone: a near-tie token can differ.
+
+### Qwen3.8-27B both-cards mode: prompts read 22–27 % faster
+
+In `IE_QWEN35_TP=1` the two cards exchange their partial sums twice a layer. For a prompt chunk that is 5 MB each way, 128 times a chunk, and the direct card-to-card copy moves it at 5.45 GB/s here (960 µs). Card → pinned host memory → the other card runs at about 27 GB/s a hop (390 µs for both hops), so a chunk's sums now take that route (`IE_QWEN35_TP_HOST_MIN_KB`, default 256; a decode step's 10 KB stays on the direct copy). A new 12.6K-token prompt: 1,574 → 1,994 tok/s; a 39.9K-token one: 1,349 → 1,641. The layer split still reads faster (2,467 at 10.7K).
+
+### Inkling 2 Mini
+
+- **Prompt reading: 690 → 889 tok/s on one card, at the same precision** (7,900 tokens, prompt chunk 256). Its dense projections were 40 % of a prompt read on a tiled fp32 kernel. A chunk's rows now go through oneDNN's fp32 matmul, the weights rewritten into a scratch per call, so no extra copy is stored. After an 8K-token prompt the last-position logits sit as close to the pure fp32 path as before (KL divergence 1.8e-8 both ways). At `--gpus 2 --ctx 256000 --parallel 6` a new 16.3K-token prompt reads at 798 tok/s on a sub-agent lane (634).
+  - **`IE_INKLING2_LINEAR_GEMM_F16=1`** runs them in fp16 on the matrix engine instead: 939 tok/s, at a KL divergence of 1.0e-3 from the fp32 path (same top-5 tokens). Off by default. `IE_INKLING2_LINEAR_GEMM=0` restores the tiled kernel.
+- **The main lane reads prompts in chunks of 512** when card 0 has the memory (it holds one lane capped at `--ctx`, so memory is left that no context can use): a new 16.3K-token prompt on the main lane reads at 859 tok/s against 798 on a sub-agent lane at `--ctx 256000 --parallel 6`, the lane still 256,000 positions.
+- **A tool-call guard.** Inkling had none: a call's JSON was unchecked and a forced `tool_choice` was ignored. A call's body is now checked character by character while it is written (`{"name": string, "args": object}`, valid JSON throughout, closed only when complete), `tool_choice` `none` / `required` / a named function is honoured, and a stop token cannot land inside a call. No speed cost (58.6–59.3 tok/s with tools against 58.1–60.6 without).
+- **The main-lane card no longer idles.** With the main lane on, card 0 took only `"ie_lane": "main"` requests. A client that never sends that left it unused: on four cards, prompt reading was capped at three streams and a fourth new prompt waited a whole read behind them. Until the first `main` request, card 0 serves any request; that request reserves it.
+
+### Also new
+
+- **Flash-Next lanes:** a request with tools keeps its draft rounds (the guard applied row by row, as on the 27B).
+- **`--parallel 1` on the Qwen family now has the tool-call guard** (Flash-Next, 27B, 35B): the serial decode loop applies the request's grammar before each sample, and a named or required `tool_choice` is honoured. Drafts stay on. Checked November 30 at `--gpus 2 --ctx 131000 --parallel 1 --spec` on Flash-Next (UD-Q4_K_XL) and the 27B layer split (Q8_0): tool calls 4 of 4, a forced or required choice gave a call in 10 of 10, `tool_choice: none` gave none. A 300-token prose reply with a tools list: 28–33 tok/s against 33–37 without on Flash-Next, 25–27 against 23–24 on the 27B (two runs each). The 35B takes the same loop and was not run. `IE_TOOL_GUARD=0` turns it off.
+- **Measured and left off:** Inkling 2 Mini's own draft head (33–49 tok/s against 59.6 plain: every extra row reads its own experts); 8-bit copies of its dense matrices for decode (`IE_INKLING2_DENSE_Q8=1`: +13 % for one conversation, KL 1.6e-3, +1.1 GiB).
+
+
+---
 
 <a id="new-in-v0252"></a>
 ## 🆕 New in v0.2.52
@@ -312,7 +359,7 @@ Checked: four tool-call prompts give 4 of 4 correct calls one at a time and 2 of
 
 ### Known in this release
 
-- **DeepSeek-V4.1 loaded right after other large models can stall.** Its pinned-RAM size is taken from the memory the system reports as available, and that figure counts the page cache. In one release check DeepSeek loaded after four other models (194 GB of the "available" memory was their files in the page cache), reported serving, and then answered no request while the host swapped. Loaded on its own (13.6 GB of page cache) the same build passed every check at 14–20 tok/s. Until the rule is fixed, `IE_DS41_PIN_CAP_GIB` set below the automatic value, or a load after the cache has drained, avoids it.
+- **DeepSeek-V4.1 stalled once in a release check, cause not found.** Loaded after four other models, it reported serving and then answered no request while the host swapped (25 GB of swap in use, 43 GiB available). An earlier version of this note blamed the page cache (the pinned-RAM size is taken from the available memory, which counted 194 GB of cached files). That was a guess and it did not hold: with 220 GB of other models' files in the page cache the same build loaded in 63 s and answered at 14–18 tok/s, and loaded on its own it passed every check. If a load stalls, `IE_DS41_PIN_CAP_GIB` below the automatic 196.8 GiB leaves the host more room.
 
 ### Also new
 

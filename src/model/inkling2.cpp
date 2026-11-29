@@ -415,6 +415,7 @@ struct Inkling2Model::Impl {
     std::vector<int32_t> bpos_host;                             // its rows' positions
 
     ~Impl() {
+        for (const uint16_t* k : q8_keys) i2_dense_q8_unregister(k);
         if (tp_thr.joinable()) { { std::lock_guard<std::mutex> lk(tp_mu); tp_quit = true; } tp_cv.notify_one(); tp_thr.join(); }
         tp_peer.reset();
         bs_free();
@@ -454,8 +455,35 @@ struct Inkling2Model::Impl {
         if (rows_keep) n = rows_keep * (n / uint64_t(shape[0]));
         auto* d = dev<uint16_t>(weight_allocs, weight_bytes, n);
         q->memcpy(d, t->data, n * 2).wait();
+        // IE_INKLING2_DENSE_Q8=1 (2026-11-29, experiment): an 8-bit twin of every dense matrix (inkling2_ops.hpp)
+        static const bool q8 = [] { const char* e = std::getenv("IE_INKLING2_DENSE_Q8"); return e && *e == '1'; }();
+        if (q8 && shape.size() == 2 && shape[1] % 32 == 0) {
+            const uint64_t N = rows_keep ? rows_keep : uint64_t(shape[0]), K = uint64_t(shape[1]), bpc = K / 32;
+            std::vector<int8_t> qs(N * K); std::vector<uint16_t> dd(N * bpc);
+            const unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> pool;
+            for (unsigned th = 0; th < nth; ++th)
+                pool.emplace_back([&, th] {
+                    for (uint64_t b = th; b < N * bpc; b += nth) {
+                        float v[32], mx = 0.f;
+                        for (int i = 0; i < 32; ++i) { uint16_t u; std::memcpy(&u, t->data + 2 * (b * 32 + i), 2); v[i] = i2_bf16_to_f32(u); mx = std::max(mx, std::fabs(v[i])); }
+                        const sycl::half dh(mx / 127.f);
+                        const float dv = float(dh), inv = dv > 0.f ? 1.f / dv : 0.f;
+                        dd[b] = sycl::bit_cast<uint16_t>(dh);
+                        for (int i = 0; i < 32; ++i) qs[b * 32 + i] = int8_t(std::max(-127, std::min(127, int(std::lrint(v[i] * inv)))));
+                    }
+                });
+            for (auto& th : pool) th.join();
+            auto* dq = dev<int8_t>(weight_allocs, weight_bytes, N * K);
+            auto* ds = dev<uint16_t>(weight_allocs, weight_bytes, N * bpc);
+            q->memcpy(dq, qs.data(), qs.size()).wait();
+            q->memcpy(ds, dd.data(), dd.size() * 2).wait();
+            i2_dense_q8_register(d, dq, ds, uint32_t(N), uint32_t(K));
+            q8_keys.push_back(d);
+        }
         return d;
     }
+    std::vector<const uint16_t*> q8_keys;
     std::vector<float> host_f32(const std::string& name, const std::vector<int64_t>& shape) {
         const SafeTensorInfo* t = st.find("model.llm." + name);
         if (!t) throw std::runtime_error("missing tensor " + name);
