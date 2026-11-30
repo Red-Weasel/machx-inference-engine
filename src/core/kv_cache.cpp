@@ -1,7 +1,9 @@
 // src/core/kv_cache.cpp
 
 #include "ie/kv_cache.hpp"
+#include "ie/snapshot_copy_fence.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include "ie/kernel_profiler.hpp"
 #include "ie/ops.hpp"   // dequantize_kv_from_int8 (int8 KV snapshot regen)
@@ -157,6 +159,7 @@ std::string KvCache::copy_prefix_from(sycl::queue& q,
         return "copy_prefix_from: use_int8 mismatch";
     if (length > src.cfg_.max_ctx) return "copy_prefix_from: length > src.max_ctx";
     if (length > cfg_.max_ctx)     return "copy_prefix_from: length > dst.max_ctx";
+    SnapshotCopyFence failure_fence(q);
 
     const uint64_t d_head = cfg_.head_dim;
     const uint64_t n_kv_h = cfg_.n_kv_heads;
@@ -177,10 +180,10 @@ std::string KvCache::copy_prefix_from(sycl::queue& q,
                 evts.push_back(q.memcpy(k_ + dst_off, src.k_ + src_off, bytes_per_kvh));
                 evts.push_back(q.memcpy(v_ + dst_off, src.v_ + src_off, bytes_per_kvh));
             }
-            lengths_[L] = length;  // host-side metadata
         }
         // Wait so caller can rely on lengths_ being authoritative when this returns.
         for (auto& e : evts) e.wait();
+        std::fill(lengths_.begin(), lengths_.end(), length);
         return {};
     }
 
@@ -221,12 +224,12 @@ std::string KvCache::copy_prefix_from(sycl::queue& q,
                 k_ + i8_dst_off, v_ + i8_dst_off,
                 length, uint32_t(d_head), {e0, e1, e2, e3}));
         }
-        lengths_[L]      = length;  // fp16 valid up to length (regenerated above)
-        int8_lengths_[L] = length;  // int8 shadow valid up to length
     }
     // Wait so caller can rely on lengths_/int8_lengths_ + regenerated fp16 being
     // authoritative when this returns (dequant events transitively cover memcpys).
     for (auto& e : evts) e.wait();
+    std::fill(lengths_.begin(), lengths_.end(), length);
+    std::fill(int8_lengths_.begin(), int8_lengths_.end(), length);
     return {};
 }
 

@@ -6,6 +6,7 @@
 #include "ie/qwen35_split.hpp"
 
 #include "ie/dequant.hpp"
+#include "ie/gemv_q8_exact_xmx.hpp"
 #include "ie/decode_prof.hpp"      // P4 B22: IE_DECODE_PROF per-token decode breakdown
 #include "ie/gemv_q8_soa_v2.hpp"   // P4 B37: the v2 int-dot GEMV selectors
 #include "ie/kernel_profiler.hpp"   // ie::ps (named-kernel submit)
@@ -23,6 +24,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <atomic>
+#include <iterator>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <cstring>
@@ -31,6 +36,40 @@
 
 namespace ie {
 namespace {
+
+// Process totals at the quantized single-product boundary, not kernel timings.
+// No device state/events. Allocate the fixed bins only for a diagnostic launch.
+enum class ProjectionLeaf { dp4a, xmx, paired };
+struct ProjectionCounts {
+    static constexpr size_t shapes = std::size(q27_xmx_shapes);
+    struct alignas(64) Card { std::atomic<uint64_t> bins[shapes+1][17][3]{}; } card[2];
+    void add(unsigned dev, unsigned k, unsigned n, unsigned t, ProjectionLeaf leaf) {
+        if (dev >= 2 || t > 16) return;
+        size_t i = 0;
+        while (i < shapes && !(q27_xmx_shapes[i].k == k && q27_xmx_shapes[i].n == n)) ++i;
+        card[dev].bins[i][t][static_cast<unsigned>(leaf)].fetch_add(1, std::memory_order_relaxed);
+    }
+    ~ProjectionCounts() {
+        std::fprintf(stderr, "[q27-projection] shutdown: submitted TP quantized single products only\n");
+        for (unsigned dev = 0; dev < 2; ++dev) {
+            uint64_t total = 0;
+            for (size_t i = 0; i <= shapes; ++i) for (unsigned t = 0; t <= 16; ++t) {
+                const auto& b = card[dev].bins[i][t];
+                const auto dp = b[0].load(std::memory_order_relaxed), paired = b[2].load(std::memory_order_relaxed);
+                const auto xm = b[1].load(std::memory_order_relaxed) + paired; // preserve historical XMX total
+                if (dp || xm) std::fprintf(stderr, "[q27-projection] card=%u shape=%s T=%u dp4a=%llu xmx=%llu paired=%llu\n",
+                    dev, i == shapes ? "other" : q27_xmx_shapes[i].name, t,
+                    static_cast<unsigned long long>(dp), static_cast<unsigned long long>(xm), static_cast<unsigned long long>(paired));
+                total += dp + xm;
+            }
+            std::fprintf(stderr, "[q27-projection] card=%u total=%llu\n", dev, static_cast<unsigned long long>(total));
+        }
+    }
+};
+const auto projection_counts = [] {
+    const char* e = std::getenv("IE_QWEN35_ROWS_PROJECTION_STATS");
+    return e && !std::strcmp(e, "1") ? std::make_unique<ProjectionCounts>() : nullptr;
+}();
 
 DecodeProf g_dp27("27B qwen35split");   // P4 B22 (off unless IE_DECODE_PROF=1)
 
@@ -349,6 +388,7 @@ void Qwen35SplitModel::free_all() {
     long_ck_.clear();
     lmtp_.clear(); lmtp_V_ = 0; lmtp_bytes_.clear();   // (2026-10-21: the lanes' MTP rounds; their head buffers are in owned_)
     vrows_partials_.clear(); vrows_table_.clear();
+    rows_partials_.clear(); rows_table_.clear(); rows_partials_floats_ = 0;
     lane_logits_ = rows_logits_ = nullptr;
     for (uint32_t d = 0; d < ws_.size(); ++d) free_ws(d);
     ws_.clear();
@@ -907,7 +947,8 @@ bool Qwen35SplitModel::attn_gemm_on() {
 // the SoA weight → fp16 scratch (grown to the largest weight, reused) → gemm_fp16.
 // Non-Q8_0 weights (Q4_K/Q6_K packed, Q5_K/F16) → the existing dense path.
 sycl::event Qwen35SplitModel::sgemv(uint32_t dev, const sycl::half* A, const SplitW& w,
-                                    sycl::half* out, uint32_t K, uint32_t N, uint32_t T, bool act_ready) {
+                                    sycl::half* out, uint32_t K, uint32_t N, uint32_t T, bool act_ready,
+                                    sycl::half* tail16_padding) {
     auto& alloc = fleet_->dev(dev);
     auto& q = alloc.queue();
     const bool verify_rows = spec_verify_gemv_ || t_lane_verify;
@@ -947,6 +988,7 @@ sycl::event Qwen35SplitModel::sgemv(uint32_t dev, const sycl::half* A, const Spl
     if (verify_rows && w.q8_qs && T >= 2 && T <= 16) {
         if (t_rounds_s8 && rows_s8_min() && T >= rows_s8_min()) { sycl::event e8; if (s8_rows(dev, A, w, out, K, N, T, e8)) return e8; }
         quantize_q8_1(q, A, act_q8_[dev], uint32_t(uint64_t(T) * K));
+        if (t_rounds_s8) return rows_q8_product(dev, w, out, K, N, T);
         return gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev], w.q8_qs, w.q8_d, out, K, N, T);
     }
     // P4 B48: a Q8_0 weight goes to the matmul in place (oneDNN weights decompression): no expand pass. The scale plane
@@ -963,24 +1005,34 @@ sycl::event Qwen35SplitModel::sgemv(uint32_t dev, const sycl::half* A, const Spl
             q8_scales_kb_major(q, w.q8_d, prefill_dt_[dev], N, K / 32u);
             g_pf27.mark(dev, q, PfProf27::kExpand);
             sycl::event e;
-            const uint32_t M = sgemv_pad_[dev & 3u] ? std::min<uint32_t>((T + kAttnGemmRowStep - 1) / kAttnGemmRowStep * kAttnGemmRowStep,
-                                                               ws_[dev].T) : T;
+            const bool padded = sgemv_pad_[dev & 3u];
+            const bool m16 = tail16_padding && padded && !verify_rows && T >= 2 && T <= 16 && ws_[dev].T >= 64;
+            const uint32_t M = m16 ? 16u : padded ? std::min<uint32_t>((T + kAttnGemmRowStep - 1) / kAttnGemmRowStep * kAttnGemmRowStep,
+                                                                         ws_[dev].T) : T;
+            // Workspace capacity alone doesn't initialize rows. In particular dn_qkv is reused
+            // with two different row strides. Clear after its last producer on this in-order queue.
+            if (m16 && M > T) q.memset(tail16_padding, 0, uint64_t(M - T) * K * sizeof(sycl::half));
             if (gemm_nt_s8_f16_onednn(q, A, w.q8_qs, prefill_dt_[dev], out, M, N, K, 32, &e)) {
+                if (m16) {
+                    static std::once_flag sent[2];   // first successful submission on each TP card
+                    std::call_once(sent[dev], [&] {
+                        std::fprintf(stderr, "[q27-tail-projection] card=%u T=%u M=16 K=%u N=%u oneDNN-jit submitted\n", dev, T, K, N);
+                    });
+                }
                 g_pf27.mark(dev, q, PfProf27::kGemm);
                 return e;
             }
-            static bool said = false;
-            if (!said) {
-                said = true;
+            static std::once_flag said;
+            std::call_once(said, [&] {
                 std::fprintf(stderr, "[qwen35split] IE_QWEN35_S8_PREFILL: no jitted oneDNN kernel (%s); the expand route\n",
-                             onednn_nt_s8_f16_impl(q, T, N, K, 32).c_str());
-            }
+                             onednn_nt_s8_f16_impl(q, M, N, K, 32).c_str());
+            });
         }
     }
     // prefill: dequant SoA → fp16 scratch, then the batched gemm via gemv_q_T(F16).
     const uint64_t need = uint64_t(K) * N;
     if (need > prefill_bt_cap_[dev]) {
-        if (prefill_bt_[dev]) alloc.free(prefill_bt_[dev]);
+        if (prefill_bt_[dev]) { q.wait(); alloc.free(prefill_bt_[dev]); }
         prefill_bt_[dev] = static_cast<sycl::half*>(alloc.malloc(need * sizeof(sycl::half)));
         prefill_bt_cap_[dev] = prefill_bt_[dev] ? need : 0;
     }
@@ -1162,10 +1214,9 @@ void Qwen35SplitModel::card_layers(uint32_t dev, uint32_t T, uint32_t start_pos,
                                 state_layer, w.dn_out, /*B=*/1, T, SVH, SHD, SHD));
             }
             // gated RMS-norm with z = attn_gate · x_normed (reuse dn_qkv as out)
-            if (verify && T >= 2 && T <= 16 && w_l.attn_gate.q8_qs) {
-                // Verify: act_q8_ still holds x_normed's quantization — the
-                // attn_qkv sgemv above quantized it and nothing since touches
-                // act_q8_ (αβ runs the F16 leaf; conv/recurrence don't quantize).
+            if (verify && T >= 2 && T <= 16 && w_l.attn_gate.q8_qs && w_l.attn_qkv.int_dot()) {
+                // This walk's int-dot QKV populated act_q8_; a dense fallback did not.
+                // Nothing since QKV quantizes an activation (αβ uses the F16 leaf).
                 // Call the batched kernel directly, skipping the re-quantize.
                 gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev],
                     w_l.attn_gate.q8_qs, w_l.attn_gate.q8_d, w.dn_z, H, SI, T);
@@ -1658,6 +1709,30 @@ std::string Qwen35SplitModel::stage_card_slots(uint32_t dev, uint32_t T,
     return stage_card_rows(dev, T, positions, kv, dn);
 }
 
+// Only grouped verification and stage_card_rows call this quantized single-product consumer.
+sycl::event Qwen35SplitModel::rows_q8_product(uint32_t dev, const SplitW& w, sycl::half* out,
+                                            uint32_t K, uint32_t N, uint32_t T) {
+    auto& q = fleet_->dev(dev).queue();
+    static const bool experiment = [] {
+        const char* x = std::getenv("IE_QWEN35_ROWS_EXACT_XMX");
+        const char* s = std::getenv("IE_QWEN35_ROWS_S8_MIN");
+        return x && !std::strcmp(x, "1") && s && !std::strcmp(s, "0");
+    }();
+    const bool xmx = experiment && tp_ && cfg_.dense.hidden == 5120 && cfg_.dense.ffn == 17408 &&
+        &w != &output_ && w.K == K && w.N == N && T >= 6 && T <= 16 && q27_xmx_shape(K, N);
+    static const bool allow_paired = [] {
+        const char* v = std::getenv("IE_QWEN35_ROWS_XMX_PAIRED");
+        return !v || !std::strcmp(v, "1"); // only consulted inside the opt-in exact-XMX arm
+    }();
+    ProjectionLeaf leaf = ProjectionLeaf::dp4a;
+    if (xmx) leaf = allow_paired && q27_xmx_paired_shape(K, N, T) ? ProjectionLeaf::paired : ProjectionLeaf::xmx;
+    auto product = leaf == ProjectionLeaf::paired ? gemv_q8_exact_xmx_paired : gemv_q8_exact_xmx;
+    auto event = xmx ? product(q, act_q8_[dev], w.q8_qs, w.q8_d, out, K, N, T)
+                     : gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev], w.q8_qs, w.q8_d, out, K, N, T);
+    if (projection_counts && tp_) projection_counts->add(dev, K, N, T, leaf);
+    return event;
+}
+
 // P4 B18: the batched int-dot route forward_slots forces through spec_verify_gemv_ (sgemv's verify branch), without the
 // model-wide flag: a lane pipe's other card may be running a prefill piece, whose T > 1 sgemv must keep the prefill route.
 sycl::event Qwen35SplitModel::sgemv_rows(uint32_t dev, const sycl::half* A, const SplitW& w, sycl::half* out, uint32_t K,
@@ -1666,7 +1741,7 @@ sycl::event Qwen35SplitModel::sgemv_rows(uint32_t dev, const sycl::half* A, cons
         auto& q = fleet_->dev(dev).queue();
         if (rows_s8_min() && T >= rows_s8_min()) { sycl::event e8; if (s8_rows(dev, A, w, out, K, N, T, e8)) return e8; }
         quantize_q8_1(q, A, act_q8_[dev], uint32_t(uint64_t(T) * K));
-        return gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev], w.q8_qs, w.q8_d, out, K, N, T);
+        return rows_q8_product(dev, w, out, K, N, T);
     }
     if (w.kq_lo && T <= 16) return kq_gemv(dev, A, w, out, K, N, T);
     return sgemv(dev, A, w, out, K, N, T);
@@ -1802,9 +1877,9 @@ std::string Qwen35SplitModel::stage_card_rows(uint32_t dev, uint32_t T, const ui
                     state_slot, w.dn_out + uint64_t(i) * Vd,
                     /*B=*/1, /*T=*/1, SVH, SHD, SHD);
             }
-            if (T >= 2 && T <= 16 && w_l.attn_gate.q8_qs && !(rows_s8_min() && T >= rows_s8_min())) {   // (the matrix-engine rows: sgemv_rows below)
-                gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev],
-                    w_l.attn_gate.q8_qs, w_l.attn_gate.q8_d, w.dn_z, H, SI, T);
+            if (T >= 2 && T <= 16 && w_l.attn_gate.q8_qs && w_l.attn_qkv.int_dot() &&
+                !(rows_s8_min() && T >= rows_s8_min())) {   // neither a dense fallback nor matrix-engine QKV prepares act_q8_
+                rows_q8_product(dev, w_l.attn_gate, w.dn_z, H, SI, T);
             } else {
                 sgemv_rows(dev, w.x_normed, w_l.attn_gate, w.dn_z, H, SI, T);
             }
@@ -1816,8 +1891,7 @@ std::string Qwen35SplitModel::stage_card_rows(uint32_t dev, uint32_t T, const ui
                 w_l.attn_q.q8_qs && w_l.attn_k.q8_qs && w_l.attn_v.q8_qs) {
                 quantize_q8_1(q, w.x_normed, act_q8_[dev],
                               uint32_t(uint64_t(T) * H));
-                gemv_q8_0_soa_q8_batched_sel(q, act_q8_[dev],
-                    w_l.attn_q.q8_qs, w_l.attn_q.q8_d, w.qg, H, N_qg, T);
+                rows_q8_product(dev, w_l.attn_q, w.qg, H, N_qg, T);
                 split_q_gate_per_head(q, w.qg, w.q, w.gate, T, dc.n_q_heads, HD);
                 gemv_q8_0_soa_q8_batched_dual_sel(q, act_q8_[dev],
                     w_l.attn_k.q8_qs, w_l.attn_k.q8_d, w.k,
@@ -2533,6 +2607,24 @@ std::string Qwen35SplitModel::init_lane_mtp(uint32_t V) {
     return {};
 }
 
+// Expected tokens = the unconditional input + cumulative draft-prefix reach probabilities.
+// Lane cost proxy (ms/round): fixed cost + ms per total verify row, not measured on the hot path.
+uint32_t Qwen35SplitModel::RoundPolicy::rows(uint32_t max_rows) const {
+    uint32_t chosen = 2;
+    double best = 0, tokens = 1, reach = 1;
+    for (uint32_t r = 2; r <= max_rows; ++r) {
+        reach *= double(acc[r - 2]); tokens += reach;
+        const double rate = tokens / (32.0 + 4.2 * double(r));
+        if (rate > best) { best = rate; chosen = r; }
+    }
+    return chosen;
+}
+
+void Qwen35SplitModel::RoundPolicy::observe(uint32_t draft_index, bool matched) {
+    float& p = acc[draft_index];
+    p = 0.92f * p + 0.08f * (matched ? 1.f : 0.f);
+}
+
 std::string Qwen35SplitModel::lane_draft(uint32_t lane, int32_t next, uint32_t pos, const SpecDraftSampling& ds,
                                          std::vector<int32_t>& out) {
     out.clear();
@@ -2561,14 +2653,7 @@ std::string Qwen35SplitModel::lane_draft(uint32_t lane, int32_t next, uint32_t p
         if (long_ok) { Vmax = lmtp_V_; long_busy_ = lane + 1; }   // (released below when the round is short after all)
     }
     uint32_t R = Vmax;
-    if (adapt && lmtp_alone_ && Vmax > 2) {
-        double best = 0, tokens = 1, reach = 1;
-        for (uint32_t r = 2; r <= Vmax; ++r) {
-            reach *= double(m.acc[r - 2]); tokens += reach;
-            const double rate = tokens / (32.0 + 4.2 * double(r));
-            if (rate > best) { best = rate; R = r; }
-        }
-    }
+    if (adapt && lmtp_alone_ && Vmax > 2) R = m.policy.rows(Vmax);
     const uint32_t Kd = R - 1;
     if (long_ok && R <= lane_group_rows()) long_round_done(lane);
     if (ds.temperature > 0.f && sampled)
@@ -2689,12 +2774,22 @@ void Qwen35SplitModel::card_layers_rounds(uint32_t dev, uint32_t G, const uint32
     FaDecodeRowsPlan plan[kMaxRows];
     bool planned[kMaxRows] = {};
     float* vpart = dev < rows_partials_.size() ? rows_partials_[dev] : nullptr;
+    static const bool group_opt = [] {
+        const char* e = std::getenv("IE_Q27_TP_GROUP_ATTN");
+        return e && !std::strcmp(e, "1");
+    }();
+    bool packed = group_opt && tp_ && G >= 2 && R <= kFaDecodeRowsMax && dc.n_q_heads == 12 && nkv == 2 && HD == 256;
+    FaDecodeRow all[kMaxRows];
+    uint32_t ends[kMaxRows];
     for (uint32_t g = 0; g < G; ++g) {
         if (!(vpart && spec_rows_on() && T[g] >= 2 && T[g] <= kFaDecodeRowsMax && kv[g]->ready() && w.attn_partials &&
-              dev < round_tables_.size() && g < round_tables_[dev].size() && round_tables_[dev][g])) continue;
+              dev < round_tables_.size() && g < round_tables_[dev].size() && round_tables_[dev][g])) { packed = false; continue; }
+        planned[g] = true;
+        packed = packed && kv[g]->config().n_layers_full == kv[0]->config().n_layers_full && !kv[g]->is_int8() && kv[g]->config().n_kv_heads == nkv && kv[g]->config().head_dim == HD;
         const uint32_t max_ctx = kv[g]->config().max_ctx;
-        FaDecodeRow rows[kFaDecodeRowsMax];
+        FaDecodeRow* rows = all + off[g];
         for (uint32_t i = 0; i < T[g]; ++i) {
+            ends[off[g] + i] = pos0[g] + T[g];
             rows[i].k_base = kv[g]->k_ptr();
             rows[i].v_base = kv[g]->v_ptr();
             rows[i].layer_stride = uint64_t(nkv) * max_ctx * HD;
@@ -2702,8 +2797,13 @@ void Qwen35SplitModel::card_layers_rounds(uint32_t dev, uint32_t G, const uint32
             rows[i].max_ctx = max_ctx;
             rows[i].kind = q35::xmx_decode(pos0[g] + i, max_ctx) ? FaDecodeKind::kXmx : dec_vec ? FaDecodeKind::kVec : FaDecodeKind::kAuto;
         }
-        planned[g] = fa2_decode_rows_plan(q, rows, T[g], dc.n_q_heads, dc.n_kv_heads, HD, rows_partials_floats_,
-                                          round_tables_[dev][g], plan[g]);
+    }
+    // Reuse table zero: either the packed plan or the per-lane plans survive for this walk, never both.
+    if (packed) packed = fa2_decode_rows_plan(q, all, R, dc.n_q_heads, nkv, HD, rows_partials_floats_,
+                                              round_tables_[dev][0], plan[0], ends, kv[0]->config().n_layers_full);
+    if (!packed) for (uint32_t g = 0; g < G; ++g) {
+        if (planned[g]) planned[g] = fa2_decode_rows_plan(q, all + off[g], T[g], dc.n_q_heads, nkv, HD, rows_partials_floats_,
+                                                          round_tables_[dev][g], plan[g]);
     }
 
     for (uint32_t L = 0; L < n_layers; ++L) {
@@ -2780,7 +2880,10 @@ void Qwen35SplitModel::card_layers_rounds(uint32_t dev, uint32_t G, const uint32
             rope_partial(q, w.q, w.positions, w.q, R, dc.n_q_heads, HD, rope_n, dc.rope_theta);
             rope_partial(q, w.k, w.positions, w.k, R, dc.n_kv_heads, HD, rope_n, dc.rope_theta);
             const uint32_t li = kv_local_[L];
-            for (uint32_t g = 0; g < G; ++g) {
+            if (packed) {
+                full_attention_fa2_decode_rows(q, plan[0], w.q, w.k, w.v, w.attn_out, vpart, li);
+                for (uint32_t g = 0; g < G; ++g) kv[g]->set_length(li, pos0[g] + T[g]);
+            } else for (uint32_t g = 0; g < G; ++g) {
                 KvCache& kvc = *kv[g];
                 const uint32_t max_ctx = kvc.config().max_ctx, Tg = T[g], sp = pos0[g];
                 const uint64_t per_layer_kv = uint64_t(nkv) * max_ctx * HD;
@@ -2870,12 +2973,13 @@ std::string Qwen35SplitModel::forward_stage_verify_rows(uint32_t dev, std::span<
     const uint32_t H = cfg_.dense.hidden, V = cfg_.dense.vocab;
     if (auto m = embed_rows(ids, R); !m.empty()) return m;
     if (tp_) tp_bcast_x(R);
+    // This is per lane, not per card. Publish once before the TP workers read it.
+    for (uint32_t g = 0; g < G; ++g) lmtp_[lanes[g]].long_round = T[g] > lane_group_rows();
     const std::function<std::string(uint32_t)> walk = [&](uint32_t d) -> std::string {
         KvCache* kv[kMaxRows]; DeltaNetState* dn[kMaxRows]; Qwen35SpecCheckpoint* ck[kMaxRows];
         for (uint32_t g = 0; g < G; ++g) {
             LaneMtp& m = lmtp_[lanes[g]];
             kv[g] = &lane_kv(lanes[g], d); dn[g] = &lane_dn(lanes[g], d);
-            m.long_round = T[g] > lane_group_rows();
             ck[g] = dn[g]->ready() ? (m.long_round ? &long_ck_[d] : &m.ck[d]) : nullptr;
             for (uint32_t l = 0; l < uint32_t(m.kvsnap[d].size()); ++l) m.kvsnap[d][l] = kv[g]->length(l);
         }
@@ -2931,7 +3035,7 @@ std::string Qwen35SplitModel::lane_round_keep(uint32_t lane, uint32_t kept) {
     // 2026-11-29: the kept positions' context rows for the draft head (all but the last: the next burst's step 0 makes it).
     // Row r is position base + r; the token after it is the round's input r + 1 (a followed draft).
     for (uint32_t j = 1; j < m.rows && j <= kept && j <= 16; ++j)   // draft j was checked (the drafts before it right): right?
-        m.acc[j - 1] = 0.92f * m.acc[j - 1] + 0.08f * (kept > j ? 1.f : 0.f);
+        m.policy.observe(j - 1, kept > j);
     if (m.win.kc && kept > 1 && m.round_tok.size() >= kept)
         mtp_.ingest_rows(fleet_->dev(plan_.head_dev).queue(), m.win, m.d_hid, m.round_tok.data() + 1, kept - 1, int64_t(m.base));
     fleet_->dev(plan_.head_dev).queue().memcpy(m.h_last, m.d_hid + uint64_t(kept - 1) * H, uint64_t(H) * sizeof(sycl::half));
@@ -3091,6 +3195,47 @@ void Qwen35SplitModel::stage_card_prefill(uint32_t dev, uint32_t T, uint32_t sta
     const uint64_t per_layer_kv =
         uint64_t(n_kv) * (kv_at(dev).ready() ? kv_at(dev).config().max_ctx : 0u) * HD;
 
+    static const bool no_tile = std::getenv("IE_QWEN35_NO_FA2_TILE") != nullptr;
+    static const uint32_t tile_minctx = []() -> uint32_t {
+        const char* e = std::getenv("IE_QWEN35_FA2_TILE_MINCTX");
+        if (!e) return 6144u;
+        int v = std::atoi(e); return v > 0 ? uint32_t(v) : 6144u;
+    }();
+
+    // Opt-in: XMX rounds P to half and combines split-K partials in a different order
+    // than tilew. A small logit difference can change a near-tied greedy choice.
+    static const bool tiny_xmx = [] {
+        const char* e = std::getenv("IE_Q27_TP_TAIL_XMX");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    FaDecodeRowsPlan tail_plan;
+    bool tail = false;
+    auto& cache = kv_at(dev);
+    const uint64_t end = uint64_t(start_pos) + T;
+    if (tiny_xmx && tp_ && !no_tile && dc.n_q_heads == 12 && n_kv == 2 && HD == 256 &&
+        T >= 2 && T <= kMaxRows && T <= kFaDecodeRowsMax && start_pos >= 8192 && end >= tile_minctx &&
+        cache.ready() && !cache.is_int8() && end + 15 <= cache.config().max_ctx &&
+        q35::xmx_decode(start_pos, cache.config().max_ctx) &&
+        dev < rows_partials_.size() && dev < rows_table_.size() && rows_partials_[dev] && rows_table_[dev]) {
+        // One plan/upload per piece, using only the serving lanes' existing per-card workspace.
+        FaDecodeRow rows[kFaDecodeRowsMax];
+        for (uint32_t i = 0; i < T; ++i)
+            rows[i] = {cache.k_ptr(), cache.v_ptr(), per_layer_kv, start_pos + i, cache.config().max_ctx, FaDecodeKind::kXmx};
+        tail = fa2_decode_rows_plan(q, rows, T, dc.n_q_heads, n_kv, HD, rows_partials_floats_, rows_table_[dev], tail_plan)
+            && tail_plan.desc[1].n == T;
+    }
+
+    static const bool enable_m16 = [] {
+        const char* e = std::getenv("IE_Q27_TP_TAIL_M16");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    const bool small = enable_m16 && tp_ && dev < 2 && dc.n_q_heads == 12 && n_kv == 2 && HD == 256 &&
+                       start_pos > 0 && cache.ready() && !cache.is_int8() && T >= 2 && T <= 16 && w.T >= 64;
+    // Only these layer projections have full workspace input AND output rows. Never pass this
+    // permission to a head, rows/verify walk, or another card. No new activation allocation.
+    auto project = [&](sycl::half* input, const SplitW& weight, sycl::half* output, uint32_t K, uint32_t N) {
+        return sgemv(dev, input, weight, output, K, N, T, false, small ? input + uint64_t(T) * K : nullptr);
+    };
     g_pf27.start(dev, q);
     sgemv_pad_[dev & 3u] = true;    // (this card's walk only: the header's note)
     for (uint32_t L = 0; L < n_layers; ++L) {
@@ -3107,7 +3252,7 @@ void Qwen35SplitModel::stage_card_prefill(uint32_t dev, uint32_t T, uint32_t sta
             const uint32_t kw  = SKH * SHD;
             const uint32_t rep = SVH / SKH;
             const float qscale = 1.0f / sycl::sqrt(float(SHD));
-            sgemv(dev, w.x_normed, w_l.attn_qkv, w.dn_qkv, H, conv_ch, T);
+            project(w.x_normed, w_l.attn_qkv, w.dn_qkv, H, conv_ch);
             sycl::half* conv_state = dn_at(dev).conv_state_ptr() +
                 uint64_t(dn_local_[L]) * dn_at(dev).conv_elems_per_layer();
             depthwise_conv1d_causal(q, w.dn_qkv, w_l.ssm_conv1d_fp16, conv_state,
@@ -3133,16 +3278,16 @@ void Qwen35SplitModel::stage_card_prefill(uint32_t dev, uint32_t T, uint32_t sta
             deltanet_recurrence(q, w.dn_qrep, w.dn_krep, w.dn_vpre, w.dn_g, w.dn_beta,
                                 state_layer, w.dn_out, /*B=*/1, T, SVH, SHD, SHD);
             g_pf27.mark(dev, q, PfProf27::kDnScan);
-            sgemv(dev, w.x_normed, w_l.attn_gate, w.dn_z, H, SI, T);
+            project(w.x_normed, w_l.attn_gate, w.dn_z, H, SI);
             gated_rms_norm(q, w.dn_out, w.dn_z, w_l.ssm_norm_fp16, w.dn_qkv,
                            T * SVH, SHD, eps);
             g_pf27.mark(dev, q, PfProf27::kDnMisc);
-            sgemv(dev, w.dn_qkv, w_l.ssm_out, w.attn_block, SI, H, T);
+            project(w.dn_qkv, w_l.ssm_out, w.attn_block, SI, H);
         } else {
-            sgemv(dev, w.x_normed, w_l.attn_q, w.qg, H, N_qg, T);
+            project(w.x_normed, w_l.attn_q, w.qg, H, N_qg);
             split_q_gate_per_head(q, w.qg, w.q, w.gate, T, dc.n_q_heads, HD);
-            sgemv(dev, w.x_normed, w_l.attn_k, w.k, H, N_kv, T);
-            sgemv(dev, w.x_normed, w_l.attn_v, w.v, H, N_kv, T);
+            project(w.x_normed, w_l.attn_k, w.k, H, N_kv);
+            project(w.x_normed, w_l.attn_v, w.v, H, N_kv);
             rms_norm_f32w(q, w.q, w_l.attn_q_norm, w.q, T * dc.n_q_heads,  HD, eps);
             rms_norm_f32w(q, w.k, w_l.attn_k_norm, w.k, T * dc.n_kv_heads, HD, eps);
             if (mrope) {   // P4 B45 vision: the 3-stream M-RoPE (== rope_partial when the streams are equal)
@@ -3159,15 +3304,16 @@ void Qwen35SplitModel::stage_card_prefill(uint32_t dev, uint32_t T, uint32_t sta
             sycl::half* vc = kvc.v_ptr() + per_layer_kv * li;
             const uint32_t max_ctx = kvc.config().max_ctx;
             // prefill leaves only (same gates as forward): tile at ctx≥minctx.
-            static const bool no_tile = std::getenv("IE_QWEN35_NO_FA2_TILE") != nullptr;
-            static const uint32_t tile_minctx = []() -> uint32_t {
-                const char* e = std::getenv("IE_QWEN35_FA2_TILE_MINCTX");
-                if (!e) return 6144u;
-                int v = std::atoi(e); return v > 0 ? uint32_t(v) : 6144u;
-            }();
             if (w.ag.s && T >= kAttnGemmMinT) {   // P4 B48
                 full_attention_prefill_gemm(q, w.q, w.k, w.v, kc, vc, w.attn_out, T, start_pos,
                                             dc.n_q_heads, dc.n_kv_heads, HD, max_ctx, w.ag);
+            } else if (tail && kvc.length(li) == start_pos) {
+                // Append all post-RoPE keys and raw values before reading the common prefix.
+                // group_end protects the other fresh rows from the XMX append's padding;
+                // each query still masks at start_pos+i. Queue is in order.
+                kvc.append(q, li, start_pos, T, w.k, w.v);
+                full_attention_fa2_decode_rows_shared(q, tail_plan, w.q, w.k, w.v, w.attn_out,
+                                                      rows_partials_[dev], li, start_pos + T);
             } else if (!no_tile && HD == 256 && (start_pos + T) >= tile_minctx) {
                 full_attention_fa2_prefill_tile_gemma(
                     q, w.q, w.k, w.v, kc, vc, w.attn_out, T, start_pos,
@@ -3181,17 +3327,17 @@ void Qwen35SplitModel::stage_card_prefill(uint32_t dev, uint32_t T, uint32_t sta
             g_pf27.mark(dev, q, PfProf27::kAttn);
             sigmoid_gate(q, w.attn_out, w.gate, w.attn_out, uint64_t(T) * N_q);
             g_pf27.mark(dev, q, PfProf27::kElem);
-            sgemv(dev, w.attn_out, w_l.attn_output, w.attn_block, N_q, H, T);
+            project(w.attn_out, w_l.attn_output, w.attn_block, N_q, H);
         }
         tp_ar(dev, w.attn_block, uint64_t(T) * H);
         residual_add_rms_norm_fused(q, w.x, w.attn_block, w_l.post_attn_norm,
                                     w.x_normed, T, H, eps);
         g_pf27.mark(dev, q, PfProf27::kElem);
-        sgemv(dev, w.x_normed, w_l.ffn_gate, w.ffn_gate, H, F, T);
-        sgemv(dev, w.x_normed, w_l.ffn_up,   w.ffn_up,   H, F, T);
+        project(w.x_normed, w_l.ffn_gate, w.ffn_gate, H, F);
+        project(w.x_normed, w_l.ffn_up,   w.ffn_up,   H, F);
         swiglu(q, w.ffn_gate, w.ffn_up, w.ffn_h, uint64_t(T) * F);
         g_pf27.mark(dev, q, PfProf27::kElem);
-        sgemv(dev, w.ffn_h, w_l.ffn_down, w.attn_block, F, H, T);
+        project(w.ffn_h, w_l.ffn_down, w.attn_block, F, H);
         tp_ar(dev, w.attn_block, uint64_t(T) * H);
         residual_add(q, w.x, w.attn_block, w.x, uint64_t(T) * H);
         g_pf27.mark(dev, q, PfProf27::kElem);
@@ -3350,23 +3496,27 @@ uint32_t q27_lookup_min() {
 }
 }  // namespace
 
-std::string Qwen35SplitModel::spec_step_init(uint32_t K) {
+std::string Qwen35SplitModel::spec_step_init(uint32_t K, bool implicit_k) {
     if (!mtp_.loaded) return "spec_step: MTP head not loaded";
-    const uint32_t V = std::min<uint32_t>(16u, std::max<uint32_t>(2u, K));
+    static const bool opt_in = [] { const char* v = std::getenv("IE_QWEN35_SERIAL_ROUND_ADAPT"); return v && std::strcmp(v, "1") == 0; }();
+    const bool adaptive = implicit_k && opt_in;
+    const uint32_t fixed_rows = std::clamp(K, 2u, 16u);
+    const uint32_t V = adaptive ? SpecStep::kAdaptiveMax : fixed_rows; // MTP checkpoint ceiling, not the lookup probe width
     SpecStep& s = ss_;
-    if (s.V == V) return {};
+    if (s.V == V && s.adaptive == adaptive) return {};
     if (s.V != 0) return "spec_step: already initialised for another K";
     const uint32_t H = cfg_.dense.hidden, vocab = cfg_.dense.vocab, hd = plan_.head_dev;
     // P4 B52: room for a lookup round (IE_QWEN35_LOOKUP_ROWS, 3..16; the batched verify kernels take up to 16 rows)
     static const uint32_t look_rows = [] { const char* e = std::getenv("IE_QWEN35_LOOKUP_ROWS"); const int n = e ? std::atoi(e) : int(kLookRows);
                                            return uint32_t(std::min(16, std::max(3, n))); }();
-    const uint32_t cap = q27_lookup_on() ? std::max<uint32_t>(V, look_rows) : V;
+    const uint32_t cap = q27_lookup_on() ? std::max(fixed_rows, look_rows) : fixed_rows;
+    const uint32_t ckpt_rows = std::max(V, cap);
     auto& ha = fleet_->dev(hd);
     s.ckpts.clear();
     s.ckpts.resize(n_dev_);
     for (uint32_t dev = 0; dev < n_dev_; ++dev)
         if (dn_[dev].ready())
-            if (auto e = s.ckpts[dev].init(fleet_->dev(dev), dn_[dev], cap); !e.empty())
+            if (auto e = s.ckpts[dev].init(fleet_->dev(dev), dn_[dev], ckpt_rows); !e.empty())
                 return "spec_step ckpt dev " + std::to_string(dev) + ": " + e;
     s.kvsnap.assign(n_dev_, {});
     for (uint32_t dev = 0; dev < n_dev_; ++dev)
@@ -3377,7 +3527,7 @@ std::string Qwen35SplitModel::spec_step_init(uint32_t K) {
     static const uint32_t fast_env = [] { const char* e = std::getenv("IE_QWEN35_LOOKUP_FAST"); const int n = e ? std::atoi(e) : 128;
                                           return uint32_t(std::min(256, std::max(0, n))); }();
     s.fast_rows = (q27_lookup_on() && fast_env > cap) ? fast_env : 0;
-    const uint32_t rows_max = std::max(cap, s.fast_rows);
+    const uint32_t rows_max = std::max(ckpt_rows, s.fast_rows);
     if (s.fast_rows) {
         s.snap_state.assign(n_dev_, nullptr); s.snap_conv.assign(n_dev_, nullptr);
         for (uint32_t dev = 0; dev < n_dev_; ++dev) {
@@ -3396,8 +3546,11 @@ std::string Qwen35SplitModel::spec_step_init(uint32_t K) {
     for (void* p : {static_cast<void*>(s.d_hid), static_cast<void*>(s.d_all), static_cast<void*>(s.h_last)})
         if (p) owned_[hd].push_back(p);
     if (!s.d_hid || !s.d_all || !s.h_last) return "spec_step scratch alloc failed";
+    mtp_.win_alloc(s.win);   // optional, as for lanes: null storage selects the burst-private cache
     s.vin.assign(rows_max, 0);
     s.cap = cap;
+    s.drafted.reserve(rows_max - 1);
+    s.adaptive = adaptive;
     s.V = V;
     return {};
 }
@@ -3422,6 +3575,21 @@ void Qwen35SplitModel::spec_step_reset() {
     if (prof && ss_.fast_rounds)
         std::fprintf(stderr, "[qwen35split SPEC-STEP] fast lookup rounds=%llu, re-run after a miss=%llu\n",
                      (unsigned long long)ss_.fast_rounds, (unsigned long long)ss_.fast_redo);
+    if (prof && ss_.rounds)
+        std::fprintf(stderr, "[qwen35split SPEC-STEP] MTP draft ids=%llu window cap=%u retained=%u\n",
+                     (unsigned long long)ss_.mtp_ids, ss_.win.kc ? mtp_.win_cap : 0u, ss_.win.n);
+    if (ss_.adaptive) {
+        if (prof && ss_.rounds) {
+            std::fprintf(stderr, "[qwen35split SPEC-STEP] adaptive normal rounds by total verify rows:");
+            for (uint32_t r = 2; r <= ss_.V; ++r)
+                std::fprintf(stderr, " %u=%llu", r, (unsigned long long)ss_.width_rounds[r]);
+            std::fprintf(stderr, "\n");
+        }
+        for (auto& n : ss_.width_rounds) n = 0;
+    }
+    ss_.policy = RoundPolicy{}; // a new generation or restored state starts with the lane priors
+    ss_.mtp_ids = 0;
+    ss_.win.n = 0; ss_.win.last = -2;
     ss_.look_rounds = ss_.look_rows = ss_.look_hits = ss_.fast_rounds = ss_.fast_redo = 0;
     ss_.have_h = false;
     ss_.n_rows = ss_.next = 0;
@@ -3432,6 +3600,17 @@ void Qwen35SplitModel::spec_step_reset() {
 
 std::string Qwen35SplitModel::spec_step_flush() {
     SpecStep& s = ss_;
+    if (!s.n_rows) return {};
+    auto save_prefix = [&] {
+        // Row base+i is (verified hidden[i], consumed input[i+1]). The input at base
+        // already supplied the preceding context row. Never promote recursive draft KV.
+        auto& qh = fleet_->dev(plan_.head_dev).queue();
+        if (s.win.kc && s.next > 1)
+            mtp_.ingest_rows(qh, s.win, s.d_hid, s.vin.data() + 1, s.next - 1, int64_t(s.base));
+        const uint32_t H = cfg_.dense.hidden;
+        qh.memcpy(s.h_last, s.d_hid + uint64_t(s.next - 1) * H, uint64_t(H) * sizeof(sycl::half)).wait();
+        s.have_h = true; s.h_pos = s.base + s.next - 1;
+    };
     if (s.next < s.n_rows && s.look_round) {   // a lookup round that was not followed to its end
         s.look_streak = 0;
         if (s.next < 3) s.look_block = kLookBlock;
@@ -3449,16 +3628,11 @@ std::string Qwen35SplitModel::spec_step_flush() {
             }
             for (uint32_t l = 0; l < uint32_t(s.kvsnap[dev].size()); ++l) kv_[dev].set_length(l, s.kvsnap[dev][l]);
         }
-        const uint32_t H = cfg_.dense.hidden;
-        // the hidden of the last followed row is the first run's (the same inputs): keep it before d_hid is reused
-        fleet_->dev(plan_.head_dev).queue().memcpy(s.h_last, s.d_hid + uint64_t(accepted - 1) * H,
-                                                   uint64_t(H) * sizeof(sycl::half)).wait();
+        save_prefix();   // use the original verified hidden rows before replay
         if (auto e = forward(s.vin.data(), accepted, s.base, /*reset_kv=*/false, s.scratch_logits.data(), nullptr, nullptr, nullptr);
             !e.empty()) return "spec_step fast re-run: " + e;
-        s.have_h = true; s.h_pos = s.base + accepted - 1;
         ++s.fast_redo;
-    } else
-    if (s.next < s.n_rows) {   // rows [next, n_rows) were not followed: the state goes back to base + next
+    } else if (s.next < s.n_rows) {   // rows [next, n_rows) were not followed: the state goes back to base + next
         const uint32_t accepted = s.next;
         for (uint32_t dev = 0; dev < n_dev_; ++dev) {
             if (dn_[dev].ready())
@@ -3467,11 +3641,9 @@ std::string Qwen35SplitModel::spec_step_flush() {
             for (uint32_t l = 0; l < uint32_t(s.kvsnap[dev].size()); ++l)
                 kv_[dev].set_length(l, s.kvsnap[dev][l] + accepted);
         }
-        const uint32_t H = cfg_.dense.hidden;
-        fleet_->dev(plan_.head_dev).queue().memcpy(s.h_last, s.d_hid + uint64_t(accepted - 1) * H,
-                                                   uint64_t(H) * sizeof(sycl::half)).wait();
-        s.have_h = true;
-        s.h_pos = s.base + accepted - 1;
+        save_prefix();
+    } else {
+        save_prefix();   // fully consumed; the verifier needs no rollback
     }
     s.n_rows = s.next = 0;
     return {};
@@ -3488,15 +3660,17 @@ std::string Qwen35SplitModel::spec_step(int32_t token, uint32_t pos, sycl::half*
     const uint64_t row_bytes = uint64_t(vocab) * sizeof(sycl::half);
 
     // A verified row for exactly this position and input token: its logits are already there.
-    if (s.next < s.n_rows && pos == s.base + s.next && token == s.vin[s.next]) {
+    const bool checked = s.next < s.n_rows && pos == s.base + s.next;
+    const bool matched = checked && token == s.vin[s.next];
+    // One observation exactly when the caller supplies the actual next input. A flush, end or reset is not a rejection.
+    if (checked && s.adaptive && !s.look_round) s.policy.observe(s.next - 1, matched);
+    if (matched) {
         fleet_->dev(plan_.head_dev).d2h(logits_host, s.d_all + uint64_t(s.next) * vocab, row_bytes);
         ++s.next; ++s.hits; ++s.win_tok;
         if (s.look_round) ++s.look_hits;
         if (s.next == s.n_rows) {   // the round is used up: the state is at pos + 1, as after a plain step
             if (s.look_round) ++s.look_streak;
-            qh.memcpy(s.h_last, s.d_hid + uint64_t(s.n_rows - 1) * H, uint64_t(H) * sizeof(sycl::half)).wait();
-            s.have_h = true; s.h_pos = pos;
-            s.n_rows = s.next = 0;
+            return spec_step_flush();
         }
         return {};
     }
@@ -3523,12 +3697,25 @@ std::string Qwen35SplitModel::spec_step(int32_t token, uint32_t pos, sycl::half*
         if (look.size() < 2) look = s.idx.draft((s.look_streak ? look_big : s.cap) - 1, q27_lookup_min());
         if (look.size() < 2) look.clear();
     }
-    if (look.empty() && (!s.have_h || s.h_pos + 1 != pos || pos + s.V > max_pos || s.cooldown > 0)) {
+    // An MTP draft records (h_last, token) itself. Plain and lookup steps don't.
+    const bool adjacent = s.have_h && int64_t(s.h_pos) + 1 == pos;
+    if (!adjacent) { s.win.n = 0; s.win.last = -2; }
+    auto save_input = [&] {
+        if (s.win.kc && adjacent)
+            mtp_.ingest_rows(qh, s.win, s.h_last, &token, 1, int64_t(s.h_pos));
+    };
+    uint32_t Vr = s.V;
+    if (look.empty() && s.adaptive && adjacent && !s.cooldown) {
+        const uint32_t room = pos < max_pos ? max_pos - pos : 0u;
+        if (room >= 2) Vr = s.policy.rows(std::min(room, s.V));
+    }
+    if (look.empty() && (!adjacent || pos >= max_pos || Vr > max_pos - pos || s.cooldown > 0)) {
         if (s.cooldown > 0) --s.cooldown;
         // No hidden for position pos - 1 (the first step after a prefill or a restore), or no room for a round: one
         // plain step, which exports its hidden.
         if (auto e = forward(&token, 1, pos, /*reset_kv=*/pos == 0, logits_host, nullptr, s.d_hid, nullptr); !e.empty())
             return e;
+        save_input();
         qh.memcpy(s.h_last, s.d_hid, uint64_t(H) * sizeof(sycl::half)).wait();
         s.have_h = true; s.h_pos = pos;
         ++s.plain;
@@ -3536,7 +3723,6 @@ std::string Qwen35SplitModel::spec_step(int32_t token, uint32_t pos, sycl::half*
     }
 
     // Draft V - 1 tokens from (h_last, token); verify [token, drafts] in one forward (checkpoint mode).
-    uint32_t Vr = s.V;   // rows of this round
     if (!look.empty()) {
         Vr = 1 + uint32_t(look.size());
         s.drafted = look;
@@ -3545,19 +3731,22 @@ std::string Qwen35SplitModel::spec_step(int32_t token, uint32_t pos, sycl::half*
         s.drafted.clear();
         // 2026-11-21: the top token at every temperature (one-hot verify; see lane_draft), IE_QWEN35_DRAFT_SAMPLED=1 = sampled
         static const bool sampled = [] { const char* v = std::getenv("IE_QWEN35_DRAFT_SAMPLED"); return v && *v == '1'; }();
+        const uint32_t Kd = Vr - 1;
+        MtpHead::Win* w = s.win.kc ? &s.win : nullptr;
         if (ds && ds->temperature > 0.f && sampled)
-            mtp_.draft_device_sampled(qh, s.h_last, token, /*p_base=*/0, s.V, s.drafted,
-                                      ds->temperature, ds->top_k, ds->top_p, ds->min_p, ds->seed);
+            mtp_.draft_device_sampled(qh, s.h_last, token, /*p_base=*/0, Kd, s.drafted,
+                                      ds->temperature, ds->top_k, ds->top_p, ds->min_p, ds->seed, w, int64_t(s.h_pos));
         else
-            mtp_.draft_device_argmax(qh, s.h_last, token, /*p_base=*/0, s.V, s.drafted);
-        if (s.drafted.size() + 1 < s.V) return "spec_step: draft too short";
+            mtp_.draft_device_argmax(qh, s.h_last, token, /*p_base=*/0, Kd, s.drafted, w, int64_t(s.h_pos));
+        if (s.drafted.size() != Kd) return "spec_step: unexpected draft count";
+        s.mtp_ids += s.drafted.size();
     }
     for (uint32_t dev = 0; dev < n_dev_; ++dev)
         for (uint32_t l = 0; l < uint32_t(s.kvsnap[dev].size()); ++l)
             s.kvsnap[dev][l] = kv_[dev].length(l);
     s.vin[0] = token;
     for (uint32_t j = 1; j < Vr; ++j) s.vin[j] = s.drafted[j - 1];
-    const bool fast = Vr > s.cap;   // P4 B52 (4): more rows than the checkpoints hold -> the prefill kernels
+    const bool fast = !look.empty() && Vr > s.cap;   // beyond the lookup probe cap -> prefill kernels
     std::string e;
     if (fast) {
         for (uint32_t dev = 0; dev < n_dev_; ++dev) {
@@ -3579,6 +3768,8 @@ std::string Qwen35SplitModel::spec_step(int32_t token, uint32_t pos, sycl::half*
     s.base = pos; s.n_rows = Vr; s.next = 1;
     s.fast_round = fast;
     s.look_round = !look.empty();
+    if (s.look_round) save_input();
+    else if (s.adaptive) ++s.width_rounds[Vr];
     ++s.rounds; ++s.win_fwd; ++s.win_tok;
     return {};
 }

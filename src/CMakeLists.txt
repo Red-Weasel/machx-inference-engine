@@ -45,6 +45,7 @@ add_library(ie_core
   ops/gemv_iq_raw.cpp
   ops/gemv_fp16.cpp
   ops/gemv_q8dot.cpp
+  ops/gemv_q8_exact_xmx.cpp
   ops/gemv_q8_soa_batched_v2.cpp
   ops/gemv_q8_soa_nd.cpp
   ops/gemv_q8_soa_g_nd.cpp
@@ -208,6 +209,12 @@ set_source_files_properties(model/ds4_vision.cpp PROPERTIES
   COMPILE_OPTIONS "-fopenmp")
 # The V4.1 image plan must round exactly as Python does: icpx's default fast model turns x / 14 into x * (1 / 14),
 # and floor(1134 / 14) came out 80 (docs/deepseek41/94).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM" AND CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL "2026.1.1")
+  # IntelLLVM crashes in load-store-complex-combine on libstdc++ relocation in this host TU.
+  # Do not alter device optimization or other sources.
+  set_property(SOURCE engine/engine.cpp APPEND PROPERTY COMPILE_OPTIONS
+    -Xarch_host -mllvm=-enable-load-store-complex-combine=false)
+endif()
 set_source_files_properties(model/ds41_vision.cpp PROPERTIES
   COMPILE_OPTIONS "-fp-model=precise")
 # the MiMo-V2.6 resize plan must round exactly as Python does (docs/mimo26/00_PORT_PLAN.md, P6.1)

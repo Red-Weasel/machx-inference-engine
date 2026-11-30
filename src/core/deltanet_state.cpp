@@ -1,6 +1,7 @@
 // src/core/deltanet_state.cpp
 
 #include "ie/deltanet_state.hpp"
+#include "ie/snapshot_copy_fence.hpp"
 
 #include <utility>
 
@@ -85,6 +86,7 @@ std::string DeltaNetState::copy_from(sycl::queue& q, const DeltaNetState& src) {
         uint64_t(cfg_.n_layers_linear) * state_elems_per_layer() * sizeof(float);
     const uint64_t conv_bytes =
         uint64_t(cfg_.n_layers_linear) * conv_elems_per_layer() * sizeof(sycl::half);
+    SnapshotCopyFence failure_fence(q);
     q.memcpy(state_,      src.state_,      state_bytes);
     q.memcpy(conv_state_, src.conv_state_, conv_bytes);
     q.wait();

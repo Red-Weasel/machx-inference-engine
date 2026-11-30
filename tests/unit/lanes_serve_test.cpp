@@ -90,6 +90,12 @@ struct FakeModel final : ie::LanesModel {
     std::atomic<bool> in_mark{false};
     std::vector<uint32_t> pf_log;                       // the lanes of the pipe's prefill pieces (stage 0), in order
     int prep_sleep_ms = 0;
+    std::atomic<bool> preparing_on_worker{false};
+    mutable std::atomic<uint32_t> usability_during_prepare{0};
+    bool lane_usable(uint32_t) const override {
+        if (preparing_on_worker.load()) ++usability_during_prepare;
+        return true;
+    }
     // P4 B33: a prefill piece takes pf_ms 1-ms "layers" per stage (the pipe's and the serial turn's); abort() drops the pipe's
     // waiting steps and stops a running piece at its next layer boundary, as the crown's Q35mLanesModel::abort does
     std::atomic<int> pf_ms{0};
@@ -231,7 +237,11 @@ struct FakeModel final : ie::LanesModel {
     }
     std::string prefix_prepare(uint32_t lane, const ie::LanesRequest& rq, uint32_t& reused, std::string& source) override {
         ++preps;
-        if (prep_sleep_ms) std::this_thread::sleep_for(std::chrono::milliseconds(prep_sleep_ms));
+        if (prep_sleep_ms) {
+            preparing_on_worker = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(prep_sleep_ms));
+            preparing_on_worker = false;
+        }
         St& L = st[lane];
         const uint32_t D = ie::q4e_snap_match(L.snap, *rq.ids);
         if (shared) {
@@ -240,6 +250,7 @@ struct FakeModel final : ie::LanesModel {
                 L.seq[0].assign(rq.ids->begin(), rq.ids->begin() + S); L.seq[1] = L.seq[0];
                 L.snap.clear(); L.snap_d = 0;
                 reused = S; source = "shared";
+                if (rq.restore_ms) *rq.restore_ms += 1.25;   // deterministic stand-in for the copy
                 return {};
             }
         }
@@ -974,12 +985,15 @@ void test_shared_prefix() {
     ie::LanesServe s(m, so);
     const std::vector<int32_t> sys = prompt_of(40, 3000);
     Req a(with_tail(sys, 5000, 7), 20, 21); a.rq.share_at = 40;
+    double a_ms = 0, b_ms = 0;
+    a.rq.restore_ms = &a_ms;
     a.run(s);
-    check(a.res.cached_tokens == 0 && a.res.text == text_of(ref_ids(a.ids, 20, 21, 0)) && m.marks.size() == 1 &&
+    check(a.res.cached_tokens == 0 && a_ms == 0 && a.res.text == text_of(ref_ids(a.ids, 20, 21, 0)) && m.marks.size() == 1 &&
           m.marks[0].second == 40 && m.mark_bad == 0, "shared prefix, serial turn: one mark at 40, reply == reference");
     Req b(with_tail(sys, 6000, 9), 20, 22); b.rq.share_at = 40;
+    b.rq.restore_ms = &b_ms;
     b.run(s);
-    check(b.res.cached_tokens == 40 && b.res.cache_source == "shared" && b.res.text == text_of(ref_ids(b.ids, 20, 22, 0)) &&
+    check(b.res.cached_tokens == 40 && b_ms == 1.25 && a_ms == 0 && b.res.cache_source == "shared" && b.res.text == text_of(ref_ids(b.ids, 20, 22, 0)) &&
           m.marks.size() == 1, "shared prefix: a new user turn restores the 40-token prefix (" + std::to_string(b.res.cached_tokens) +
           " cached) and == its cold reference");
 
@@ -1167,7 +1181,9 @@ void test_abort_all() {
         ie::LanesServe s(m, {});
         Req a(prompt_of(20, 9900), 20, 76), b(prompt_of(20, 9950), 20, 77);
         std::thread ta([&] { a.run(s); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto prep_deadline = Clock::now() + std::chrono::seconds(3);
+        while (!m.preparing_on_worker && Clock::now() < prep_deadline) std::this_thread::yield();
+        check(m.preparing_on_worker, "first lane is in the worker's prefix operation before second arrival");
         std::thread tb([&] { b.run(s); });
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         const auto t0 = Clock::now();
@@ -1176,6 +1192,7 @@ void test_abort_all() {
         const double b_ms = ms_since(t0);
         ta.join();
         s.shutdown();
+        check(m.usability_during_prepare == 0, "no model cache/VRAM inspection from admission during another lane's prepare");
         check(b.res.finish_reason == "abort" && b_ms < 100 && m.preps.load() == 1,
               "stop: a request waiting for the turn is refused at once (" + std::to_string(int(b_ms)) + " ms), never prepared");
         check(a.res.finish_reason == "abort", "stop: the turn holder ends with abort after its prefix step (" + a.res.finish_reason + ")");

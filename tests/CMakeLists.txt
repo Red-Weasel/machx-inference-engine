@@ -1,3 +1,6 @@
+add_executable(mtp_alloc_test unit/mtp_alloc_test.cpp)
+add_test(NAME mtp_alloc_test COMMAND mtp_alloc_test)
+
 add_executable(dequant_test unit/dequant_test.cpp)
 target_link_libraries(dequant_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME dequant_test COMMAND dequant_test)
@@ -335,6 +338,10 @@ add_test(NAME dense_fleet_rules_test COMMAND dense_fleet_rules_test)
 
 # 2026-10-28 (serving campaign P2): CPU only -- the prompt-lookup draft policy of the dense fleet class
 # (include/ie/dense_lookup.hpp: rounds, served rows, rollback, the probe / grow / block rule), driven by a scripted decode.
+add_executable(q27_cluster_policy_test unit/q27_cluster_policy_test.cpp)
+target_include_directories(q27_cluster_policy_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME q27_cluster_policy_test COMMAND q27_cluster_policy_test)
+
 add_executable(dense_lookup_policy_test unit/dense_lookup_policy_test.cpp)
 target_link_libraries(dense_lookup_policy_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME dense_lookup_policy_test COMMAND dense_lookup_policy_test)
@@ -371,6 +378,17 @@ add_test(NAME gemv_kq_c32_test COMMAND gemv_kq_c32_test)
 add_executable(fa2_vec_pf_test unit/fa2_vec_pf_test.cpp)
 target_link_libraries(fa2_vec_pf_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME fa2_vec_pf_test COMMAND fa2_vec_pf_test)
+
+# Arc device parity/benchmark modes, deliberately not part of scripts/ci/host_tests.sh.
+option(IE_ENABLE_DEVICE_TESTS "Register opt-in device parity tests" OFF)
+if(IE_ENABLE_DEVICE_TESTS)
+  foreach(mode IN ITEMS tp-group tp-xmx-rows)
+    add_test(NAME fa2_${mode} COMMAND ${CMAKE_COMMAND} -E env
+      --unset=IE_FA2_XMX_ROWS_PIPELINE --unset=IE_FA2_COMBINE_SPLIT
+      IE_FA2_XMX_V2=0 -- $<TARGET_FILE:fa2_vec_pf_test> --${mode})
+    set_tests_properties(fa2_${mode} PROPERTIES LABELS "device;gpu" RUN_SERIAL TRUE)
+  endforeach()
+endif()
 
 # P4 B31: the Q8_0 MoE prefill down v2 == v1, byte for byte (`--bench`: device time per launch, `--small`: small cases).
 add_executable(moe_q8_down_v2_test unit/moe_q8_down_v2_test.cpp)
@@ -907,6 +925,16 @@ add_test(NAME qwen_vision_pos_test COMMAND qwen_vision_pos_test)
 add_executable(prompt_cache_slots_test unit/prompt_cache_slots_test.cpp)
 target_include_directories(prompt_cache_slots_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME prompt_cache_slots_test COMMAND prompt_cache_slots_test)
+
+# Deep teardown and failed host insertion use the production cache trie helpers.
+add_executable(fleet_cache_trie_test unit/fleet_cache_trie_test.cpp)
+target_include_directories(fleet_cache_trie_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME fleet_cache_trie_test COMMAND fleet_cache_trie_test)
+
+# Allocation-free per-card admission boundary (no SYCL, GPU, or model).
+add_executable(fleet_cache_budget_test unit/fleet_cache_budget_test.cpp)
+target_include_directories(fleet_cache_budget_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME fleet_cache_budget_test COMMAND fleet_cache_budget_test)
 
 # 3-stream interleaved M-RoPE kernel (vision): text bit-identity + host-ref parity.
 add_executable(rope_imrope3_test unit/rope_imrope3_test.cpp)

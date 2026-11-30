@@ -1192,6 +1192,175 @@ static inline int fa2_xmx_variant() {
     return v;
 }
 
+// One arithmetic body for the single-row v4 and the opt-in 27B TP verify launch.
+// Only the WG-to-row mapping differs. Specialize the latter's tile loops at compile time.
+template<bool TpRows, class RowForGroup>
+static sycl::event fa2_xmx_pipeline_(sycl::queue& q, sycl::event append_evt, const sycl::half* q_all,
+                                     float* partials, uint64_t row_floats, uint64_t n_wgs, uint32_t n_q,
+                                     uint32_t head_dim, uint32_t groups_per_kv, RowForGroup row_for_group) {
+    namespace mat = sycl::ext::oneapi::experimental::matrix;
+    using fp16 = sycl::half;
+    constexpr uint32_t TM = 8, TN = 16, TK = 16, KB = 16;
+    const uint32_t slm_hd = TpRows ? 256 : head_dim;
+    return ie::ps(q, TpRows ? "fa2_rows_xmx_partial_v4" : "fa2_xmx_partial_v4", [&](sycl::handler& h) {
+        // P4 B70 v4: v3 with the two sub-groups pipelined. While sub-group 0 runs block b's softmax, sub-group 1
+        // computes block b+1's S into the other of two score buffers (the same joint_matrix ops on the same operands,
+        // so the same S); then both accumulate block b's P·V for their half of the columns in registers. Every fp32
+        // operation on every output element is v1's, in v1's order: the same bits.
+        h.depends_on(append_evt);
+        sycl::local_accessor<fp16, 1>  Q_slm(TM * slm_hd, h);      // [8 × hd] zero-padded rows
+        sycl::local_accessor<float, 1> O_slm(TM * slm_hd, h);      // staging: the rescale, the write-out
+        sycl::local_accessor<float, 1> S_slm(2 * TM * KB, h);  // two [8 × 16] score buffers (ping-pong)
+        sycl::local_accessor<fp16, 1>  P_slm(TM * KB, h);      // [8 × 16] softmax weights
+        sycl::local_accessor<float, 1> m_slm(TM, h), l_slm(TM, h), a_slm(TM, h);
+        const float scale = 1.0f / sycl::sqrt(float(slm_hd));
+
+        constexpr uint32_t WG2 = 2 * SG_SIZE;
+        constexpr uint32_t SB = TM * KB;                       // one score buffer
+        h.parallel_for(sycl::nd_range<1>(n_wgs * WG2, WG2),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const uint32_t hd = TpRows ? 256 : head_dim, gqa = TpRows ? 6 : groups_per_kv;
+            const uint32_t ND2 = hd / TN / 2;                   // tiles a half (<= 8)
+            const uint32_t g = uint32_t(it.get_group(0));
+            const FaRowsWg rw = row_for_group(g);
+            const uint32_t kv = rw.kv, super = rw.super, max_ctx = rw.max_ctx;
+            const uint32_t ctx_len = rw.start_pos + 1, n_blocks = (ctx_len + KB - 1) / KB;
+            const uint32_t blocks_per_super = rw.cpw * (64 / KB);
+            const fp16* q_in = q_all + uint64_t(rw.idx) * n_q * hd;
+            float* partials_scratch = partials + uint64_t(rw.idx) * row_floats;
+            const uint32_t wlane = uint32_t(it.get_local_id(0));   // 0..31
+            const uint32_t half  = wlane / SG_SIZE;
+            const uint32_t lane  = wlane % SG_SIZE;
+            auto sg = it.get_sub_group();
+            auto Qp  = Q_slm.get_multi_ptr<sycl::access::decorated::no>();
+            auto Op  = O_slm.get_multi_ptr<sycl::access::decorated::no>();
+            auto Sp  = S_slm.get_multi_ptr<sycl::access::decorated::no>();
+            auto Pp  = P_slm.get_multi_ptr<sycl::access::decorated::no>();
+            for (uint32_t i8 = wlane; i8 < TM * hd / 8; i8 += WG2) {
+                const uint32_t i = i8 * 8, r = i / hd, d = i % hd;
+                sycl::vec<fp16, 8> v(fp16(0));
+                if (r < gqa)
+                    v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                       sycl::access::decorated::no>(
+                                  q_in + uint64_t(kv * gqa + r) * hd + d));
+                v.store(0, Qp + i);
+            }
+            if (wlane < TM) { m_slm[wlane] = -std::numeric_limits<float>::infinity(); l_slm[wlane] = 0.f; }
+            sycl::group_barrier(it.get_group());
+
+            const uint32_t col0 = half * ND2 * TN;             // this sub-group's first column
+            mat::joint_matrix<sycl::sub_group, float, mat::use::accumulator, TM, TN> acc[8];
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t) if (t < ND2) mat::joint_matrix_fill(sg, acc[t], 0.0f);
+
+            const uint32_t blk0 = super * blocks_per_super;
+            const uint32_t blk1 = sycl::min(blk0 + blocks_per_super, n_blocks);
+            const fp16* Kbase = rw.k + uint64_t(kv) * max_ctx * hd;
+            const fp16* Vbase = rw.v + uint64_t(kv) * max_ctx * hd;
+            // S = Q · K_b^T (v1's) into score buffer `par`, by whichever sub-group calls it
+            auto compute_S = [&](uint32_t b, uint32_t par) {
+                const uint32_t k0 = b * KB;
+                mat::joint_matrix<sycl::sub_group, float, mat::use::accumulator, TM, TN> S;
+                mat::joint_matrix_fill(sg, S, 0.0f);
+                for (uint32_t kk = 0; kk < hd; kk += TK) {
+                    mat::joint_matrix<sycl::sub_group, fp16, mat::use::a, TM, TK, mat::layout::row_major> a_tile;
+                    mat::joint_matrix<sycl::sub_group, fp16, mat::use::b, TK, TN, mat::layout::col_major> b_tile;
+                    mat::joint_matrix_load(sg, a_tile, Qp + kk, /*stride=*/hd);
+                    mat::joint_matrix_load(sg, b_tile,
+                        sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                 sycl::access::decorated::no>(Kbase + uint64_t(k0) * hd + kk),
+                        /*stride=*/hd);
+                    mat::joint_matrix_mad(sg, S, a_tile, b_tile, S);
+                }
+                mat::joint_matrix_store(sg, S, Sp + par * SB, /*stride=*/KB, mat::layout::row_major);
+            };
+            if (half == 0 && blk0 < blk1) compute_S(blk0, 0);
+            sycl::group_barrier(it.get_group());
+            for (uint32_t b = blk0; b < blk1; ++b) {
+                const uint32_t par  = (b - blk0) & 1u;
+                const uint32_t key0 = b * KB;
+                const uint32_t klen = sycl::min(KB, ctx_len - key0);
+                // (a') sub-group 1: the NEXT block's S into the other buffer, under this block's softmax
+                if (half == 1 && b + 1 < blk1) compute_S(b + 1, par ^ 1u);
+                // (b) online softmax (v1's), lanes 0..7 of sub-group 0, on buffer `par`
+                if (wlane < TM) {
+                    const uint32_t r = wlane;
+                    float* Sr = &S_slm[par * SB + r * KB];
+                    const float m_old = m_slm[r];
+                    float row_m = m_old;
+                    for (uint32_t c = 0; c < KB; ++c) {
+                        const float sv = (r < gqa && c < klen) ? Sr[c] * scale
+                                                               : -std::numeric_limits<float>::infinity();
+                        Sr[c] = sv;
+                        row_m = sycl::fmax(row_m, sv);
+                    }
+                    const float alpha = (m_old == -std::numeric_limits<float>::infinity())
+                                        ? 0.f : sycl::native::exp(m_old - row_m);
+                    float row_l = 0.f;
+                    for (uint32_t c = 0; c < KB; ++c) {
+                        const float sv = Sr[c];
+                        const float e = (sv == -std::numeric_limits<float>::infinity())
+                                        ? 0.f : sycl::native::exp(sv - row_m);
+                        const fp16 p = fp16(e);
+                        P_slm[r * KB + c] = p;
+                        row_l += float(p);
+                    }
+                    l_slm[r] = l_slm[r] * alpha + row_l;
+                    m_slm[r] = row_m;
+                    a_slm[r] = (r < gqa) ? alpha : 1.0f;
+                }
+                sycl::group_barrier(it.get_group());
+                // (c) the FA-2 rescale, v1's multiply on v1's values, through SLM (both halves)
+                {
+                    bool rescale = false;
+                    for (uint32_t r = 0; r < TM; ++r) rescale |= (a_slm[r] != 1.0f);
+                    if (rescale) {
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t) if (t < ND2)
+                            mat::joint_matrix_store(sg, acc[t], Op + col0 + t * TN, /*stride=*/hd, mat::layout::row_major);
+                        sycl::group_barrier(it.get_group());
+                        for (uint32_t i = wlane; i < TM * hd; i += WG2) O_slm[i] *= a_slm[i / hd];
+                        sycl::group_barrier(it.get_group());
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t) if (t < ND2)
+                            mat::joint_matrix_load(sg, acc[t], Op + col0 + t * TN, /*stride=*/hd, mat::layout::row_major);
+                    }
+                }
+                // (d) O[half] += P · V[half] in registers, both sub-groups
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) if (t < ND2) {
+                    mat::joint_matrix<sycl::sub_group, fp16, mat::use::a, TM, TK, mat::layout::row_major> p_tile;
+                    mat::joint_matrix<sycl::sub_group, fp16, mat::use::b, TK, TN, mat::layout::row_major> v_tile;
+                    mat::joint_matrix_load(sg, p_tile, Pp, /*stride=*/KB);
+                    mat::joint_matrix_load(sg, v_tile,
+                        sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                 sycl::access::decorated::no>(Vbase + uint64_t(key0) * hd + col0 + t * TN),
+                        /*stride=*/hd);
+                    mat::joint_matrix_mad(sg, acc[t], p_tile, v_tile, acc[t]);
+                }
+                sycl::group_barrier(it.get_group());   // P reuse next block; the next S buffer is complete
+            }
+            // the write-out: both halves' tiles through SLM, then the partials (all 32 lanes)
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t) if (t < ND2)
+                mat::joint_matrix_store(sg, acc[t], Op + col0 + t * TN, /*stride=*/hd, mat::layout::row_major);
+            sycl::group_barrier(it.get_group());
+            for (uint32_t i = wlane; i < gqa * hd; i += WG2) {
+                const uint32_t r = i / hd, d = i % hd;
+                const uint32_t my_q = kv * gqa + r;
+                const uint64_t base = (uint64_t(super) * n_q + my_q) * (uint64_t(hd) + 2);
+                partials_scratch[base + 2 + d] = O_slm[i];
+            }
+            if (wlane < gqa) {
+                const uint32_t my_q = kv * gqa + wlane;
+                const uint64_t base = (uint64_t(super) * n_q + my_q) * (uint64_t(hd) + 2);
+                partials_scratch[base + 0] = m_slm[wlane];
+                partials_scratch[base + 1] = l_slm[wlane];
+            }
+        });
+    });
+}
+
 sycl::event full_attention_fa2_decode_xmx(sycl::queue& q,
                                           const sycl::half* q_in,
                                           const sycl::half* k_in,
@@ -1694,157 +1863,12 @@ sycl::event full_attention_fa2_decode_xmx(sycl::queue& q,
             }
         });
     });
-    else partial_evt = ie::ps(q, "fa2_xmx_partial_v4", [&](sycl::handler& h) {
-        // P4 B70 v4: v3 with the two sub-groups pipelined. While sub-group 0 runs block b's softmax, sub-group 1
-        // computes block b+1's S into the other of two score buffers (the same joint_matrix ops on the same operands,
-        // so the same S); then both accumulate block b's P·V for their half of the columns in registers. Every fp32
-        // operation on every output element is v1's, in v1's order: the same bits.
-        h.depends_on(append_evt);
-        sycl::local_accessor<fp16, 1>  Q_slm(TM * hd, h);      // [8 × hd] zero-padded rows
-        sycl::local_accessor<float, 1> O_slm(TM * hd, h);      // staging: the rescale, the write-out
-        sycl::local_accessor<float, 1> S_slm(2 * TM * KB, h);  // two [8 × 16] score buffers (ping-pong)
-        sycl::local_accessor<fp16, 1>  P_slm(TM * KB, h);      // [8 × 16] softmax weights
-        sycl::local_accessor<float, 1> m_slm(TM, h), l_slm(TM, h), a_slm(TM, h);
-        const float scale = 1.0f / sycl::sqrt(float(head_dim));
-        const uint32_t n_q = n_q_heads;
-        const uint32_t ND2 = ND / 2;                           // tiles a half (<= 8)
-        constexpr uint32_t WG2 = 2 * SG_SIZE;
-        constexpr uint32_t SB = TM * KB;                       // one score buffer
-        h.parallel_for(sycl::nd_range<1>(uint64_t(n_kv_heads) * n_super * WG2, WG2),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
-            const uint32_t g     = uint32_t(it.get_group(0));
-            const uint32_t kv    = g / n_super;
-            const uint32_t super = g % n_super;
-            const uint32_t wlane = uint32_t(it.get_local_id(0));   // 0..31
-            const uint32_t half  = wlane / SG_SIZE;
-            const uint32_t lane  = wlane % SG_SIZE;
-            auto sg = it.get_sub_group();
-            auto Qp  = Q_slm.get_multi_ptr<sycl::access::decorated::no>();
-            auto Op  = O_slm.get_multi_ptr<sycl::access::decorated::no>();
-            auto Sp  = S_slm.get_multi_ptr<sycl::access::decorated::no>();
-            auto Pp  = P_slm.get_multi_ptr<sycl::access::decorated::no>();
-            for (uint32_t i8 = wlane; i8 < TM * hd / 8; i8 += WG2) {
-                const uint32_t i = i8 * 8, r = i / hd, d = i % hd;
-                sycl::vec<fp16, 8> v(fp16(0));
-                if (r < gqa)
-                    v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                       sycl::access::decorated::no>(
-                                  q_in + uint64_t(kv * gqa + r) * hd + d));
-                v.store(0, Qp + i);
-            }
-            if (wlane < TM) { m_slm[wlane] = -std::numeric_limits<float>::infinity(); l_slm[wlane] = 0.f; }
-            sycl::group_barrier(it.get_group());
-
-            const uint32_t col0 = half * ND2 * TN;             // this sub-group's first column
-            mat::joint_matrix<sycl::sub_group, float, mat::use::accumulator, TM, TN> acc[8];
-#pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) if (t < ND2) mat::joint_matrix_fill(sg, acc[t], 0.0f);
-
-            const uint32_t blk0 = super * blocks_per_super;
-            const uint32_t blk1 = sycl::min(blk0 + blocks_per_super, n_blocks);
-            const fp16* Kbase = k_cache + uint64_t(kv) * max_ctx * hd;
-            const fp16* Vbase = v_cache + uint64_t(kv) * max_ctx * hd;
-            // S = Q · K_b^T (v1's) into score buffer `par`, by whichever sub-group calls it
-            auto compute_S = [&](uint32_t b, uint32_t par) {
-                const uint32_t k0 = b * KB;
-                mat::joint_matrix<sycl::sub_group, float, mat::use::accumulator, TM, TN> S;
-                mat::joint_matrix_fill(sg, S, 0.0f);
-                for (uint32_t kk = 0; kk < hd; kk += TK) {
-                    mat::joint_matrix<sycl::sub_group, fp16, mat::use::a, TM, TK, mat::layout::row_major> a_tile;
-                    mat::joint_matrix<sycl::sub_group, fp16, mat::use::b, TK, TN, mat::layout::col_major> b_tile;
-                    mat::joint_matrix_load(sg, a_tile, Qp + kk, /*stride=*/hd);
-                    mat::joint_matrix_load(sg, b_tile,
-                        sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                 sycl::access::decorated::no>(Kbase + uint64_t(k0) * hd + kk),
-                        /*stride=*/hd);
-                    mat::joint_matrix_mad(sg, S, a_tile, b_tile, S);
-                }
-                mat::joint_matrix_store(sg, S, Sp + par * SB, /*stride=*/KB, mat::layout::row_major);
-            };
-            if (half == 0 && blk0 < blk1) compute_S(blk0, 0);
-            sycl::group_barrier(it.get_group());
-            for (uint32_t b = blk0; b < blk1; ++b) {
-                const uint32_t par  = (b - blk0) & 1u;
-                const uint32_t key0 = b * KB;
-                const uint32_t klen = sycl::min(KB, ctx_len - key0);
-                // (a') sub-group 1: the NEXT block's S into the other buffer, under this block's softmax
-                if (half == 1 && b + 1 < blk1) compute_S(b + 1, par ^ 1u);
-                // (b) online softmax (v1's), lanes 0..7 of sub-group 0, on buffer `par`
-                if (wlane < TM) {
-                    const uint32_t r = wlane;
-                    float* Sr = &S_slm[par * SB + r * KB];
-                    const float m_old = m_slm[r];
-                    float row_m = m_old;
-                    for (uint32_t c = 0; c < KB; ++c) {
-                        const float sv = (r < gqa && c < klen) ? Sr[c] * scale
-                                                               : -std::numeric_limits<float>::infinity();
-                        Sr[c] = sv;
-                        row_m = sycl::fmax(row_m, sv);
-                    }
-                    const float alpha = (m_old == -std::numeric_limits<float>::infinity())
-                                        ? 0.f : sycl::native::exp(m_old - row_m);
-                    float row_l = 0.f;
-                    for (uint32_t c = 0; c < KB; ++c) {
-                        const float sv = Sr[c];
-                        const float e = (sv == -std::numeric_limits<float>::infinity())
-                                        ? 0.f : sycl::native::exp(sv - row_m);
-                        const fp16 p = fp16(e);
-                        P_slm[r * KB + c] = p;
-                        row_l += float(p);
-                    }
-                    l_slm[r] = l_slm[r] * alpha + row_l;
-                    m_slm[r] = row_m;
-                    a_slm[r] = (r < gqa) ? alpha : 1.0f;
-                }
-                sycl::group_barrier(it.get_group());
-                // (c) the FA-2 rescale, v1's multiply on v1's values, through SLM (both halves)
-                {
-                    bool rescale = false;
-                    for (uint32_t r = 0; r < TM; ++r) rescale |= (a_slm[r] != 1.0f);
-                    if (rescale) {
-#pragma unroll
-                        for (uint32_t t = 0; t < 8; ++t) if (t < ND2)
-                            mat::joint_matrix_store(sg, acc[t], Op + col0 + t * TN, /*stride=*/hd, mat::layout::row_major);
-                        sycl::group_barrier(it.get_group());
-                        for (uint32_t i = wlane; i < TM * hd; i += WG2) O_slm[i] *= a_slm[i / hd];
-                        sycl::group_barrier(it.get_group());
-#pragma unroll
-                        for (uint32_t t = 0; t < 8; ++t) if (t < ND2)
-                            mat::joint_matrix_load(sg, acc[t], Op + col0 + t * TN, /*stride=*/hd, mat::layout::row_major);
-                    }
-                }
-                // (d) O[half] += P · V[half] in registers, both sub-groups
-#pragma unroll
-                for (uint32_t t = 0; t < 8; ++t) if (t < ND2) {
-                    mat::joint_matrix<sycl::sub_group, fp16, mat::use::a, TM, TK, mat::layout::row_major> p_tile;
-                    mat::joint_matrix<sycl::sub_group, fp16, mat::use::b, TK, TN, mat::layout::row_major> v_tile;
-                    mat::joint_matrix_load(sg, p_tile, Pp, /*stride=*/KB);
-                    mat::joint_matrix_load(sg, v_tile,
-                        sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                 sycl::access::decorated::no>(Vbase + uint64_t(key0) * hd + col0 + t * TN),
-                        /*stride=*/hd);
-                    mat::joint_matrix_mad(sg, acc[t], p_tile, v_tile, acc[t]);
-                }
-                sycl::group_barrier(it.get_group());   // P reuse next block; the next S buffer is complete
-            }
-            // the write-out: both halves' tiles through SLM, then the partials (all 32 lanes)
-#pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) if (t < ND2)
-                mat::joint_matrix_store(sg, acc[t], Op + col0 + t * TN, /*stride=*/hd, mat::layout::row_major);
-            sycl::group_barrier(it.get_group());
-            for (uint32_t i = wlane; i < gqa * hd; i += WG2) {
-                const uint32_t r = i / hd, d = i % hd;
-                const uint32_t my_q = kv * gqa + r;
-                const uint64_t base = (uint64_t(super) * n_q + my_q) * (uint64_t(hd) + 2);
-                partials_scratch[base + 2 + d] = O_slm[i];
-            }
-            if (wlane < gqa) {
-                const uint32_t my_q = kv * gqa + wlane;
-                const uint64_t base = (uint64_t(super) * n_q + my_q) * (uint64_t(hd) + 2);
-                partials_scratch[base + 0] = m_slm[wlane];
-                partials_scratch[base + 1] = l_slm[wlane];
-            }
-        });
+    else partial_evt = fa2_xmx_pipeline_<false>(q, append_evt, q_in, partials_scratch, 0, uint64_t(n_kv_heads) * n_super,
+                                                n_q_heads, hd, gqa, [=](uint32_t g) {
+        FaRowsWg rw;
+        rw.k = k_cache; rw.v = v_cache; rw.start_pos = start_pos; rw.max_ctx = max_ctx;
+        rw.cpw = CHUNKS_PER_WG; rw.kv = g / n_super; rw.super = g % n_super;
+        return rw;
     });
 
     // 3. Combine — the fp16 kernel's combine pass, copied (same formula, same
@@ -2843,7 +2867,7 @@ sycl::event fa2_rows_xmx_(sycl::queue& q, const sycl::half* q_all, const sycl::h
                           sycl::half* y, float* partials, uint64_t row_floats, const FaDecodeRowsDesc* D,
                           uint32_t n_rows, uint32_t n_wgs, uint32_t li,
                           uint32_t n_q_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t csplit,
-                          const std::vector<sycl::event>& deps, AttnProfileData* prof, uint32_t keep_below = 0) {
+                          const std::vector<sycl::event>& deps, AttnProfileData* prof, uint32_t keep_below = 0, bool packed = false) {
     namespace mat = sycl::ext::oneapi::experimental::matrix;
     using fp16 = sycl::half;
     constexpr uint32_t TM = 8, TN = 16, TK = 16;
@@ -2876,14 +2900,29 @@ sycl::event fa2_rows_xmx_(sycl::queue& q, const sycl::half* q_all, const sycl::h
                 const uint64_t in_off = uint64_t(rw.idx) * N_kv + uint64_t(kv) * head_dim + d;
                 rw.k[out_off] = k_all[in_off];
                 rw.v[out_off] = v_all[in_off];
-            } else if (rw.start_pos + r >= keep_below) {   // P4 B48: keep_below = the end of a group on ONE cache (0 = lanes)
+            } else if (packed ? rw.start_pos + 1 == D->group_end[j] :
+                       (!keep_below || (j + 1 == n_rows && rw.start_pos + r >= keep_below))) {
+                // Packed all-XMX: only the last real row on EACH cache owns its 15 padding rows.
+                // Independent caches need padding per row. On ONE cache, the XMX descriptor
+                // preserves position order, so its last row owns the union beyond group_end:
+                // [group_end, last_xmx_pos + KB). Later rows of another kind have no padding.
                 rw.k[out_off] = fp16(0);
                 rw.v[out_off] = fp16(0);
             }
         });
     });
 
-    auto partial_evt = ie::ps(q, "fa2_rows_xmx_partial", [&](sycl::handler& h) {
+    // Only consecutive verification rows on the 12q/2kv TP shard. Independent lanes,
+    // singletons and every other geometry retain the B26 partial. Read once per process.
+    static const bool pipeline = [] {
+        const char* s = std::getenv("IE_FA2_XMX_ROWS_PIPELINE");
+        return !s || std::strcmp(s, "1") == 0;  // unset: proven TP shard; 0: previous B26 partial
+    }();
+    sycl::event partial_evt;
+    if (pipeline && (packed || keep_below) && n_rows > 1 && n_q_heads == 12 && n_kv_heads == 2 && hd == 256)
+        partial_evt = fa2_xmx_pipeline_<true>(q, append_evt, q_all, partials, row_floats, n_wgs, n_q_heads, hd, gqa,
+                                             [=](uint32_t g) { return fa_rows_wg(D, g, 2, li); });
+    else partial_evt = ie::ps(q, "fa2_rows_xmx_partial", [&](sycl::handler& h) {
         h.depends_on(append_evt);
         sycl::local_accessor<fp16, 1>  Q_slm(TM * hd, h);      // [8 × hd] zero-padded rows
         sycl::local_accessor<float, 1> O_slm(TM * hd, h);      // [8 × hd] running output
@@ -3241,7 +3280,8 @@ uint64_t fa2_decode_rows_partials_floats(uint32_t n_q_heads, uint32_t n_kv_heads
 }
 
 bool fa2_decode_rows_plan(sycl::queue& q, const FaDecodeRow* rows, uint32_t n_rows, uint32_t n_q_heads, uint32_t n_kv_heads,
-                          uint32_t head_dim, uint64_t partials_row_floats, void* table_dev, FaDecodeRowsPlan& plan) {
+                          uint32_t head_dim, uint64_t partials_row_floats, void* table_dev, FaDecodeRowsPlan& plan,
+                          const uint32_t* group_ends, uint32_t cache_layers) {
     plan = FaDecodeRowsPlan{};
     plan.n_rows = std::min<uint32_t>(n_rows, kFaDecodeRowsMax);
     plan.n_q_heads = n_q_heads; plan.n_kv_heads = n_kv_heads; plan.head_dim = head_dim;
@@ -3250,6 +3290,45 @@ bool fa2_decode_rows_plan(sycl::queue& q, const FaDecodeRow* rows, uint32_t n_ro
     for (uint32_t i = 0; i < plan.n_rows; ++i) plan.rows[i] = rows[i];
     const uint64_t super_floats = uint64_t(n_q_heads) * (uint64_t(head_dim) + 2);
     bool batched = plan.csplit != 0 && n_rows >= 1 && n_rows <= kFaDecodeRowsMax && table_dev != nullptr;
+    if (group_ends) {
+        if (!batched || n_q_heads != 12 || n_kv_heads != 2 || head_dim != 256) return false;
+        if (!cache_layers) return false;
+        struct Span { uintptr_t begin, end; };
+        Span spans[2 * kFaDecodeRowsMax];
+        uint32_t span_count = 0;
+        auto add_plane = [&](const sycl::half* base, uint64_t elements) {
+            const uintptr_t begin = reinterpret_cast<uintptr_t>(base);
+            if (elements > (UINTPTR_MAX - begin) / sizeof(sycl::half)) return false;
+            const uintptr_t end = begin + uintptr_t(elements) * sizeof(sycl::half);
+            for (uint32_t j = 0; j < span_count; ++j)
+                if (begin < spans[j].end && spans[j].begin < end) return false;
+            spans[span_count++] = {begin, end};
+            return true;
+        };
+        uint32_t lanes = 0;
+        for (uint32_t i = 0; i < n_rows;) {
+            const FaDecodeRow& first = rows[i];
+            const uint32_t end = group_ends[i];
+            if (!first.k_base || !first.v_base || first.k_base == first.v_base || first.start_pos < 8192 || end <= first.start_pos) return false;
+            const uint32_t width = end - first.start_pos;
+            if (width < 2 || width > n_rows - i || uint64_t(end) + 15 > first.max_ctx) return false;
+            // Bounding span through the last cache slot (strides and sizes are in halves).
+            const uint64_t plane = uint64_t(first.max_ctx) * n_kv_heads * head_dim;
+            const uint32_t last = cache_layers - 1;
+            if (last && (first.layer_stride < plane || first.layer_stride > (UINT64_MAX - plane) / last)) return false;
+            const uint64_t extent = last * first.layer_stride + plane;
+            if (!add_plane(first.k_base, extent) || !add_plane(first.v_base, extent)) return false;
+            for (uint32_t t = 0; t < width; ++t) {
+                const FaDecodeRow& r = rows[i+t];
+                if (r.k_base != first.k_base || r.v_base != first.v_base || r.layer_stride != first.layer_stride ||
+                    r.max_ctx != first.max_ctx || r.start_pos != first.start_pos + t || group_ends[i+t] != end ||
+                    r.kind != FaDecodeKind::kXmx) return false;
+            }
+            i += width;
+            ++lanes;
+        }
+        if (lanes < 2) return false;
+    }
     // Resolve every row's kernel exactly as its single-row entry point would (0 tiled, 1 XMX, 2 vec).
     for (uint32_t i = 0; batched && i < n_rows; ++i) {
         const FaDecodeRow& r = rows[i];
@@ -3269,12 +3348,15 @@ bool fa2_decode_rows_plan(sycl::queue& q, const FaDecodeRow* rows, uint32_t n_ro
         if (uint64_t(n_super) * super_floats > partials_row_floats) { batched = false; break; }
         FaDecodeRowsDesc& d = plan.desc[kind];
         d.k_base[d.n] = r.k_base; d.v_base[d.n] = r.v_base; d.layer_stride[d.n] = r.layer_stride;
+        if (group_ends && kind != 1) return false;
+        d.group_end[d.n] = group_ends ? group_ends[i] : 0;
         d.start_pos[d.n] = r.start_pos; d.max_ctx[d.n] = r.max_ctx;
         d.n_super[d.n] = n_super; d.cpw[d.n] = cpw; d.idx[d.n] = i;
         ++d.n;
     }
     plan.batched = batched;
     if (!batched) return false;
+    plan.packed_verify = group_ends != nullptr;
     for (uint32_t k = 0; k < 3; ++k) plan.n_wgs[k] = fa2_rows_wgs_(plan.desc[k], n_kv_heads);
     plan.table = static_cast<const FaDecodeRowsDesc*>(table_dev);
     q.memcpy(table_dev, plan.desc, sizeof(plan.desc)).wait();
@@ -3335,6 +3417,10 @@ static sycl::event fa2_decode_rows_impl_(sycl::queue& q,
     const uint32_t n_q_heads = plan.n_q_heads, n_kv_heads = plan.n_kv_heads, head_dim = plan.head_dim;
     const uint32_t N_q = n_q_heads * head_dim, N_kv = n_kv_heads * head_dim;
     const uint64_t row_floats = plan.partials_row_floats;
+    if (plan.packed_verify) {
+        return fa2_rows_xmx_(q, q_in, k_in, v_in, y, partials, row_floats, plan.table + 1, plan.n_rows,
+                             plan.n_wgs[1], layer_slot, n_q_heads, n_kv_heads, head_dim, plan.csplit, deps, prof, 0, true);
+    }
     sycl::event e = empty_event(q, deps);
     if (!plan.batched) {   // the per-row calls (IE_FA2_COMBINE_SPLIT=0, too many rows, or a slice too small)
         for (uint32_t i = 0; i < plan.n_rows; ++i) {

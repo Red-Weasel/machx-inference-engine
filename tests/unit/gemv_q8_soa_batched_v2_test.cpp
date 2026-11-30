@@ -8,6 +8,7 @@
 // v1 and v2 within a host fp64 bound on sampled outputs, and -- the rows contract the models rely on -- for T <= 4
 // every row of v2 == the T = 1 leaf gemv_q8_0_soa_q8 on that row.
 //   gemv_q8_soa_batched_v2_test           -- every case; PASS = all
+//   gemv_q8_soa_batched_v2_test --wide-verify -- only the 27B production selectors, every T from 5 through 16
 //   gemv_q8_soa_batched_v2_test --small   -- the edge shapes only (a CPU device: build the kernels with IE_DP4A_PORTABLE=1)
 //   gemv_q8_soa_batched_v2_test --bench   -- device time per launch (event profiling, median of 30 after 5 warm-ups) of v1
 //                                            and v2 at T = 2, 4, 8, 16 on the model shapes, single and dual
@@ -165,9 +166,50 @@ bool run_case(sycl::queue& q, const Shape& s, uint32_t T, const Weights& A, cons
     return ok;
 }
 
-int run_check(bool small_only) {
+// Compare to the production decode leaf, not just another batched implementation. Reuse the same 16
+// independent reference rows for all widths: 16 single-row and 12 batched launches per shape, no timing loop.
+int wide_verify(sycl::queue& q) {
+    std::mt19937 rng(2027);
+    const Shape cases[] = {{"27b-dn-gate", 5120, 6144, false}, {"27b-tp-dn-gate", 5120, 3072, false},
+                           {"27b-ffn-gu", 5120, 17408, false}, {"27b-ffn-down", 17408, 5120, false}};
+    for (const Shape& s : cases) {
+        const uint32_t nb = s.K / 32;
+        Weights w;
+        w.make(q, s.K, s.N, rng);
+        std::vector<ie::block_q8_1x> x;
+        make_act(x, 16 * nb, rng);
+        auto* dx = sycl::malloc_device<ie::block_q8_1x>(x.size(), q);
+        std::vector<uint16_t> ref(16 * s.N), got(ref.size());
+        auto* y = sycl::malloc_device<sycl::half>(ref.size(), q);
+        q.memcpy(dx, x.data(), x.size() * sizeof(x[0]));
+        q.memset(y, 0xFF, ref.size() * sizeof(ref[0]));
+        for (uint32_t t = 0; t < 16; ++t)
+            ie::gemv_q8_0_soa_q8_sel(q, dx + t * nb, w.dqs, w.dd, y + t * s.N, s.K, s.N);
+        q.memcpy(ref.data(), y, ref.size() * sizeof(ref[0])).wait();
+        bool ok = true;
+        for (uint32_t T = 5; T <= 16 && ok; ++T) {
+            const uint32_t n = T * s.N;
+            q.memset(y, 0xFF, n * sizeof(got[0]));   // a dropped row must not inherit the reference or previous width
+            ie::gemv_q8_0_soa_q8_batched_sel(q, dx, w.dqs, w.dd, y, s.K, s.N, T);
+            q.memcpy(got.data(), y, n * sizeof(got[0])).wait();
+            for (uint32_t i = 0; i < n; ++i) if (got[i] != ref[i] || got[i] == 0xFFFFu) {
+                std::printf("FAIL %s T=%u row=%u col=%u batched=0x%04x T=1=0x%04x\n", s.name, T, i / s.N, i % s.N, got[i], ref[i]);
+                ok = false;
+                break;
+            }
+        }
+        sycl::free(y, q); sycl::free(dx, q); w.release(q);
+        if (!ok) return 1;
+        std::printf("PASS %s: T=5..16 match T=1 byte for byte\n", s.name);
+    }
+    return 0;
+}
+
+int run_check(bool small_only, bool wide_only) {
     sycl::queue q{sycl::default_selector_v, sycl::property_list{sycl::property::queue::in_order{}}};
     std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
+    if (!small_only && wide_verify(q)) return 1;
+    if (wide_only) return 0;
     std::mt19937 rng(2037);
     int fails = 0, n = 0;
     for (const Shape& s : shapes()) {
@@ -234,5 +276,5 @@ int run_bench() {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "--bench") return run_bench();
-    return run_check(mode == "--small");
+    return run_check(mode == "--small", mode == "--wide-verify");
 }

@@ -22,6 +22,7 @@
 #include "ie/quant_blocks.hpp"
 
 #include "dense_dispatch.hpp"
+#include "mtp_alloc.hpp"
 
 #include <thread>
 #include <algorithm>
@@ -1828,22 +1829,30 @@ void MtpHead::draft_device_argmax(sycl::queue& q, const sycl::half* h_last,
     d2h(q, out.data(), d_draft_ids, uint64_t(K) * sizeof(int32_t));
 }
 
+namespace {
+template<class Set, class Fill>
+bool mtp_device_set(sycl::queue& q, Set& out, std::vector<void*>& owned, Fill fill) {
+    return mtp_alloc_set(out, owned, [&](std::size_t bytes) -> void* {
+        try { return sycl::malloc_device(bytes, q); }
+        catch (const sycl::exception& e) {
+            if (e.code() != sycl::errc::memory_allocation) throw;
+            return nullptr;
+        }
+    }, [&](void* p) { sycl::free(p, q); }, fill);
+}
+} // namespace
+
 bool MtpHead::win_alloc(Win& w) {
     if (!win_cap || !alloc) return false;
     if (w.kc && w.vc) return true;
     auto& q = alloc->queue();
-    const uint64_t n = uint64_t(n_kv_heads) * win_cap * HD;
-    w.kc = sycl::malloc_device<sycl::half>(n, q);
-    w.vc = sycl::malloc_device<sycl::half>(n, q);
-    if (!w.kc || !w.vc) {
-        if (w.kc) sycl::free(w.kc, q);
-        if (w.vc) sycl::free(w.vc, q);
-        w.kc = w.vc = nullptr;
-        return false;
-    }
-    owned.push_back(w.kc); owned.push_back(w.vc);
-    w.n = 0; w.last = -2;
-    return true;
+    // Never advertise a window whose accepted rows cannot be ingested.
+    if (!rows_ready(q)) return false;
+    const uint64_t bytes = uint64_t(n_kv_heads) * win_cap * HD * sizeof(sycl::half);
+    return mtp_device_set(q, w, owned, [&](Win& candidate, auto get) {
+        candidate.kc = static_cast<sycl::half*>(get(bytes));
+        candidate.vc = static_cast<sycl::half*>(get(bytes));
+    });
 }
 
 void MtpHead::win_prepare(sycl::queue& q, Win& w, int64_t abs_pos, uint32_t need) {
@@ -1860,27 +1869,24 @@ void MtpHead::win_prepare(sycl::queue& q, Win& w, int64_t abs_pos, uint32_t need
 }
 
 bool MtpHead::rows_ready(sycl::queue& q) {
-    Rows& r = rows_;
-    if (r.ready) return true;
+    if (rows_.ready) return true;
     if (!loaded || !alloc) return false;
     const uint32_t dv = draft_vocab ? std::min(draft_vocab, vocab) : vocab;
-    auto Hh = [&](uint64_t n) { auto* p = sycl::malloc_device<sycl::half>(n, q); if (p) owned.push_back(p); return p; };
-    const uint64_t R = kRowsMax;
-    r.h = Hh(R * H); r.e = Hh(R * H); r.hn = Hh(R * H); r.en = Hh(R * H); r.cat = Hh(R * 2 * H); r.x = Hh(R * H); r.xn = Hh(R * H);
-    r.qg = Hh(R * N_qg); r.qv = Hh(R * N_q); r.gate = Hh(R * N_q); r.k = Hh(R * N_kv); r.v = Hh(R * N_kv); r.ao = Hh(R * N_q);
-    r.blk = Hh(R * H); r.fg = Hh(R * F); r.fu = Hh(R * F); r.fh = Hh(R * F); r.logits = Hh(R * dv);
-    bool ok = r.h && r.e && r.hn && r.en && r.cat && r.x && r.xn && r.qg && r.qv && r.gate && r.k && r.v && r.ao && r.blk && r.fg && r.fu && r.fh && r.logits;
-    for (uint32_t g = 0; g < kRowsMax; ++g) {
-        r.kc[g] = Hh(uint64_t(n_kv_heads) * kv_ctx * HD); r.vc[g] = Hh(uint64_t(n_kv_heads) * kv_ctx * HD);
-        ok = ok && r.kc[g] && r.vc[g];
-    }
-    const uint64_t kmax = std::max<uint64_t>({2ull * H, F, N_q, H});
-    r.act = sycl::malloc_device<unsigned char>(R * (kmax / 32) * sizeof(block_q8_1x), q);
-    r.tok = sycl::malloc_device<int32_t>(R, q); r.ids = sycl::malloc_device<int32_t>(R * 16, q); r.pos = sycl::malloc_device<int32_t>(R, q);
-    for (void* p : {r.act, static_cast<void*>(r.tok), static_cast<void*>(r.ids), static_cast<void*>(r.pos)}) if (p) owned.push_back(p);
-    if (!ok || !r.act || !r.tok || !r.ids || !r.pos) return false;
-    r.ready = true;
-    return true;
+    return mtp_device_set(q, rows_, owned, [&](Rows& r, auto get) {
+        auto Hh = [&](uint64_t n) { return static_cast<sycl::half*>(get(n * sizeof(sycl::half))); };
+        auto ids = [&](uint64_t n) { return static_cast<int32_t*>(get(n * sizeof(int32_t))); };
+        const uint64_t R = kRowsMax;
+        r.h = Hh(R * H); r.e = Hh(R * H); r.hn = Hh(R * H); r.en = Hh(R * H); r.cat = Hh(R * 2 * H); r.x = Hh(R * H); r.xn = Hh(R * H);
+        r.qg = Hh(R * N_qg); r.qv = Hh(R * N_q); r.gate = Hh(R * N_q); r.k = Hh(R * N_kv); r.v = Hh(R * N_kv); r.ao = Hh(R * N_q);
+        r.blk = Hh(R * H); r.fg = Hh(R * F); r.fu = Hh(R * F); r.fh = Hh(R * F); r.logits = Hh(R * dv);
+        for (uint32_t g = 0; g < kRowsMax; ++g) {
+            r.kc[g] = Hh(uint64_t(n_kv_heads) * kv_ctx * HD); r.vc[g] = Hh(uint64_t(n_kv_heads) * kv_ctx * HD);
+        }
+        const uint64_t kmax = std::max<uint64_t>({2ull * H, F, N_q, H});
+        r.act = get(R * (kmax / 32) * sizeof(block_q8_1x));
+        r.tok = ids(R); r.ids = ids(R * 16); r.pos = ids(R);
+        r.ready = true;
+    });
 }
 
 void MtpHead::ingest_rows(sycl::queue& q, Win& w, const sycl::half* h_rows, const int32_t* next_tok, uint32_t n, int64_t pos0) {
@@ -1950,7 +1956,14 @@ bool MtpHead::draft_rows_argmax(sycl::queue& q, uint32_t G, const sycl::half* co
                                 std::vector<std::vector<int32_t>>& out, Win* const* win, const int64_t* abs_pos) {
     out.assign(G, {});
     if (G < 2 || G > kRowsMax || K == 0 || K > 16 || !loaded || !alloc) return false;
-    if (win) for (uint32_t g = 0; g < G; ++g) if (!win[g] || !win[g]->kc) { win = nullptr; break; }
+    if (win) {
+        // A later lane init can succeed after an earlier OOM. Let mixed groups
+        // draft individually so a healthy window still records its first row.
+        uint32_t active = 0;
+        for (uint32_t g = 0; g < G; ++g) if (win[g] && win[g]->kc) ++active;
+        if (active && active != G) return false;
+        if (!active) win = nullptr;
+    }
     if (!abs_pos) win = nullptr;
     if (!(s_eh.qs && s_q.qs && s_k.qs && s_v.qs && s_ao.qs && s_fg.qs && s_fu.qs && s_fd.qs && lm_q8_qs)) return false;
     const uint32_t dv = draft_vocab ? std::min(draft_vocab, vocab) : vocab;

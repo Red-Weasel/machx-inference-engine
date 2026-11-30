@@ -23,8 +23,14 @@
 //                                      per row as the 27B (XMX / vec) and 35B (XMX / tiled) row steps pick it, plus
 //                                      all-vec / all-tiled / all-XMX groups (one XMX row failing its shape gate). y, the
 //                                      row's partials slice and the appended cache rows must be byte-identical.
+//   fa2_vec_pf_test --tp-group      -- exact packed vs per-lane verify parity and timing, 2 and 4 mixed-depth lanes
+//   fa2_vec_pf_test --tp-tail       -- tiny cached prompt tails: tilew vs shared XMX device us and relative error vs fp64
+//   fa2_vec_pf_test --tp-xmx-rows   -- shared-cache 27B TP parity + us/4-row group; use IE_FA2_XMX_V2=0 as oracle,
+//                                      restart with IE_FA2_XMX_ROWS_PIPELINE=0 / 1 for the A/B.
 //   fa2_vec_pf_test --rows-bench    -- P4 B26: the rows launch against the per-row loop, us per group.
 #include "ie/ops.hpp"
+#include "ie/prefill_gemm.hpp"
+#include "ie/kv_cache.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -34,8 +40,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <utility>
 #include <random>
 #include <string>
 #include <vector>
@@ -291,9 +300,11 @@ struct RowsBufs {   // kFaDecodeRowsMax rows, each on its own cache
     float *part_single, *part_rows;
     void* table;
     uint64_t row_floats;
-    RowsBufs(sycl::queue& q, uint64_t rf) : kvn(size_t(4) * MAXC * HD), row_floats(rf) {
+    uint32_t cache_count;
+    RowsBufs(sycl::queue& q, uint64_t rf, uint32_t caches = R, uint32_t nkv = 4, uint32_t layers = 1)
+        : kvn(size_t(layers) * nkv * MAXC * HD), row_floats(rf), cache_count(caches) {
         table = sycl::malloc_device<char>(kFaDecodeRowsTableBytes, q);
-        for (uint32_t r = 0; r < R; ++r) { kc[r] = sycl::malloc_device<sycl::half>(kvn, q); vc[r] = sycl::malloc_device<sycl::half>(kvn, q); }
+        for (uint32_t r = 0; r < cache_count; ++r) { kc[r] = sycl::malloc_device<sycl::half>(kvn, q); vc[r] = sycl::malloc_device<sycl::half>(kvn, q); }
         kmaster = sycl::malloc_device<sycl::half>(kvn, q);
         vmaster = sycl::malloc_device<sycl::half>(kvn, q);
         qi = sycl::malloc_device<sycl::half>(size_t(R) * 24 * HD, q);
@@ -309,7 +320,7 @@ struct RowsBufs {   // kFaDecodeRowsMax rows, each on its own cache
         q.wait();
     }
     void free(sycl::queue& q) {
-        for (uint32_t r = 0; r < R; ++r) { sycl::free(kc[r], q); sycl::free(vc[r], q); }
+        for (uint32_t r = 0; r < cache_count; ++r) { sycl::free(kc[r], q); sycl::free(vc[r], q); }
         for (void* p : {static_cast<void*>(kmaster), static_cast<void*>(vmaster), static_cast<void*>(qi), static_cast<void*>(ki),
                         static_cast<void*>(vi), static_cast<void*>(y_ref), static_cast<void*>(y_rows),
                         static_cast<void*>(part_single), static_cast<void*>(part_rows), table})
@@ -329,6 +340,384 @@ std::vector<sycl::half> cache_window(sycl::queue& q, const sycl::half* c, uint32
         q.memcpy(w.data() + size_t(kv) * n * HD, c + (size_t(kv) * MAXC + start_pos) * HD, size_t(n) * HD * 2);
     q.wait();
     return w;
+}
+
+// Compare the entire cache, including the inactive layer, prefix, appends and padding.
+// Keep host memory bounded and locate the first differing half without fp16 conversions.
+bool same_cache(sycl::queue& q, const sycl::half* oracle, const sycl::half* actual, size_t n, const char* name) {
+    constexpr size_t chunk = 1u << 20;
+    std::vector<uint16_t> a(chunk), b(chunk);
+    for (size_t off = 0; off < n; off += chunk) {
+        const size_t count = std::min(chunk, n - off);
+        q.memcpy(a.data(), oracle + off, count * sizeof(uint16_t));
+        q.memcpy(b.data(), actual + off, count * sizeof(uint16_t)).wait_and_throw();
+        if (std::memcmp(a.data(), b.data(), count * sizeof(uint16_t)) != 0) {
+            const auto diff = std::mismatch(a.begin(), a.begin() + count, b.begin());
+            std::printf("FAIL %s[%zu]: oracle=%04x actual=%04x\n", name, off + size_t(diff.first - a.begin()),
+                        unsigned(*diff.first), unsigned(*diff.second));
+            return false;
+        }
+    }
+    return true;
+}
+
+// Active bytes must converge from different initial values. Each arm's unused
+// partial tail (or entire guard slot) must independently retain its own poison.
+constexpr unsigned char ref_poison = 0x5a, test_poison = 0xa5;
+size_t active_partial_bytes(const FaDecodeRowsPlan& plan, uint32_t row) {
+    for (const auto& d : plan.desc) for (uint32_t j = 0; j < d.n; ++j)
+        if (d.idx[j] == row) return size_t(d.n_super[j]) * plan.n_q_heads * (plan.head_dim + 2) * sizeof(float);
+    return SIZE_MAX;  // missing active row is an error, not a guard slot
+}
+bool result_row(const void* ref, const void* got, size_t active, size_t stride, const char* what, uint32_t row) {
+    const auto* a = static_cast<const unsigned char*>(ref);
+    const auto* b = static_cast<const unsigned char*>(got);
+    if (active > stride || std::memcmp(a, b, active) != 0) {
+        std::printf("FAIL %s row %u: active bytes differ or invalid span\n", what, row);
+        return false;
+    }
+    if (!std::all_of(a+active, a+stride, [](auto c) { return c == ref_poison; }) ||
+        !std::all_of(b+active, b+stride, [](auto c) { return c == test_poison; })) {
+        std::printf("FAIL %s row %u: guard overwritten\n", what, row);
+        return false;
+    }
+    return true;
+}
+
+// Pack the verify group between unrelated row slots and use layer 1 of a two-layer cache.
+// The sequential oracle appends one row at a time: it cannot see later rows' real K/V.
+int run_tp_xmx_rows() {
+    constexpr uint32_t nq = 12, nkv = 2, Nq = nq * HD, Nkv = nkv * HD, slot = 1, off = 3, max_rows = 6;
+    constexpr uint64_t stride = uint64_t(MAXC) * Nkv;
+    static_assert(off + max_rows < RowsBufs::R, "need packed guard rows");
+    sycl::queue q{sycl::default_selector_v, sycl::property_list{sycl::property::queue::in_order{}}};
+    const uint64_t rf = fa2_decode_rows_partials_floats(nq, nkv, HD, MAXC);
+    RowsBufs b(q, rf, 2, nkv, 2);  // cache 0: sequential oracle, cache 1: grouped launch
+    std::mt19937 rng(27);
+    std::uniform_real_distribution<float> sample(-1.f, 1.f);
+    auto fill = [&](sycl::half* dst, size_t n) {
+        std::vector<sycl::half> h(n);
+        for (auto& x : h) x = sycl::half(sample(rng));
+        q.memcpy(dst, h.data(), n * sizeof(h[0])).wait();
+    };
+    fill(b.kmaster, b.kvn); fill(b.vmaster, b.kvn);
+    fill(b.qi, (off + max_rows + 1) * Nq); fill(b.ki, (off + max_rows + 1) * Nkv); fill(b.vi, (off + max_rows + 1) * Nkv);
+    int fail = 0;
+    struct Group { uint32_t start, count, xmx; bool time; };
+    const Group cases[] = {
+        // All-XMX rows straddling tile and chunk boundaries. Only time the original two benchmark groups.
+        {8192 - 2, 4, 4, true}, {32768 - 1, 2, 2, false}, {32768 - 2, 3, 3, false},
+        {32768 - 2, 4, 4, true}, {32768 - 2, 5, 5, false}, {32768 - 3, 6, 6, false},
+        {32768 + 15, 3, 3, false}, // same split-K partition; the second row crosses a 16-key tile boundary
+        {4093, 5, 3, false},       // vec prefix before the default XMX minimum
+        {MAXC - 18, 6, 3, false},  // three eligible, then three vec: last group row cannot own padding
+        {MAXC - 16, 3, 1, false},  // only one eligible XMX row, then vec
+        {MAXC - 2, 2, 0, false},   // all vec, ending exactly at capacity
+    };
+    for (const auto& c : cases) {
+        const uint32_t start = c.start, R = c.count, slots = off + R + 1;
+        std::printf("pos=%u..%u rows=%u xmx=%u packed_off=%u layer=%u\n", start, start + R - 1, R, c.xmx, off, slot);
+        std::vector<FaDecodeRow> rows(R);
+        for (uint32_t i = 0; i < R; ++i) {
+            const auto pos = start + i;
+            const auto kind = pos + 1 >= 4096 && pos + 16 <= MAXC ? FaDecodeKind::kXmx : FaDecodeKind::kVec;
+            rows[i] = {b.kc[1], b.vc[1], stride, pos, MAXC, kind};
+        }
+        FaDecodeRowsPlan plan;
+        if (!b.plan(q, rows, nq, nkv, plan) || plan.desc[1].n != c.xmx || plan.desc[2].n != R - c.xmx) {
+            std::printf("FAIL: unexpected row plan (leave IE_FA2_COMBINE_SPLIT unset)\n");
+            fail = 1; break;
+        }
+        b.reset(q, 2);
+        std::vector<float> ref(slots * rf), got(slots * rf);
+        std::memset(ref.data(), ref_poison, ref.size() * sizeof(float));
+        q.memset(b.part_rows, test_poison, got.size() * sizeof(float));
+        q.memset(b.y_ref, ref_poison, slots * Nq * sizeof(sycl::half));
+        q.memset(b.y_rows, test_poison, slots * Nq * sizeof(sycl::half));
+        for (uint32_t i = 0; i < R; ++i) {
+            const uint32_t j = off + i;
+            q.memset(b.part_single, ref_poison, rf * sizeof(float));
+            single_call(q, rows[i].kind, b.qi + j * Nq, b.ki + j * Nkv, b.vi + j * Nkv,
+                        b.kc[0] + stride, b.vc[0] + stride, b.y_ref + j * Nq, b.part_single, start + i, nq, nkv);
+            q.memcpy(ref.data() + j * rf, b.part_single, rf * sizeof(float)).wait_and_throw();
+        }
+        // Mirror the grouped caller's pre-append contract (not part of the timed attention call).
+        for (uint32_t i = 0; i < R; ++i) for (uint32_t kv = 0; kv < nkv; ++kv) {
+            const size_t dst = stride + (size_t(kv) * MAXC + start + i) * HD, src = (off + i) * Nkv + kv * HD;
+            q.memcpy(b.kc[1] + dst, b.ki + src, HD * sizeof(sycl::half));
+            q.memcpy(b.vc[1] + dst, b.vi + src, HD * sizeof(sycl::half));
+        }
+        auto group = [&] {
+            return full_attention_fa2_decode_rows_shared(q, plan, b.qi + off * Nq, b.ki + off * Nkv, b.vi + off * Nkv,
+                                                         b.y_rows + off * Nq, b.part_rows + off * rf, slot, start + R);
+        };
+        group().wait_and_throw();
+        std::vector<sycl::half> ref_y(slots * Nq), got_y(slots * Nq);
+        q.memcpy(got.data(), b.part_rows, got.size() * sizeof(float));
+        q.memcpy(ref_y.data(), b.y_ref, ref_y.size() * sizeof(sycl::half));
+        q.memcpy(got_y.data(), b.y_rows, got_y.size() * sizeof(sycl::half)).wait_and_throw();
+        for (uint32_t j = 0; j < slots; ++j) {
+            const bool active = j >= off && j < off + R;
+            if (!result_row(ref.data()+j*rf, got.data()+j*rf, active ? active_partial_bytes(plan, j-off) : 0,
+                            rf*sizeof(float), "partials", j)) fail = 1;
+            if (!result_row(ref_y.data()+j*Nq, got_y.data()+j*Nq, active ? Nq*sizeof(sycl::half) : 0,
+                            Nq*sizeof(sycl::half), "output", j)) fail = 1;
+        }
+        if (!same_cache(q, b.kc[0], b.kc[1], b.kvn, "K")) fail = 1;
+        if (!same_cache(q, b.vc[0], b.vc[1], b.kvn, "V")) fail = 1;
+        if (fail) break;
+        std::printf("PASS partials + output + guards + final K/V byte-identical\n");
+        if (!c.time) continue;
+        for (int i = 0; i < 3; ++i) group();
+        q.wait_and_throw();
+        constexpr int reps = 40;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < reps; ++i) group();
+        q.wait_and_throw();
+        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+        std::printf("%.1f us/group (append + partial + combine)\n", us);
+    }
+    b.free(q);
+    return fail;
+}
+
+// Compare the production per-lane sequence (including its explicit preappend) with
+// one packed group. Plan uploads and parity copies are outside the measured loop.
+int run_tp_group() {
+    constexpr uint32_t nq = 12, nkv = 2, Nq = nq * HD, Nkv = nkv * HD;
+    constexpr uint32_t width[] = {2, 5, 3, 6}, pos[] = {8192+15, 32768-2, MAXC-18, 16384-1};
+    constexpr uint32_t cap[] = {12288, 36864, MAXC, 24576}, slot = 1;
+    sycl::queue q{sycl::default_selector_v, sycl::property_list{sycl::property::queue::in_order{}}};
+    const uint64_t rf = fa2_decode_rows_partials_floats(nq, nkv, HD, MAXC);
+    RowsBufs b(q, rf, 8, nkv, 2);
+    std::mt19937 rng(2702);
+    std::uniform_real_distribution<float> sample(-1.f, 1.f);
+    auto fill = [&](sycl::half* dst, size_t n) {
+        std::vector<sycl::half> h(n);
+        for (auto& v : h) v = sycl::half(sample(rng));
+        q.memcpy(dst, h.data(), n * sizeof(h[0])).wait_and_throw();
+    };
+    fill(b.kmaster, b.kvn); fill(b.vmaster, b.kvn);
+    fill(b.qi, RowsBufs::R*Nq); fill(b.ki, RowsBufs::R*Nkv); fill(b.vi, RowsBufs::R*Nkv);
+    void* tables[4];
+    for (auto& table : tables) table = sycl::malloc_device<char>(kFaDecodeRowsTableBytes, q);
+    int fail = 0;
+    for (uint32_t G : {2u, 4u}) {
+        b.reset(q, 2*G);
+        FaDecodeRowsPlan lane[4], group;
+        FaDecodeRow rows[RowsBufs::R];
+        uint32_t R = 0, off[4], ends[RowsBufs::R];
+        for (uint32_t g = 0; g < G; ++g) {
+            off[g] = R;
+            for (uint32_t i = 0; i < width[g]; ++i, ++R) {
+                rows[R] = {b.kc[g], b.vc[g], uint64_t(cap[g])*Nkv, pos[g]+i, cap[g], FaDecodeKind::kXmx};
+                ends[R] = pos[g]+width[g];
+            }
+            // Capacities differ: layer 1 starts at a different offset in each lane.
+            if (!fa2_decode_rows_plan(q, rows+off[g], width[g], nq, nkv, HD, rf, tables[g], lane[g]) ||
+                lane[g].desc[1].n != width[g]) { fail = 1; break; }
+            for (uint32_t j = off[g]; j < R; ++j) { rows[j].k_base = b.kc[G+g]; rows[j].v_base = b.vc[G+g]; }
+        }
+        if (fail) break;
+        auto plan = [&](uint64_t slice) { return fa2_decode_rows_plan(q, rows, R, nq, nkv, HD, slice, b.table, group, ends, slot+1); };
+        // Malformed slice or reused cache must reject the whole group before submission.
+        ++ends[1];
+        if (plan(rf)) { fail = 1; break; }
+        --ends[1];
+        const auto valid_rows = std::vector<FaDecodeRow>(rows, rows + R);
+        auto rejects_alias = [&](uint32_t lane, sycl::half* base, bool use_v) {
+            for (uint32_t j = off[lane]; j < off[lane]+width[lane]; ++j)
+                (use_v ? rows[j].v_base : rows[j].k_base) = base;
+            const bool rejected = !plan(rf);
+            std::copy(valid_rows.begin(), valid_rows.end(), rows);
+            return rejected;
+        };
+        // Same lane, cross-lane K/K, cross-lane K/V (only layer 1 overlaps), wrapped endpoint.
+        if (!rejects_alias(0, rows[0].k_base+1, true) || !rejects_alias(1, rows[0].k_base+1, false) ||
+            !rejects_alias(1, rows[0].v_base+2*rows[0].layer_stride-1, false) ||
+            !rejects_alias(1, reinterpret_cast<sycl::half*>(UINTPTR_MAX-1), true)) { fail = 1; break; }
+        for (uint32_t j = 0; j < width[0]; ++j) rows[j].layer_stride = UINT64_MAX;
+        if (plan(rf)) { fail = 1; break; }
+        std::copy(valid_rows.begin(), valid_rows.end(), rows);
+        rows[R-1].kind = FaDecodeKind::kVec;
+        if (plan(rf)) { fail = 1; break; }
+        rows[R-1].kind = FaDecodeKind::kXmx;
+        if (plan(1) || !plan(rf)) { fail = 1; break; }
+        auto baseline = [&] {
+            for (uint32_t g = 0; g < G; ++g) {
+                const uint32_t o = off[g], sp = pos[g], T = width[g], mc = cap[g];
+                const auto ki = b.ki + o*Nkv, vi = b.vi + o*Nkv;
+                auto kc = b.kc[g] + uint64_t(slot)*mc*Nkv, vc = b.vc[g] + uint64_t(slot)*mc*Nkv;
+                q.parallel_for(sycl::range<1>(T*Nkv), [=](sycl::id<1> id) {
+                    const size_t j = id[0], dst = ((j / HD % nkv)*mc + sp + j/Nkv)*HD + j%HD;
+                    kc[dst] = ki[j]; vc[dst] = vi[j];
+                });
+                full_attention_fa2_decode_rows_shared(q, lane[g], b.qi+o*Nq, ki, vi, b.y_ref+o*Nq, b.part_rows+o*rf, slot, sp+T);
+            }
+        };
+        auto packed = [&] { full_attention_fa2_decode_rows(q, group, b.qi, b.ki, b.vi, b.y_rows, b.part_rows, slot); };
+        // Include unused partials and output guard slots in the comparison.
+        const size_t pb = RowsBufs::R*rf*sizeof(float), yb = RowsBufs::R*Nq*sizeof(sycl::half);
+        std::vector<unsigned char> ref(pb), got(pb);
+        std::vector<unsigned char> yref(yb), ygot(yb);
+        q.memset(b.part_rows, ref_poison, pb); q.memset(b.y_ref, ref_poison, yb); q.memset(b.y_rows, test_poison, yb);
+        baseline(); q.memcpy(ref.data(), b.part_rows, pb).wait_and_throw();
+        q.memset(b.part_rows, test_poison, pb); packed(); q.memcpy(got.data(), b.part_rows, pb);
+        q.memcpy(yref.data(), b.y_ref, yb); q.memcpy(ygot.data(), b.y_rows, yb).wait_and_throw();
+        const size_t ps = rf*sizeof(float), ys = Nq*sizeof(sycl::half);
+        for (uint32_t j = 0; j < RowsBufs::R; ++j) {
+            if (!result_row(ref.data()+j*ps, got.data()+j*ps, j < R ? active_partial_bytes(group, j) : 0,
+                            ps, "partials", j)) fail = 1;
+            if (!result_row(yref.data()+j*ys, ygot.data()+j*ys, j < R ? ys : 0, ys, "output", j)) fail = 1;
+        }
+        for (uint32_t g = 0; g < G; ++g)
+            if (!same_cache(q, b.kc[g], b.kc[G+g], b.kvn, "K") || !same_cache(q, b.vc[g], b.vc[G+g], b.kvn, "V")) fail = 1;
+        if (fail) break;
+        auto time = [&](auto submit) {
+            for (int i = 0; i < 3; ++i) submit();
+            q.wait_and_throw();
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 40; ++i) submit();
+            q.wait_and_throw();
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-start).count()/40;
+        };
+        const double old_us = time(baseline), new_us = time(packed);
+        std::printf("PASS %u lanes %u rows exact; %.1f per-lane vs %.1f packed us/group\n", G, R, old_us, new_us);
+    }
+    if (fail) std::puts("FAIL --tp-group plan or byte parity (requires widened combine)");
+    for (auto table : tables) sycl::free(table, q);
+    b.free(q);
+    return fail;
+}
+
+// --tp-tail: time the two per-layer leaves on one card (plan upload is once per
+// piece, not per layer). Periodic prefix allows an inexpensive double oracle:
+// identical keys/values have exactly their multiplicity in the softmax sum.
+int run_tp_tail() {
+    constexpr uint32_t nq = 12, nkv = 2, Nq = nq * HD, Nk = nkv * HD, cap = 49152, period = 127, R = 16;
+    DeviceAllocator alloc;
+    if (auto err = alloc.init(""); !err.empty()) { std::printf("%s\n", err.c_str()); return 1; }
+    sycl::queue q{alloc.queue().get_context(), alloc.device(), sycl::property_list{
+        sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}};
+    KvCache cache;
+    if (auto err = cache.init(alloc, {1, nkv, cap, HD}); !err.empty()) { std::printf("%s\n", err.c_str()); return 1; }
+    const auto rf = fa2_decode_rows_partials_floats(nq, nkv, HD, cap);
+    // One cache, independently reseeded per arm. No model or logits allocations.
+    auto* io = sycl::malloc_device<sycl::half>(R*(2*Nq + 2*Nk), q);
+    auto* partials = sycl::malloc_device<float>(R*rf, q);
+    auto* table = sycl::malloc_device<char>(kFaDecodeRowsTableBytes, q);
+    if (!io || !partials || !table) {
+        std::puts("FAIL: tail workspace allocation");
+        sycl::free(io, q); sycl::free(partials, q); sycl::free(table, q);
+        return 1;
+    }
+    auto *qi = io, *ki = qi + R*Nq, *vi = ki + R*Nk, *y = vi + R*Nk;
+    std::mt19937 rng(27);
+    std::uniform_real_distribution<float> dist(-1, 1);
+    auto random = [&](size_t n) {
+        std::vector<sycl::half> v(n);
+        for (auto& x : v) x = sycl::half(dist(rng));
+        return v;
+    };
+    auto pk = random(period * Nk), pv = random(period * Nk), hq = random(R * Nq), hk = random(R * Nk), hv = random(R * Nk);
+    // Make fresh tokens matter even at 46K: a shared score component (10)
+    // amplifies their distinct values. Future leakage is not lost in rounding.
+    for (size_t i = 0; i < hq.size(); i += HD) hq[i] = sycl::half(8.f);
+    for (size_t i = 0; i < hk.size(); i += HD) hk[i] = sycl::half(20.f);
+    q.memcpy(qi, hq.data(), hq.size()*2); q.memcpy(ki, hk.data(), hk.size()*2); q.memcpy(vi, hv.data(), hv.size()*2);
+    std::vector<sycl::half> plane(size_t(cap) * HD);
+    auto seed = [&](sycl::half* dst, const auto& pattern) {
+        for (uint32_t h = 0; h < nkv; ++h) {
+            for (uint32_t i = 0; i < cap; ++i)
+                std::copy_n(pattern.data() + ((i % period)*nkv + h)*HD, HD, plane.data() + size_t(i)*HD);
+            q.memcpy(dst + size_t(h)*cap*HD, plane.data(), plane.size()*2).wait_and_throw();
+        }
+    };
+    int fail = 0;
+    for (auto [start, T] : {std::pair{8192u,2u}, {8220u,7u}, {30114u,7u}, {46516u,7u}, {cap-31,16u}}) {
+        std::vector<FaDecodeRow> rows(T);
+        for (uint32_t t = 0; t < T; ++t) rows[t] = {cache.k_ptr(), cache.v_ptr(), size_t(cap)*Nk, start+t, cap, FaDecodeKind::kXmx};
+        FaDecodeRowsPlan plan;
+        if (!fa2_decode_rows_plan(q, rows.data(), T, nq, nkv, HD, rf, table, plan) || plan.desc[1].n != T) {
+            std::puts("FAIL: expected all-XMX rows plan (use IE_FA2_COMBINE_SPLIT=16)");
+            fail = 1;
+            break;
+        }
+        std::vector<double> ref(T*Nq);
+        for (uint32_t t = 0; t < T; ++t) for (uint32_t h = 0; h < nq; ++h) {
+            auto* out = ref.data() + t*Nq + h*HD;
+            double sum = 0;
+            for (uint32_t i = 0; i <= period+t; ++i) {
+                const bool fresh = i >= period;
+                const auto off = ((fresh ? i-period : i)*nkv + h/(nq/nkv))*HD;
+                const auto* k = (fresh ? hk : pk).data() + off;
+                const auto* v = (fresh ? hv : pv).data() + off;
+                double dot = 0;
+                for (uint32_t d = 0; d < HD; ++d) dot += double(float(hq[t*Nq+h*HD+d])) * float(k[d]);
+                const double weight = std::exp(dot/16) * (fresh ? 1 : start/period + (i < start%period));
+                sum += weight;
+                for (uint32_t d = 0; d < HD; ++d) out[d] += weight * float(v[d]);
+            }
+            for (uint32_t d = 0; d < HD; ++d) out[d] /= sum;
+        }
+        std::vector<sycl::half> ys[2];
+        double us[2], rel[2];
+        for (int arm = 0; arm < 2; ++arm) {
+            seed(cache.k_ptr(), pk); seed(cache.v_ptr(), pv);
+            auto run = [&] {
+                if (!arm) return full_attention_fa2_prefill_tile_gemma(q, qi, ki, vi, cache.k_ptr(), cache.v_ptr(),
+                                                                       y, T, start, nq, nkv, HD, cap, 0);
+                cache.append(q, 0, start, T, ki, vi);
+                return full_attention_fa2_decode_rows_shared(q, plan, qi, ki, vi, y, partials, 0, start+T);
+            };
+            q.memset(y, 0xff, T*Nq*sizeof(*y));  // missing writes must not inherit the other arm's output
+            run().wait_and_throw();
+            ys[arm].resize(T*Nq);
+            q.memcpy(ys[arm].data(), y, T*Nq*sizeof(*y)).wait_and_throw();
+            // Only live rows must match; XMX deliberately zeroes 15 inactive rows.
+            auto appended = [&](const sycl::half* base, const auto& input) {
+                std::vector<sycl::half> v(T*HD);
+                for (uint32_t h = 0; h < nkv; ++h) {
+                    q.memcpy(v.data(), base + (size_t(h)*cap + start)*HD, v.size()*sizeof(*y)).wait_and_throw();
+                    for (uint32_t t = 0; t < T; ++t)
+                        if (std::memcmp(v.data()+t*HD, input.data()+t*Nk+h*HD, HD*sizeof(*y))) return false;
+                }
+                return true;
+            };
+            if (!appended(cache.k_ptr(), hk) || !appended(cache.v_ptr(), hv)) {
+                std::printf("FAIL: live KV append prefix=%u T=%u arm=%d\n", start, T, arm);
+                fail = 1;
+            }
+            constexpr int reps = 10;
+            auto begin = q.single_task([] {});
+            sycl::event end;
+            for (int i = 0; i < reps; ++i) end = run();
+            end.wait_and_throw();
+            using stamp = sycl::info::event_profiling::command_end;
+            us[arm] = (end.get_profiling_info<stamp>() - begin.get_profiling_info<stamp>()) * 1e-3 / reps;
+        }
+        // Worst per-(query,head) relative L2, including nonfinite rejection.
+        auto error = [&](const auto& actual, const auto& oracle) {
+            double worst = 0;
+            for (size_t i = 0; i < ref.size(); i += HD) {
+                double err = 0, norm = 0;
+                for (size_t d = i; d < i+HD; ++d) {
+                    const double v = static_cast<double>(oracle[d]), delta = double(float(actual[d])) - v;
+                    norm += v*v; err += delta*delta;
+                }
+                const double r = std::sqrt(err/norm);
+                if (!std::isfinite(r)) return std::numeric_limits<double>::infinity();
+                worst = std::max(worst, r);
+            }
+            return worst;
+        };
+        for (int arm = 0; arm < 2; ++arm) rel[arm] = error(ys[arm], ref);
+        std::printf("prefix=%u T=%u tilew/rows us %.1f/%.1f (%.2fx), worst relL2 vs fp64 %.3g/%.3g, rows vs tilew %.3g\n",
+                    start, T, us[0], us[1], us[0]/us[1], rel[0], rel[1], error(ys[1], ys[0]));
+        fail |= rel[0] > kXmxRelBound || rel[1] > kXmxRelBound;
+    }
+    sycl::free(io, q); sycl::free(partials, q); sycl::free(table, q);
+    return fail;
 }
 
 int run_rows(bool bench) {
@@ -486,6 +875,9 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") return run(nullptr, true);
     if (argc > 1 && std::string(argv[1]) == "--cbench") return run_cbench();
     if (argc > 1 && std::string(argv[1]) == "--xmx") return run_xmx();
+    if (argc > 1 && std::string(argv[1]) == "--tp-group") return run_tp_group();
+    if (argc > 1 && std::string(argv[1]) == "--tp-tail") return run_tp_tail();
+    if (argc > 1 && std::string(argv[1]) == "--tp-xmx-rows") return run_tp_xmx_rows();
     if (argc > 1 && std::string(argv[1]) == "--rows") return run_rows(false);
     if (argc > 1 && std::string(argv[1]) == "--rows-bench") return run_rows(true);
     const std::string self = argv[0];

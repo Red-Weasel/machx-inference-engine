@@ -289,6 +289,12 @@ class ([New in v0.2.6](#new-in-v026)).
 On the two-card 27B preset, Q8_0 and Q6_K each made 8/8 expected tool calls with two requests in flight. Both also honored a named tool choice on a solo sampled request. In three greedy coding tasks with reasoning off, both passed the retry decorator and failed the same reversed-range and rollback-DSU tests. Median per-request decode across those three coding answers was 32.4 tok/s for Q8_0 and 38.1 for Q6_K. (Those two figures are from before v0.2.52, when a request with tools ran without draft rounds.) With reasoning enabled at seed 19, each passed an additional tool call. On the range fix, Q8_0 exhausted its 3,072-token budget before producing code. Q6_K finished in 1,237 tokens and still failed the reversed-range check. These small samples support a speed-oriented Q6_K choice for cached conversations.
 
 <a id="new-in-v0254"></a>
+## Serving updates on main (after v0.2.54)
+
+- **Qwen3.8-27B Q8_0, two Arc Pro B70s:** six sequential greedy requests of 160 output tokens each measured **27.3 tok/s end to end** with plain tensor-parallel decode vs **54.9 tok/s** at a fixed four-row speculative verification width, with identical replies on those fixtures. These are single-chat rates, not four-chat aggregate. A bounded draft window and removal of an unused draft prediction also improve the serial speculative path. See [server controls](SERVER_CONTROLS.md) for long-context attention, opt-in exact grouped projection and bounded host prefix recovery.
+- **Shared cache and lanes:** guarded lane admission, iterative deep-prefix cleanup and copy-lifetime fencing; a [live eviction regression](tools/q27_cache_lifetime.py) verifies that a continuing reply survives replacement of its cached prefix.
+- **Inkling 2 Mini:** a [serving review](docs/inkling2/SERVING_REVIEW.md) measures one-chat and concurrent performance and identifies a missed prefix-reuse opportunity. No Inkling runtime or default change is included in this update.
+
 ## 🆕 New in v0.2.54
 
 ### Qwen3.8-27B: the draft head remembers the conversation

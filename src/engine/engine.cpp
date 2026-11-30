@@ -43,6 +43,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <filesystem>
 #include <random>
 #include <fstream>
@@ -4246,8 +4247,21 @@ namespace {
 // Shared by the 80B-next and crown-Q8-split paths (identical per-card contract).
 template <class Model>
 uint32_t fleet_cache_restore(Model& m, FleetPrefixCache& cache,
-                             const std::vector<int32_t>& ids, const char* tag) {
+                             const std::vector<int32_t>& ids, const char* tag, double* restore_ms = nullptr,
+                             bool* cold_reset_done = nullptr) {
+    if (cold_reset_done) *cold_reset_done = false;
     auto hit = cache.find_longest_match(ids);
+    if constexpr (std::is_same_v<Model, Qwen35SplitModel>) {
+        if (cache.cold_enabled()) {
+            const auto start = std::chrono::steady_clock::now();
+            uint32_t restored = 0;
+            if (cache.restore_cold_if_deeper(m, ids, hit.match_len, restored)) {
+                if (restore_ms) *restore_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+                if (cold_reset_done) *cold_reset_done = restored == 0;
+                return restored; // zero only after a checked two-shard reset; never try another hit
+            }
+        }
+    }
     const uint32_t cap = uint32_t(ids.size()) - 1;   // always leave >=1 token to prefill
     const uint32_t M   = std::min<uint32_t>(hit.match_len, cap);
     if (!(M > 0 && hit.kv && hit.dn)) return 0;
@@ -4262,6 +4276,8 @@ uint32_t fleet_cache_restore(Model& m, FleetPrefixCache& cache,
             if (m.dev_has_dn(d)) return 0;
     DeviceFleet* fleet = m.fleet();
     std::string emsg;
+    using Clock = std::chrono::steady_clock;
+    const auto start = restore_ms ? Clock::now() : Clock::time_point{};
     for (uint32_t dev = 0; dev < m.n_devices(); ++dev) {
         sycl::queue& dq = fleet->dev(dev).queue();
         if (m.dev_has_kv(dev)) {
@@ -4273,6 +4289,7 @@ uint32_t fleet_cache_restore(Model& m, FleetPrefixCache& cache,
             if (auto e = m.dn_state(dev).copy_from(dq, *(*hit.dn)[dev]); !e.empty()) { emsg = e; break; }
         }
     }
+    if (restore_ms) *restore_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     if (emsg.empty()) return M;
     std::fprintf(stderr, "[%s] restore failed (%s); full prefill\n", tag, emsg.c_str());
     return 0;
@@ -5353,6 +5370,7 @@ GenerateResult Engine::q35m_generate_lanes(const std::string& prompt, const Samp
                      vis.spans.size(), vis.pos3.size() / 3, vis.delta,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
+    if (!q35m_) rq.restore_ms = &res.restore_ms;   // 27B only; run waits for all prepare work on this request
     const LanesResult lr = (q35m_ ? q35m_->serve : q27_->serve)->run(rq, on_token);   // (P4 B18: the 27B's lanes too)
     res.text = lr.text;
     res.answer_start = lr.answer_start;
@@ -5495,7 +5513,7 @@ public:
             // sized itself with the lanes idle (an eager-sized cache beside a filling lane paged the cards: 4 s stalls)
             const bool had = m_.lane_ready(lane);
             if (auto e = m_.lane_ensure(lane); !e.empty()) return e;
-            if (!had && cache_) {   // (under the serve's lock, like every cache_ use of this class)
+            if (!had && cache_) {   // Q27's exclusive serial turn, not the scheduler mutex
                 const uint64_t before = cache_->config().max_dev_bytes;
                 cache_->fit_budget(free_vram_min(), uint64_t(2) << 30);
                 std::fprintf(stderr, "[27b-split-cache] lane %u filled: the cache's budget %.2f -> %.2f GB a card (what the cards hold "
@@ -5511,8 +5529,9 @@ public:
             return m_.set_lane_vision(lane, v.rows.data(), v.spans, v.pos3.data(), uint32_t(v.pos3.size() / 3), v.delta);
         }
         m_.clear_lane_vision(lane);   // (a text request after an image one: the text path's rope, no splice)
-        reused = cache_ ? fleet_cache_restore(m_, *cache_, *rq.ids, "27b-split-cache") : 0;
-        if (!reused) m_.reset_state();   // a new sequence (a failed restore's half-copied state goes too)
+        bool cold_reset_done = false;
+        reused = cache_ ? fleet_cache_restore(m_, *cache_, *rq.ids, "27b-split-cache", rq.restore_ms, &cold_reset_done) : 0;
+        if (!reused && !cold_reset_done) m_.reset_state(); // ordinary miss or hot-restore failure
         return {};
     }
     LanesPlan plan(const LanesRequest& rq, uint32_t reused) override { return q27_plan(ops(rq, reused), reused, uint32_t(rq.ids->size())); }
@@ -5524,6 +5543,8 @@ public:
     }
     uint32_t cache_peek(const LanesRequest& rq) const override {
         if (!cache_ || rq.vision) return 0;
+        // Q27 drains every serial turn: no callback peeks during mutation. A
+        // drain-free prepare/mark must add a cache lock before enabling it.
         const uint32_t M = cache_->peek_longest_match(*rq.ids);
         return M < rq.ids->size() ? M : 0u;
     }
@@ -5891,6 +5912,9 @@ private:
 // one group per card, the cards pipelined; 16 = one group of every decoding lane, the cards in sequence).
 std::string Engine::q27_lanes_init() {
     Qwen35SplitModel& m = qwen35_split_model_;
+    const char* cold = std::getenv("IE_QWEN35_LANES_COLD_PREFIX");
+    if (cold && std::strcmp(cold,"1")==0 && prompt_cache_on_ && !opts_.int8_kv && m.tensor_parallel() && m.n_devices()==2)
+        fleet_cache_.enable_q27_cold();
     const uint32_t pf = q27_prefill_chunk(opts_.max_ctx, std::getenv("IE_QWEN35_PREFILL_CHUNK"));
     const bool pipeline = !std::getenv("IE_QWEN35_NO_PIPELINE") &&
                           !(std::getenv("IE_QWEN35_PIPELINE") && std::atoi(std::getenv("IE_QWEN35_PIPELINE")) == 0);   // (generate's rule)
@@ -5978,6 +6002,12 @@ std::string Engine::q27_lanes_init() {
             // 36 ms step). IE_QWEN35_ROUND_CTX_BUDGET (0 = no limit).
             so.draft_ctx_budget = 100000;
             if (const char* v = std::getenv("IE_QWEN35_ROUND_CTX_BUDGET")) so.draft_ctx_budget = uint64_t(std::max(0ll, std::atoll(v)));
+            else if (const char* adaptive = std::getenv("IE_QWEN35_ROUND_CTX_ADAPTIVE");
+                     adaptive && std::strcmp(adaptive, "1") == 0 && lm->rows() && m.rows_all_q8() &&
+                     m.tensor_parallel() && round_lanes >= 2 && so.draft_max >= 2 && so.draft_max <= round_lanes) {
+                so.q27_cluster_policy = true;
+                std::fprintf(stderr, "[qwen35split] adaptive round context policy ON for complete Q8 TP decode groups\n");
+            }
             std::string per_card;
             for (uint32_t d = 0; d < m.n_devices(); ++d) {
                 char b[64];
@@ -7387,7 +7417,7 @@ GenerateResult Engine::generate(const std::string& prompt,
     // P4 B48. Rows a round: --spec-k when given, else 3 as on the lanes (2026-10-21, one request, tok/s K=2 / 3 / 4: Q4_K_M
     // 37.7 / 38.9 / 37.5, Q6_K 31.2 / 34.7 / 33.5, Q8_0 26.8 / 29.4 / 30.1; replies equal at every K).
     if (q27_step) {
-        if (auto m = qwen35_split_model_.spec_step_init(opts_.spec_k_set ? opts_.spec_k : 3u); !m.empty())
+        if (auto m = qwen35_split_model_.spec_step_init(opts_.spec_k_set ? opts_.spec_k : 3u, !opts_.spec_k_set); !m.empty())
             std::fprintf(stderr, "[spec-step] %s -- plain decode\n", m.c_str());
         else {
             qwen35_split_model_.spec_step_reset();

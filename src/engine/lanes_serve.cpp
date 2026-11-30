@@ -496,6 +496,7 @@ const std::vector<std::string>& LanesServe::pieces() {
 // The pipe's done callback (the last stage's thread): a prefill piece landed, or a decode step's row is sampled here.
 void LanesServe::on_done(uint32_t li) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (cluster_pending_) { cluster_pending_ = false; ++cluster_drops_; }
     struct Kick { LanesServe* s; ~Kick() { s->fifo_kick(); } } kick{this};   // (P4 B15; runs with mu still held)
     Lane& l = lanes_[li];
     if (!l.busy || l.phase == Lane::Phase::kDone) return;
@@ -515,7 +516,9 @@ void LanesServe::on_done_rows(std::span<const uint32_t> lanes) {
     struct Kick { LanesServe* s; ~Kick() { s->fifo_kick(); } } kick{this};
     const auto t_cb = Clock::now();
     draft_collect_ = true;   // (flush_drafts at the end: the group's lanes that go on with a round draft together)
-    struct Flush { LanesServe* s; ~Flush() { s->flush_drafts(); } } flush{this};
+    const bool matched = o_.q27_cluster_policy && begin_cluster(lanes);
+    const auto tokens_before = tokens_;
+    struct Flush { LanesServe* s; ~Flush() { s->cluster_collect_ = false; s->flush_drafts(); s->cluster_override_ = -1; } } flush{this};
     std::vector<uint32_t> dec;
     dec.reserve(lanes.size());
     for (uint32_t li : lanes) {
@@ -549,6 +552,7 @@ void LanesServe::on_done_rows(std::span<const uint32_t> lanes) {
         for (size_t i = 0; i < dec.size(); ++i) step_sampled(lanes_[dec[i]], dec[i], picks[i], err);
         quota_kick();   // (P4 B36 (C): after the group's next steps went in)
     }
+    if (o_.q27_cluster_policy) finish_cluster(lanes, matched, tokens_ - tokens_before);
     const double ms = ms_since(t_cb);
     for (uint32_t li : lanes) lanes_[li].cb_ms += ms;
 }
@@ -627,6 +631,7 @@ void LanesServe::decode_next(Lane& l, uint32_t li) {
     if (l.want_stop) { end_lane(l, "abort", /*lost=*/l.redo_n != 0); return; }   // (rows not rolled back: the lane is forgotten)
     if (pause_ || stopping_) { l.parked = true; cv_.notify_all(); return; }
     // (2026-11-29: inside a group's callback, a lane that will run a round waits for the others: one draft for them all)
+    if (cluster_collect_) { draft_wait_.push_back(li); return; }
     if (draft_collect_ && !l.redo_n && l.phase == Lane::Phase::kDecode && draft_ok(l)) { draft_wait_.push_back(li); return; }
     submit(l, li);
     cv_.notify_all();
@@ -721,7 +726,60 @@ void LanesServe::round_samplers(const Lane& l, const std::vector<int32_t>& ids, 
 
 // ---- 2026-10-21: MTP draft rounds (mu held throughout) -------------------------------------------------------------------------
 
-bool LanesServe::draft_ok(const Lane& l) const {
+// Only the single-stage rows pipe is opted in. Its stage cannot dequeue the
+// next group until this callback returns. Never wait for a missing sibling.
+bool LanesServe::begin_cluster(std::span<const uint32_t> lanes) {
+    if (lanes.size() < 2 || lanes.size() != busy() || turn_busy_ || turn_waiters_ ||
+        !fifo_.empty() || pause_ || stopping_ || o_.look) return false;
+    bool matched = cluster_pending_ && cluster_turn_ == turns_ &&
+        std::equal(lanes.begin(), lanes.end(), cluster_group_.begin(), cluster_group_.end());
+    uint64_t sum = 0;
+    for (uint32_t li : lanes) {
+        const Lane& l = lanes_[li];
+        if (l.phase != Lane::Phase::kDecode || l.want_stop || l.parked || !draft_ok(l, true)) return false;
+        sum += l.pos;
+        matched &= bool(l.draft_n) == cluster_round_;
+    }
+    cluster_collect_ = sum >= Q27ClusterPolicy::probe_floor;
+    return cluster_collect_ && matched;
+}
+
+void LanesServe::finish_cluster(std::span<const uint32_t> lanes, bool matched, uint64_t emitted) {
+    // Every surviving lane has now sampled/committed and, for a round, kept
+    // its recurrent state. No work for the next cycle has been submitted.
+    bool full = cluster_collect_ && draft_wait_.size() == lanes.size();
+    uint64_t sum = 0;
+    if (full) for (uint32_t li : lanes) {
+        full &= draft_ok(lanes_[li], true);
+        sum += lanes_[li].pos;
+    }
+    const bool legacy = sum <= o_.draft_ctx_budget;
+    const uint64_t band = Q27ClusterPolicy::band(sum, o_.draft_ctx_budget);
+    if (cluster_pending_) {
+        if (matched && full && band == cluster_band_ && emitted) {
+            cluster_policy_.observe(cluster_round_, ms_since(cluster_start_), emitted);
+            ++cluster_samples_[cluster_round_];
+        } else ++cluster_drops_;
+        cluster_pending_ = false;
+    }
+    if (!full) {
+        // Some lanes ended or ran out of room: no trial and no batch draft
+        // for a short tail. The next complete group may resume normally.
+        if (cluster_collect_) cluster_override_ = 0;
+        return;
+    }
+    if (turns_ != cluster_turn_ || band != cluster_band_ ||
+        !std::equal(lanes.begin(), lanes.end(), cluster_group_.begin(), cluster_group_.end())) {
+        cluster_policy_.reset(legacy);
+        cluster_group_.assign(lanes.begin(), lanes.end()); cluster_band_ = band; cluster_turn_ = turns_;
+    }
+    cluster_round_ = cluster_policy_.issue();
+    cluster_override_ = int(cluster_round_);
+    cluster_pending_ = true;
+    cluster_start_ = Clock::now(); // includes flush_drafts, pipe work, sampling, commit and keep
+}
+
+bool LanesServe::draft_ok(const Lane& l, bool ignore_budget) const {
     // A round samples all its rows before any token commits. A guarded request drafts only where the arch samples a
     // round's rows one by one against a guard that advances between them (draft_guarded; draft_landed gives it a copy of
     // the lane's guard); elsewhere it takes plain steps. (2026-11-28: plain steps for every request with tools cost the
@@ -731,6 +789,8 @@ bool LanesServe::draft_ok(const Lane& l) const {
     if (V < 2 || decoding() > o_.draft_max) return false;
     const uint32_t room = std::min(l.max_new - l.n_new, l.cap > l.pos ? l.cap - l.pos : 0u);   // a row may give one id
     if (room < V) return false;
+    if (ignore_budget) return true;
+    if (cluster_override_ >= 0) return cluster_override_ != 0;
     if (o_.draft_ctx_budget) {   // (the note at Options::draft_ctx_budget)
         uint64_t sum = 0;
         for (const Lane& x : lanes_) if (x.busy && x.phase == Lane::Phase::kDecode) sum += x.pos;
@@ -779,7 +839,7 @@ void LanesServe::flush_drafts() {
     draft_collect_ = false;
     std::vector<uint32_t> w;
     w.swap(draft_wait_);
-    if (w.size() >= 2) {
+    if (w.size() >= 2 && cluster_override_ != 0) {
         std::vector<int32_t> next(w.size());
         std::vector<uint32_t> pos(w.size());
         for (size_t i = 0; i < w.size(); ++i) { next[i] = lanes_[w[i]].next; pos[i] = lanes_[w[i]].pos; }
@@ -869,6 +929,7 @@ void LanesServe::step_sampled(Lane& l, uint32_t li, int32_t id, const std::strin
     l.next = id;
     if (l.want_stop) { end_lane(l, "abort", false); return; }
     if (pause_ || stopping_) { l.parked = true; cv_.notify_all(); return; }
+    if (cluster_collect_) { draft_wait_.push_back(li); return; }
     submit(l, li);
     cv_.notify_all();
 }
@@ -1076,7 +1137,10 @@ LanesResult LanesServe::run(const LanesRequest& rq, const LanesTokenFn& on_token
     Ds41NgramIndex look_idx;
     if (look_on) look_idx.reset(ids);
     auto alive = [&] { return !on_token || on_token(std::string_view{}); };   // the server's liveness probe (an empty piece)
-    auto fits = [&] { for (uint32_t i = 0; i < lanes_.size(); ++i) if (!lanes_[i].busy && lanes_[i].cap > T && m_.lane_usable(i)) return true; return false; };
+    // Before taking the turn inspect only scheduler-owned state. The model's
+    // lane_usable may walk the shared cache (or reclaim VRAM) while the
+    // current holder is inserting/evicting on a worker with mu_ unlocked.
+    auto fits = [&] { for (const auto& l : lanes_) if (!l.busy && l.cap > T) return true; return false; };
 
     std::unique_lock<std::mutex> lk(mu_);
     // 1. a lane, chosen under the serial turn; a prompt only the big lane holds waits for it
@@ -1092,7 +1156,16 @@ LanesResult LanesServe::run(const LanesRequest& rq, const LanesTokenFn& on_token
         if (stopping_ || !take_turn(lk, m_.serial_drains(Turn::kPrepare), Turn::kPrepare)) { r.finish_reason = "abort"; return r; }
         li = choose(ids, rq.sp.max_tokens);
         if (li >= 0) break;
+        // An idle lane may not fit in VRAM. Release the turn, then sleep until
+        // a lane is freed or it's time to recheck memory/client liveness. Do
+        // not drain the running pipe repeatedly on each decode notification.
+        const auto release_tick = tick_;
         release_turn(lk);
+        cv_.wait_for(lk, std::chrono::seconds(1), [&] { return stopping_ || tick_ != release_tick; });
+        if (!stopping_) {
+            lk.unlock(); const bool ok = alive(); lk.lock();
+            if (!ok) { r.finish_reason = "abort"; return r; }
+        }
     }
     const uint32_t lane = uint32_t(li);
     r.lane = lane;
@@ -1445,6 +1518,16 @@ std::string LanesServe::status_json() const {
         js.pop_back();
         js += ",\"mtp\":{\"rounds\":" + std::to_string(draft_rounds_) + ",\"drafted\":" + std::to_string(draft_drafted_) +
               ",\"followed\":" + std::to_string(draft_hits_) + "}}";
+    }
+    if (o_.q27_cluster_policy) {
+        js.pop_back();
+        js += ",\"cluster_draft\":{\"plain_cycles\":" + std::to_string(cluster_samples_[0]) +
+              ",\"round_cycles\":" + std::to_string(cluster_samples_[1]) + ",\"discarded\":" + std::to_string(cluster_drops_) +
+              ",\"last_group_size\":" + std::to_string(cluster_group_.size()) + ",\"band_start\":" + std::to_string(cluster_band_ / 2 * Q27ClusterPolicy::band_width) +
+              ",\"epoch_issued\":" + std::to_string(cluster_policy_.issued) + ",\"winner\":\"" + (cluster_policy_.winner ? "round" : "plain") +
+              "\",\"plain_probe_n\":" + std::to_string(cluster_policy_.cost[0].n) + ",\"round_probe_n\":" + std::to_string(cluster_policy_.cost[1].n) +
+              ",\"plain_ms_per_token\":" + std::to_string(cluster_policy_.cost[0].per_token()) +
+              ",\"round_ms_per_token\":" + std::to_string(cluster_policy_.cost[1].per_token()) + "}}";
     }
     return js;
 }

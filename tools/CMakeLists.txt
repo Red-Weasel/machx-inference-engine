@@ -420,6 +420,10 @@ add_executable(ling32_run ling32_run.cpp)
 target_link_libraries(ling32_run PRIVATE ie_core ie_sycl_flags)
 set_target_properties(ling32_run PROPERTIES OUTPUT_NAME "ie-ling32-run")
 
+add_executable(q27_tail_compare q27_tail_compare.cpp)
+target_link_libraries(q27_tail_compare PRIVATE ie_core ie_sycl_flags)
+set_target_properties(q27_tail_compare PROPERTIES OUTPUT_NAME "ie-q27-tail-compare")
+
 # P4 B18: the 27B split's request-lane steps (forward_stage pieces, forward_stage_rows groups of every size) against
 # --parallel 1's forward / forward_pipelined, bit for bit (GPU; the host rules are tests/unit/q27_lanes_test.cpp).
 add_executable(ie_q27_lanes_equiv q27_lanes_equiv_test.cpp)
@@ -809,3 +813,8 @@ set_target_properties(ie_xchg_bench PROPERTIES OUTPUT_NAME "ie-xchg-bench")
 add_executable(ie_graph_bench ie_graph_bench.cpp)
 target_link_libraries(ie_graph_bench PRIVATE ie_sycl_flags)
 set_target_properties(ie_graph_bench PROPERTIES OUTPUT_NAME "ie-graph-bench")
+
+# Standalone TP2 Q8_0-SoA exact-projection experiment; never part of the default build.
+add_executable(ie_q8_exact_projection EXCLUDE_FROM_ALL q8_exact_projection.cpp)
+target_link_libraries(ie_q8_exact_projection PRIVATE ie_core ie_sycl_flags)
+set_target_properties(ie_q8_exact_projection PROPERTIES OUTPUT_NAME "ie-q8-exact-projection")

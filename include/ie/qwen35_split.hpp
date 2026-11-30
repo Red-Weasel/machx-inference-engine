@@ -203,10 +203,11 @@ public:
     // without a forward. A sampled token that differs rolls the unused rows back (the DeltaNet checkpoints, the KV
     // lengths) and starts a new round. Every returned row is the model's own logits for that prefix, so the caller's
     // tokens are those of plain decode with the same sampler and seed.
-    //   spec_step_init(K)   V = K rows a round (2..16); allocates once.
+    //   spec_step_init(K)   K = total verify rows (one input + K-1 drafts, 2..16); allocates once.
+    // With implicit K only, IE_QWEN35_SERIAL_ROUND_ADAPT=1 opts into 2..6 rows for normal MTP rounds.
     //   spec_step_reset()   a new generation, or the model's state was restored / replaced: no pending rows, no hidden.
     //   spec_step_flush()   leave the model's state at the caller's position (before a stash, a snapshot, the end).
-    std::string spec_step_init(uint32_t K);
+    std::string spec_step_init(uint32_t K, bool implicit_k = false);
     // P4 B52: prompt-lookup drafts. The step keeps the token history (the prompt handed here, then every token it is
     // given); when the last tokens repeat an earlier span of at least IE_QWEN35_LOOKUP_MIN tokens (default 8), the
     // draft is what followed that span -- up to kLookRows - 1 tokens, verified in one forward -- instead of the MTP
@@ -503,15 +504,21 @@ private:
     // act_ready (P4 B21, T == 1 only): act_q8_[dev] already holds quantize_q8_1(A) from the previous sgemv on the same A
     // (q/k/v, gate/up): skip the identical re-quantize launch.
     sycl::event sgemv(uint32_t dev, const sycl::half* A, const SplitW& w,
-                      sycl::half* out, uint32_t K, uint32_t N, uint32_t T, bool act_ready = false);
+                      sycl::half* out, uint32_t K, uint32_t N, uint32_t T, bool act_ready = false,
+                      sycl::half* tail16_padding = nullptr);
     // P4 B18: sgemv with its spec-verify route (T 2..16, Q8_0-SoA: the batched int-dot) whatever spec_verify_gemv_ says
+    // Consume the current act_q8_ only; never produces or invalidates it.
+    sycl::event rows_q8_product(uint32_t dev, const SplitW& w, sycl::half* out, uint32_t K, uint32_t N, uint32_t T);
     sycl::event sgemv_rows(uint32_t dev, const sycl::half* A, const SplitW& w, sycl::half* out, uint32_t K, uint32_t N, uint32_t T);
     // P4 B21: quantize the T activation rows and run the c32 K-quant GEMV (any T; T = 1 is the decode kernel's instance)
     sycl::event kq_gemv(uint32_t dev, const sycl::half* A, const SplitW& w, sycl::half* out, uint32_t K, uint32_t N, uint32_t T,
                         bool act_ready = false);
 
-    // Enqueue one card's full layer stage for a prefill chunk (no waits/prof/ckpt;
-    // used by forward_pipelined — the serial forward keeps its own validated loop).
+    // Enqueue one card's prefill walk (forward_stage / forward_pipelined).
+    // IE_Q27_TP_TAIL_XMX=1: on a 12q/2kv HD256 TP shard with FP16 cache, a contiguous
+    // 2..16-row append at >=8192 cached positions may use split-K instead of tilew.
+    // Requires the lane rows workspace and 15 spare KV positions. Default off: FP16 P
+    // and split-K reduction are not tilew-bit-exact. See fa2_vec_pf_test --tp-tail.
     // mrope: the chunk's rope reads w.positions3 (rope_imrope3; the caller uploaded the slice), else w.positions.
     void stage_card_prefill(uint32_t dev, uint32_t T, uint32_t start_pos, bool mrope);
 
@@ -548,9 +555,21 @@ private:
     std::vector<void*>  rows_table_;
     std::vector<std::vector<void*>> round_tables_;   // [dev][lane slot in a rounds group] attention plan tables (2026-11-28)
     uint64_t            rows_partials_floats_ = 0;
+    // Per-draft conditional acceptance, shared policy for solo lanes and opt-in serial rounds.
+    struct RoundPolicy {
+        float acc[16] = {0.76f, 0.71f, 0.69f, 0.67f, 0.65f, 0.63f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f};
+        uint32_t rows(uint32_t max_rows) const;
+        void observe(uint32_t draft_index, bool matched); // zero based; only when the preceding prefix matched
+    };
     // P4 B48: spec_step's state.
     struct SpecStep {
-        uint32_t V = 0;                                   // rows a round (0 = not initialised)
+        MtpHead::Win win;                                 // serial-only; storage owned by the MTP head
+        uint64_t mtp_ids = 0;                             // draft IDs actually returned (excludes lookup)
+        uint32_t V = 0;                                   // normal MTP row ceiling (0 = not initialised)
+        RoundPolicy policy;
+        bool adaptive = false;
+        static constexpr uint32_t kAdaptiveMax = 6;
+        uint64_t width_rounds[kAdaptiveMax + 1] = {};     // adaptive normal rounds by total verify rows
         std::vector<Qwen35SpecCheckpoint> ckpts;          // [dev]
         std::vector<std::vector<uint32_t>> kvsnap;        // [dev][layer] KV lengths before the round
         sycl::half* d_hid = nullptr;                      // [V, H]     hidden rows of the last forward (head card)
@@ -564,7 +583,7 @@ private:
         uint64_t rounds = 0, hits = 0, plain = 0, cooldowns = 0;   // IE_QWEN35_PROFILE
         Ds41NgramIndex idx;                               // P4 B52: the token history, for lookup drafts
         bool     idx_on = false, look_round = false;
-        uint32_t cap = 0;                                 // rows the checkpoints / scratch hold (>= V)
+        uint32_t cap = 0;                                 // exact lookup row limit (checkpoint allocation >= cap and V)
         uint64_t look_rounds = 0, look_rows = 0, look_hits = 0;
         // P4 B52 (4): a FAST lookup round -- more rows than `cap`, run through the prefill kernels with no per-row
         // checkpoints; the state before the round is kept (snap_*) and, when a row is not followed, restored and the
@@ -603,9 +622,7 @@ private:
         std::vector<int32_t> pf_tok;
         uint32_t pf_n = 0, pf_pos0 = 0;
         static constexpr uint32_t kPfRows = 64;
-        // 2026-11-29: how often draft j was right when the drafts before it were (a running mean over the lane's rounds;
-        // the start: the head with its window on the model's own replies). lane_draft picks the round's rows from it.
-        float acc[16] = {0.76f, 0.71f, 0.69f, 0.67f, 0.65f, 0.63f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f};
+        RoundPolicy policy;
     };
     std::vector<LaneMtp> lmtp_;
     uint32_t lmtp_V_ = 0, lmtp_group_V_ = 0;

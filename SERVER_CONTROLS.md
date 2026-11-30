@@ -159,6 +159,27 @@ uses a local empty closed thinking block to prompt a direct answer; it is not
 a native vendor on/off flag. Its effort choices are independently documented
 in the [official GLM-5.3-Flash model card](https://huggingface.co/zai-org/GLM-5.3-Flash).
 
+## Fleet prompt-cache diagnostics
+
+Set `IE_FLEET_CACHE_TRACE=1` before loading the model to emit `[fleet-cache-trace]`
+decisions to stderr. Unset or any other value keeps the trace off. Lookup records give
+the prompt depth and deepest **saved endpoint** (not necessarily usable: an exact
+full-length DeltaNet match cannot be restored). Scheduler peeks are silent and do not
+touch LRU. Records contain counts and depths, never token IDs, hashes, or text.
+
+Each card reports its committed snapshot bytes (not total device memory), byte budget,
+and entry count/limit. `need_bytes` is the incoming snapshot size for budget admission,
+oversize skips and byte-pressure evictions; zero otherwise. Evictions report the victim
+depth and held bytes **before** removal, and distinguish insert byte pressure, a budget
+shrink, the entry limit and superseded ancestors. Insert records are **after** commit.
+A zero insert budget means count-only. Trace is for diagnosis, not throughput runs.
+
+On 27B request lanes the existing request timing now measures wall time across the
+per-card KV/DeltaNet restore copies (including queue waits), without enabling trace.
+It accumulates across re-prepares, excludes lookup, lane allocation/reset and fresh
+prefill, and is already included in aggregate prefill time. A miss or skipped match
+does not start a timer; a failed copy attempt still counts its elapsed time.
+
 ## Prompt cache: reply snapshots
 
 On the trie-backed prompt caches (the multi-card fleet caches — Qwen3-Next,
@@ -345,6 +366,7 @@ Each is on by default and read once per process; `=0` restores the previous path
 | `IE_DS41_PREFETCH`, `IE_DS41_LOOKAHEAD_PROBE` | v0.2.48, DeepSeek-V4.1: fetch the experts the next layer's router names one layer early (off; not faster); print how often that guess is right |
 | `IE_QWEN35_MTP_FULL_EMBD`, `IE_QWEN35_IQ_Q8` | v0.2.50, the 27B: `=1` the draft head keeps the whole embedding table (default: the draft vocabulary's rows); `=0` IQ4 tensors of a mixed file load as F16 (default: re-rounded to Q8_0, which keeps the lanes' shared steps on) |
 | `IE_QWEN35_ROUND_GROUPS`, `IE_QWEN35_ROUND_LANES` | v0.2.51, the 27B with `--spec` on one stage (both-cards mode, one card): `=0` each lane's draft round runs alone; the lanes that may share a round's step (default 2; more measured slower) |
+| `IE_QWEN35_ROWS_EXACT_XMX`, `IE_QWEN35_ROWS_XMX_PAIRED` | Non-default Qwen27 TP2 experiment. Requires exact-XMX `=1` **and** `IE_QWEN35_ROWS_S8_MIN=0`. Inside that arm only, tested FFN single products at 9–16 rows use paired XMX; set `IE_QWEN35_ROWS_XMX_PAIRED=0` for original XMX. [Regression and server A/B](tools/q27_projection_arm.md). |
 | `IE_QWEN35_ROWS_S8_MIN`, `IE_QWEN35_DRAFT_ROWS` | v0.2.53, the 27B: row groups of this many rows or more take the in-place 8-bit matmul (default 6; 0 = never); `=0` the lanes of a group draft one after another instead of in one pass |
 | `IE_INKLING2_LINEAR_GEMM`, `IE_INKLING2_LINEAR_GEMM_F16`, `IE_INKLING2_DENSE_Q8` | v0.2.53, Inkling 2: `=0` a prompt chunk's dense projections on the tiled kernel (default: oneDNN's fp32 matmul, 690 → 889 tok/s at the same precision); `=1` fp16 on the matrix engine with a remainder pass (939 tok/s, KL 1.0e-3); `=1` 8-bit copies of the dense matrices for decode (experiment) |
 | `IE_QWEN35_SPEC_ROWS` | the speculative verify rows' attention in one pass |
@@ -356,11 +378,22 @@ Each is on by default and read once per process; `=0` restores the previous path
 Diagnostics: `IE_QWEN35_PFPROF=1` / `IE_Q4E_PFPROF=1` print where a prefill's time goes; `IE_DEBUG_PICKS=1` prints
 every sampled token.
 
+## Qwen27 draft width and long-context attention
+
+| Switch | Effect |
+|---|---|
+| `IE_Q27_TP_GROUP_ATTN` | Off by default. `=1` packs multi-sequence TP verification into one append, partial and combine per full layer on each card. Requires FP16 caches, 12q/2kv HD256, all-XMX slices starting at 8192 or later, and a valid rows plan; otherwise verification uses its usual per-lane route. Compare `fa2_vec_pf_test --tp-group` before enabling. |
+| `IE_FA2_XMX_ROWS_PIPELINE` | The pipelined partial is selected by default for consecutive shared-cache XMX verify rows on the 12q/2kv HD256 tensor-parallel shard. `=0` restores the prior batched partial. Independent caches and other head shapes are unchanged. |
+| `IE_Q27_TP_TAIL_XMX=1` | Opt in to split-K attention for eligible short FP16 prompt pieces (2–16 rows after 8192 positions, room for tile padding). Most useful on long cached prefixes. It changes softmax rounding: numerically close, not bit-identical to the original prompt kernel. |
+| `IE_Q27_TP_TAIL_M16=1` | Trial: on the Qwen27 TP2 ordinary staged prompt walk, use M=16 rather than 64 for eligible Q8 oneDNN projections (FP16 cache, nonzero start, T=2–16). Only literal `1` enables it. First jitted submission per card logs `[q27-tail-projection]`. Matmul rounding can change the next token even at temperature 0. To isolate, restart with only this variable changed; keep the attention arm, cached prefix, tail tokens and sampling fixed. |
+| `IE_QWEN35_SERIAL_ROUND_ADAPT=1` | With `--spec --parallel 1` and no explicit `--spec-k`, vary total verify rows from 2 to 6. Explicit widths take precedence. This can use more checkpoint memory and does not uniformly improve every prompt. |
+
 ## One card, the prompt cache's room, warnings (v0.2.20)
 
 | switch | what it controls |
 |---|---|
 | `IE_QWEN35_ONE_CARD_SPLIT`, `IE_Q35MOE_ONE_CARD_SPLIT` | `=0`: `--gpus 1` keeps the previous one-card path for the 27B / the 35B-A3B class (default: the two-card model's code on one stage for Q8_0 / Q6_K / Q5_K files) |
+| `IE_QWEN35_LANES_COLD_PREFIX` | `=1` enables one process-local, pageable host victim slot for text requests on the two-card Qwen27 TP request lanes (`--parallel > 1`, prompt cache enabled, FP16 KV). Off otherwise. Only insert-byte evictions spill, not lane budget shrinks or count evictions. A strict token prefix can restore directly into the lane; a full-prompt endpoint cannot be truncated for DeltaNet. The 4 GiB cap includes the key, fixed metadata, page rounding and a conservative 128 MiB transfer allowance. Copies use a private same-context queue per shard, one pageable chunk of at most 8 MiB at a time; no allocator staging buffer is borrowed. A failed restore drops the slot and requires a checked reset on both shards before full prefill; a reset failure rejects the request. If the driver twice fails to confirm queue completion, the process stops rather than freeing memory that DMA may still access. Admission must leave 24 GiB both in `MemAvailable` and under every finite cgroup v2 `memory.max`/`memory.high` ancestor; unsupported mounts or unreadable controls refuse the spill. No extra device snapshot or change to the 2 GiB VRAM reserve. `IE_FLEET_CACHE_TRACE=1` reports `cold_spill`, `cold_restore`, refusals and cumulative counts without token contents. On a successful transfer, `decision=cold_copy` reports `op` (`spill` or `restore`), total device payload `bytes` (excluding key and padding), and host `wall_us` including queue setup, fences and teardown. Spilling is synchronous, even if the prefix never returns. |
 | `IE_PROMPT_CACHE_VRAM_MIB` | the prompt cache's room per card on the 27B and 35B-A3B splits (default: the VRAM the card reports free after the load, less 2 GiB of working buffers) |
 | `IE_Q35MOE_LANE_LADDER` | `=0`: no in-place restart points on the 35B-A3B class's lead request lane |
 | `IE_Q4E_NO_PIN_BANKS=1` | Flash-Next reads its expert weights from disk instead of pinning them in system RAM |
@@ -467,3 +500,11 @@ Logs and local evidence are in `results/machx-server-20260905/`.
 Full 200000-token prompt quality, long-context throughput and every other model
 were not qualified here. The shared architecture fix removes this loading
 blocker; it does not establish universal model compatibility or a speedup.
+
+### Qwen27 clustered long-context drafting (`--spec`)
+
+`IE_QWEN35_ROUND_CTX_ADAPTIVE=1` enables trials on the Qwen27 all-Q8, tensor-parallel rows path. Leave `IE_QWEN35_ROUND_CTX_BUDGET` **unset**: an explicit budget (including `0`, unlimited) takes precedence. Without the opt-in the 100,000-token summed decode-context limit is unchanged. The round-group, lane-count, sampler and reply-room limits still apply. This switch does not select projection kernels or guarantee identical greedy replies between kernels.
+
+Starting at 90,000 summed tokens, only a complete group of at least two eligible decoders trials plain and round steps. It does not wait for siblings or hold up a new prompt. The measurement covers one wall-clock interval from group submission (including drafting) through sampling, commit and state keep, divided by the tokens actually emitted. Mixed, interrupted, or partial cycles are discarded. A changed lane group, serial turn or 16,384-token sum band (also split at the old cutoff) starts a fresh comparison. Four plain and four round attempts are budgeted; with at least three valid samples each, a challenger must reduce aggregate ms/token by more than 5%. Otherwise the incumbent stays (initially the old cutoff's choice). The next 64 group cycles use the winner before probing again.
+
+Watch `cluster_draft` in the lanes health statistics: `plain_cycles`, `round_cycles` and `discarded` are cumulative. `last_group_size`, `band_start`, `epoch_issued`, `winner`, the two `*_probe_n` and `*_ms_per_token` values describe the most recent comparison. A zero probe count means no measured cost yet. For an A/B run, hold projection settings fixed, use the same warmed prompts, and compare both throughput and output hashes.

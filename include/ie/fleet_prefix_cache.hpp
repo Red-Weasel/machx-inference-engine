@@ -21,6 +21,7 @@
 
 #include "ie/deltanet_state.hpp"
 #include "ie/kv_cache.hpp"
+#include "ie/fleet_cache_budget.hpp"
 
 #include <cstdint>
 #include <map>
@@ -32,12 +33,13 @@ namespace ie {
 
 class Qwen3NextModel;       // fwd — defined in qwen3next.hpp (included by the .cpp)
 class Qwen35MoeSplitModel;  // fwd — crown Q8 2-card split; same per-card surface
+class Qwen35SplitModel;
 class DeviceFleet;          // fwd — from allocator.hpp
 
 struct FleetPrefixCacheConfig {
     uint32_t max_entries    = 12;     // smaller than the crown's 32 (per-endpoint = N cards)
     uint32_t max_prefix_len = 8192;   // upper bound on a cached prefix length
-    // P4 B29: a per-card byte budget for the snapshots (0 = none, the old rule: allocate, then evict by count). With a budget,
+    // P4 B29: a per-card byte budget for the snapshots (initial default = none, the old rule: allocate, then evict by count). With a budget,
     // insert evicts LRU endpoints BEFORE it allocates until every card's snapshots + the new one fit, and skips a snapshot
     // that alone does not fit (never evicting for it), so the cache stays inside VRAM the caller measured as free.
     uint64_t max_dev_bytes  = 0;
@@ -45,11 +47,14 @@ struct FleetPrefixCacheConfig {
     // conversation's earlier turns: its next turn restores the deeper one), BEFORE the budget / count eviction, so a
     // conversation holds one entry instead of one per turn. false = every turn's entry stays until the LRU takes it.
     bool     supersede      = false;
+    bool     byte_limit_set = false;  // distinguish an explicit zero from the initial count-only default
+    constexpr auto byte_limit() const noexcept { return fleet_byte_limit(max_dev_bytes, byte_limit_set); }
+    constexpr void set_byte_limit(uint64_t bytes) noexcept { max_dev_bytes = bytes; byte_limit_set = true; }
 };
 
 class FleetPrefixCache {
 public:
-    FleetPrefixCache() = default;
+    FleetPrefixCache();
     ~FleetPrefixCache();
     FleetPrefixCache(const FleetPrefixCache&) = delete;
     FleetPrefixCache& operator=(const FleetPrefixCache&) = delete;
@@ -67,6 +72,8 @@ public:
     using KvVec = std::vector<std::unique_ptr<KvCache>>;
     using DnVec = std::vector<std::unique_ptr<DeltaNetState>>;
 
+    // Borrowed only for synchronous copy on the owning serial worker. Any mutation
+    // may release these snapshots; active lanes own their own KV and recurrent state.
     struct LookupResult {
         uint32_t      match_len = 0;
         const KvVec*  kv = nullptr;
@@ -91,10 +98,18 @@ public:
     template <class Model>
     std::string insert(Model& m, const std::vector<int32_t>& tokens, bool shared = false, bool anchor = false);
 
+    // Explicit opt-in from the two-card Qwen27 TP lanes only. If a cold restore
+    // was attempted, depth=0 means both shards were reset on checked queues.
+    // If the reset fails, throw: the serial lane worker must reject the request.
+    void enable_q27_cold();
+    bool restore_cold_if_deeper(Qwen35SplitModel&, const std::vector<int32_t>&, uint32_t hot,
+                                uint32_t& depth);
+    bool cold_enabled() const noexcept { return bool(cold_); }
+
     uint32_t n_entries() const noexcept { return uint32_t(endpoints_.size()); }
     // P4 B29: change the caps after init (the crown split's request lanes size them once their own VRAM is allocated). Takes
     // effect at the next insert; existing entries are not evicted here.
-    void     set_limits(uint32_t max_entries, uint64_t max_dev_bytes) noexcept { pcfg_.max_entries = max_entries; pcfg_.max_dev_bytes = max_dev_bytes; }
+    void     set_limits(uint32_t max_entries, uint64_t max_dev_bytes) noexcept { pcfg_.max_entries = max_entries; pcfg_.set_byte_limit(max_dev_bytes); }
     // 2026-10-22: the budget a card shrinks by `bytes` (a request lane that fills, the MTP rounds that start, take their
     // VRAM back) and the least recently used endpoints go until what is held fits the new budget
     void     shrink_budget(uint64_t bytes);
@@ -113,6 +128,7 @@ public:
 private:
     struct Node {
         std::map<int32_t, std::unique_ptr<Node>> children;
+        Node* parent = nullptr; // non-owning: stack-bounded teardown and allocation-free pruning
         bool     is_endpoint = false;
         bool     shared      = false;   // P4 B29: a shared-prefix endpoint (never superseded)
         bool     anchor      = false;   // P4 B36: a last user query's end (superseded only by a later anchor)
@@ -123,17 +139,23 @@ private:
         std::vector<int32_t> path;    // an endpoint's tokens (P4 B15: an eviction prunes its trie branch)
     };
 
+    struct ColdSlot;
+    std::unique_ptr<ColdSlot> cold_;
     Node* walk_or_create(const std::vector<int32_t>& tokens);
     Node* lru_endpoint(const Node* exclude = nullptr) const;
-    void  evict_endpoint(Node* n);
+    uint64_t held_bytes(uint32_t dev) const;
+    void trace(const char* decision, uint64_t depth, uint64_t match = 0, uint64_t victim = 0,
+               const std::vector<uint64_t>* need = nullptr) const;
+    void evict_endpoint(Node* n, const char* reason, uint64_t depth = 0, const std::vector<uint64_t>* need = nullptr);
     // P4 B15: drop the trie nodes along `tokens` that no longer lead to an endpoint (deepest first). Without it every insert
     // left depth-many nodes behind after its endpoint was evicted (or its snapshot failed): host memory grew with every
     // unique conversation (~0.3 MiB a request at 1.5K tokens, measured on the crown; B15 j15).
-    void  prune(const std::vector<int32_t>& tokens);
+    void  prune(Node* leaf, const std::vector<int32_t>& tokens) noexcept;
 
     DeviceFleet*           fleet_ = nullptr;
     uint32_t               n_dev_ = 0;
     FleetPrefixCacheConfig pcfg_{};
+    bool                   trace_ = false;
 
     std::unique_ptr<Node>  root_;
     std::vector<Node*>     endpoints_;  // flat list for O(N) LRU scan

@@ -24,6 +24,10 @@ TESTS=(
   "stop_sequences_test:"
   "dequant_ref_test:"
   "prompt_cache_slots_test:"
+  "fleet_cache_budget_test:"
+  "fleet_cache_trie_test:"
+  "q27_cluster_policy_test:"
+  "mtp_alloc_test:"
   "hugetlb_pool_test:"
   "ds41_serve_rules_test:"
   "mimo26_host_rules_test: src/model/mimo26_host_rules.cpp"
@@ -51,7 +55,12 @@ for t in "${TESTS[@]}"; do
     echo "BUILD FAIL  $name: $(grep -m1 -E 'error' "$B/$name.build.log" | cut -c1-160)"; fail=$((fail + 1)); failed+=("$name"); continue
   fi
   if timeout 300 "$B/$name" > "$B/$name.log" 2>&1; then echo "PASS        $name"; pass=$((pass + 1))
-  else echo "FAIL        $name (exit $?): $(tail -1 "$B/$name.log" | cut -c1-140)"; fail=$((fail + 1)); failed+=("$name"); fi
+  else
+    rc=$?; echo "FAIL        $name (exit $rc)"
+    # Preserve the failing assertion before the temporary build directory is removed.
+    grep -iE 'fail|error|timeout' "$B/$name.log" | tail -8 | cut -c1-240 || true
+    fail=$((fail + 1)); failed+=("$name")
+  fi
 done
 # the list against CMake: a test executable CMake links without ie_core / ie_sycl_flags must be in TESTS (or in SKIP below)
 SKIP="supervisor_test"   # links the ie_supervisor library (the server's process code): built by the full build

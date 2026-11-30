@@ -19,6 +19,7 @@
 #pragma once
 
 #include "ie/glm5_lanes.hpp"
+#include "ie/q27_cluster_policy.hpp"
 #include "ie/ngram_draft.hpp"   // Ds41NgramIndex (P4 B55 lookup rounds)
 
 #include <algorithm>
@@ -94,6 +95,9 @@ struct LanesRequest {
     // call. guard_think: the reply starts inside the reasoning (the prompt opened <think>). Null = no guard.
     std::shared_ptr<const ToolGuard> guard;
     bool guard_think = false;
+    // Optional request-owned accumulator (zeroed by caller, alive through run). Written only by the serial
+    // prefix_prepare worker; read after run returns. Includes copy attempts on any FIFO re-prepare.
+    double* restore_ms = nullptr;
 };
 
 struct LanesResult {
@@ -186,6 +190,7 @@ public:
     // 2026-11-28: can a request be put on this idle lane NOW -- its state is allocated, or the cards have the memory to
     // allocate it. A lane that is neither is passed over (the request takes another idle lane or waits for one), so a load
     // that asks for more lanes than fit runs the lanes that do fit and queues the rest instead of over-filling the cards.
+    // Called only by choose() with the serial prepare turn held, never by waiting requests.
     virtual bool lane_usable(uint32_t lane) const { (void)lane; return true; }
     virtual uint32_t min_match_tokens() const { return 1024; }  // a smaller own match does not beat an empty lane (V4.1: min_slot_tokens)
     // the serial turn: select the lane and serve what its cache can ([0, reused)); reused == 0 leaves the lane reset (a new
@@ -489,6 +494,7 @@ public:
         // tokens a lane: four lanes in shared rounds 32.5 tok/s together against 33.8 in plain rows (at 12K: 54.7
         // against 50.8; two lanes at 36K still gain, 41.1 against 36.1).
         uint64_t draft_ctx_budget = 0;
+        bool q27_cluster_policy = false;
     };
     LanesServe(LanesModel& m, Options o);
     ~LanesServe();
@@ -589,8 +595,17 @@ private:
     void decode_next(Lane& l, uint32_t li);       // a decode lane's next step is due (abort / park / submit)
     bool draft_try(Lane& l, uint32_t li);         // 2026-10-21: an MTP round is due: draft_ids / draft_n / draft_base are set
     void draft_landed(Lane& l, uint32_t li);
-    bool draft_ok(const Lane& l) const;           // the lane may run a round now (draft_try's rule, before any draft)
+    bool draft_ok(const Lane& l, bool ignore_budget = false) const;           // the lane may run a round now (draft_try's rule, before any draft)
     void flush_drafts();                          // the lanes a group's callback left waiting: one rows draft, then their steps
+    // Adaptive state belongs to the serve mutex. Overrides live only inside a full rows callback.
+    bool begin_cluster(std::span<const uint32_t> lanes);
+    void finish_cluster(std::span<const uint32_t> lanes, bool matched, uint64_t emitted);
+    Q27ClusterPolicy cluster_policy_;
+    bool cluster_collect_ = false, cluster_pending_ = false, cluster_round_ = false;
+    int cluster_override_ = -1;
+    uint64_t cluster_band_ = 0, cluster_turn_ = 0, cluster_samples_[2]{}, cluster_drops_ = 0;
+    Clock::time_point cluster_start_{};
+    std::vector<uint32_t> cluster_group_;
     bool draft_collect_ = false;
     std::vector<uint32_t> draft_wait_;      // the round's callback: sample its rows, follow them, keep that many
     // row r's sampler for a round's rows (lookup or draft) as if rows 0..r-1 were followed: the windows over hist ++ ids[1..],

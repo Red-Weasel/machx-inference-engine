@@ -2442,6 +2442,7 @@ struct FaDecodeRowsDesc {
     uint64_t layer_stride[kFaDecodeRowsMax];
     uint32_t start_pos[kFaDecodeRowsMax];
     uint32_t max_ctx[kFaDecodeRowsMax];
+    uint32_t group_end[kFaDecodeRowsMax]; // packed verify only: exclusive end on this row's cache
     uint32_t n_super[kFaDecodeRowsMax];   // the row's n_super_chunks (tiled / vec) or n_super (XMX)
     uint32_t cpw[kFaDecodeRowsMax];       // the row's CHUNKS_PER_WG
     uint32_t idx[kFaDecodeRowsMax];       // the caller's row index: its q_in / k_in / v_in / y / partials slot
@@ -2456,12 +2457,15 @@ struct FaDecodeRowsPlan {
     uint32_t n_rows = 0, n_q_heads = 0, n_kv_heads = 0, head_dim = 0, csplit = 0;
     uint64_t partials_row_floats = 0;
     bool batched = false;
+    bool packed_verify = false;  // a successful all-XMX group plan owns all appends, including per-cache padding
 };
 uint64_t fa2_decode_rows_partials_floats(uint32_t n_q_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t max_ctx);
 // Builds the plan and, when it batches, uploads its table to table_dev (kFaDecodeRowsTableBytes, device memory) and
-// waits for the copy. Returns plan.batched.
+// waits for the copy. Returns plan.batched. Optional group_ends requests packed TP verification:
+// cache_layers must cover every slot used by the walk. Requires consecutive rows per disjoint cache, all explicit XMX, >=8K, 12q/2kv HD256 only.
 bool fa2_decode_rows_plan(sycl::queue& q, const FaDecodeRow* rows, uint32_t n_rows, uint32_t n_q_heads, uint32_t n_kv_heads,
-                          uint32_t head_dim, uint64_t partials_row_floats, void* table_dev, FaDecodeRowsPlan& plan);
+                          uint32_t head_dim, uint64_t partials_row_floats, void* table_dev, FaDecodeRowsPlan& plan,
+                          const uint32_t* group_ends = nullptr, uint32_t cache_layers = 0);
 sycl::event full_attention_fa2_decode_rows(sycl::queue& q,
                                            const FaDecodeRowsPlan& plan,
                                            const sycl::half* q_in,
