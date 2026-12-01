@@ -336,6 +336,29 @@ add_executable(dense_fleet_rules_test unit/dense_fleet_rules_test.cpp)
 target_link_libraries(dense_fleet_rules_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME dense_fleet_rules_test COMMAND dense_fleet_rules_test)
 
+add_executable(dense_lanes_test unit/dense_lanes_test.cpp)
+target_link_libraries(dense_lanes_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME dense_lanes_test COMMAND dense_lanes_test)
+
+# The dense request lanes with the prompt cache. Host-only: the real LanesServe, pipe and dense_lanes.hpp rules over a fake model and cache. No ie_core.
+add_executable(dense_lanes_cache_test
+  unit/dense_lanes_cache_test.cpp
+  ${CMAKE_SOURCE_DIR}/src/engine/lanes_serve.cpp
+  ${CMAKE_SOURCE_DIR}/src/engine/tool_guard.cpp
+  ${CMAKE_SOURCE_DIR}/src/model/glm5_lanes.cpp)
+target_include_directories(dense_lanes_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party)
+add_test(NAME dense_lanes_cache_test COMMAND dense_lanes_cache_test)
+
+# The real KvCache copies between lanes of different sizes. It picks a CPU device and nothing else (77 = none: skipped).
+add_executable(dense_lane_kv_test unit/dense_lane_kv_test.cpp)
+target_link_libraries(dense_lane_kv_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME dense_lane_kv_test COMMAND dense_lane_kv_test)
+set_tests_properties(dense_lane_kv_test PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(q6_head_rows_test unit/q6_head_rows_test.cpp)
+target_link_libraries(q6_head_rows_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME q6_head_rows_test COMMAND q6_head_rows_test)
+
 # 2026-10-28 (serving campaign P2): CPU only -- the prompt-lookup draft policy of the dense fleet class
 # (include/ie/dense_lookup.hpp: rounds, served rows, rollback, the probe / grow / block rule), driven by a scripted decode.
 add_executable(q27_cluster_policy_test unit/q27_cluster_policy_test.cpp)
@@ -373,6 +396,10 @@ add_test(NAME gemv_q2_0_soa_test COMMAND gemv_q2_0_soa_test)
 add_executable(gemv_kq_c32_test unit/gemv_kq_c32_test.cpp)
 target_link_libraries(gemv_kq_c32_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME gemv_kq_c32_test COMMAND gemv_kq_c32_test)
+add_executable(dense_c32_test unit/dense_c32_test.cpp)
+target_include_directories(dense_c32_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(dense_c32_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME dense_c32_test COMMAND dense_c32_test)
 
 # P4 B22: the vec decode partial pass with K/V prefetch == without, byte for byte (`--bench`: time per case).
 add_executable(fa2_vec_pf_test unit/fa2_vec_pf_test.cpp)

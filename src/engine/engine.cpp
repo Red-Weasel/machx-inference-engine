@@ -16,6 +16,7 @@
 #include "ie/vision_required.hpp"   // vision_required_error: the image encoder is part of the load
 #include "ie/ds41_vision.hpp"        // kDs41VisMaxTok (vision_status_json)
 #include "ie/prompt_cache_slots.hpp" // prompt_cache_slots_rule (/props "prompt_cache_slots", P4 B45 (3))
+#include "ie/dense_lanes.hpp"
 #include "ie/dense_fleet_rules.hpp"  // dense_fleet_loads: one-card dense on the fleet class (2026-10-28, serving campaign P1)
 #include "ie/prompt_guard.hpp"       // known_bugs 45 (2026-11-05): the content ranges of a rendered chat prompt
 #include "../../third_party/nlohmann/json.hpp"
@@ -2338,6 +2339,21 @@ std::unique_ptr<Engine> Engine::load(const std::string& gguf_path,
             // The workspace now: the prompt cache's room below is measured after it, and the first request allocates nothing
             if (auto m = e->tp_model_.ensure_workspace(std::max<uint32_t>(opts.prefill_chunk, 1u)); !m.empty())
                 { err = "tp workspace: " + m; return nullptr; }
+            {   // request lanes (IE_DENSE_LANES=1, off by default). A refusal keeps one request at a time; a failed allocation does too.
+                const char* dl = std::getenv("IE_DENSE_LANES");
+                DenseLanesAsk ask;
+                ask.asked = dl && *dl == '1';
+                ask.one_card = one_card_fleet;
+                ask.spec = opts.spec;
+                ask.parallel = opts.parallel;
+                ask.max_lanes = DenseModelTP::kRowsMax;
+                if (dense_lanes_wanted(ask)) {
+                    std::string why = dense_lanes_refusal(ask);
+                    if (why.empty()) why = e->tp_model_.init_lanes(opts.parallel, opts.slot_ctx, uint64_t(1) << 30);
+                    if (why.empty()) e->lane_ctx_ = e->tp_model_.lane_ctx(1);
+                    else std::fprintf(stderr, "[dense lanes] OFF, one request at a time: %s\n", why.c_str());
+                }
+            }
             // The prompt cache: the fleet cache on the per-card KV (the 27B split's rules: P4 B45 for the prefix bound, B60
             // for the room). Every turn re-prefilled the whole conversation before this.
             if ((opts.prompt_cache || std::getenv("IE_PROMPT_CACHE")) && !std::getenv("IE_NO_PROMPT_CACHE")) {
@@ -3717,6 +3733,8 @@ std::unique_ptr<Engine> Engine::load(const std::string& gguf_path,
     // P4 B18: the 27B split's request lanes likewise
     if (e->qwen35_split_ && e->qwen35_split_model_.n_lanes() > 1)
         if (auto m = e->q27_lanes_init(); !m.empty()) { err = m; return nullptr; }
+    if (e->tp_ && e->tp_model_.n_lanes() > 1)   // the dense request lanes
+        if (auto m = e->dense_lanes_init(); !m.empty()) { err = m; return nullptr; }
     // P4 B45: the Qwen3.8 vision projector's path, known at load so /props "vision" and Engine::chat's refusal can read it
     // (the tower itself loads at the first image unless --mmproj asked for it at load: Flash-Next here, the 27B in its branch).
     if (e->q4e_ || e->qwen35_split_ || e->qwen35moe_split_) {
@@ -5322,7 +5340,7 @@ GenerateResult Engine::q35m_generate_lanes(const std::string& prompt, const Samp
     if (ids.empty()) { res.finish_reason = "length"; return res; }
     LanesRequest rq;
     rq.ids = &ids;
-    if (!t_guard_tools.empty() && !(std::getenv("IE_TOOL_GUARD") && *std::getenv("IE_TOOL_GUARD") == '0')) {   // every tool call valid
+    if (!dense_lanes_ && !t_guard_tools.empty() && !(std::getenv("IE_TOOL_GUARD") && *std::getenv("IE_TOOL_GUARD") == '0')) {   // every tool call valid (dense: none, as at --parallel 1)
         std::string gerr;
         rq.guard = ToolGuard::make_xml(t_guard_tools, gerr);
         if (!gerr.empty()) std::fprintf(stderr, "[lanes] tool-call guard off for this request: %s\n", gerr.c_str());
@@ -5370,8 +5388,8 @@ GenerateResult Engine::q35m_generate_lanes(const std::string& prompt, const Samp
                      vis.spans.size(), vis.pos3.size() / 3, vis.delta,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
-    if (!q35m_) rq.restore_ms = &res.restore_ms;   // 27B only; run waits for all prepare work on this request
-    const LanesResult lr = (q35m_ ? q35m_->serve : q27_->serve)->run(rq, on_token);   // (P4 B18: the 27B's lanes too)
+    if (q27_) rq.restore_ms = &res.restore_ms;   // 27B only; run waits for all prepare work on this request
+    const LanesResult lr = (q35m_ ? q35m_->serve : q27_ ? q27_->serve : dense_lanes_->serve)->run(rq, on_token);   // (P4 B18: the 27B's lanes too)
     res.text = lr.text;
     res.answer_start = lr.answer_start;
     res.finish_reason = lr.finish_reason;
@@ -6038,6 +6056,235 @@ std::string Engine::q27_lanes_init() {
     return {};
 }
 
+namespace {
+// 2026-12-01: a one-card dense model's LanesModel (DenseModelTP's lanes; Q27LanesModel is the model). One stage: a step
+// is one forward() of a lane, or one forward_rows() of several lanes' decode rows. No drafts, images or tool-call
+// guard. The prompt cache is the engine's, shared by every lane: only the serial turns change it, with the pipe paused
+// (serial_drains stays true), and a restore copies into the lane, so an eviction never touches a running chat.
+// The pipe's one stage thread and the serial turns (the pipe is paused then) never use the model together.
+class DenseLanesModel final : public LanesModel {
+public:
+    DenseLanesModel(DenseModelTP& m, FleetPrefixCache* cache, const Tokenizer& tok, const int32_t* stop_ids, const int32_t* tool_ids, uint32_t pf_chunk)
+        : m_(m), cache_(cache), tok_(tok), pf_chunk_(pf_chunk), V_(m.config().vocab), rows_(m.rows_batched()), host_(V_),
+          pipe_(m.n_lanes(), pf_chunk, 1, 1,   // one stage: nothing is handed between cards
+                [this](uint32_t, const Glm5LanePipe::Step& st) { return step(st.lane, st.ids, st.T, st.pos0); },
+                [this](uint32_t, std::span<const Glm5LanePipe::Step> steps, float*) { return step_rows(steps); },
+                DenseModelTP::kRowsMax, DenseModelTP::kRowsMax) {
+        stop_[0] = tok.eos_token_id(); stop_[1] = stop_ids[0]; stop_[2] = stop_ids[1];
+        tool_[0] = tool_ids[0]; tool_[1] = tool_ids[1];
+    }
+    ~DenseLanesModel() override {
+        (void)pipe_.stop();
+        std::string line;
+        const std::vector<uint64_t> gs = pipe_.group_sizes();
+        for (size_t g = 1; g < gs.size(); ++g)
+            if (gs[g]) line += " " + std::to_string(g) + ":" + std::to_string(gs[g]);
+        if (rows_) std::fprintf(stderr, "[dense lanes] groups by size (rows:count)%s\n", line.empty() ? " none" : line.c_str());
+        wait();
+        for (void* p : dev_) if (p) sycl::free(p, hq());
+    }
+    std::string init() {
+        sycl::queue& q = hq();
+        const uint32_t n = m_.n_lanes();
+        pick_.resize(n); recent_.resize(n); kept_.resize(n);
+        lg_.assign(n, m_.logits());
+        picks_dev_  = sycl::malloc_device<int32_t>(n, q);
+        picks_host_ = sycl::malloc_host<int32_t>(n, q);
+        rows_lg_    = sycl::malloc_device<sycl::half>(uint64_t(DenseModelTP::kRowsMax) * V_, q);
+        dev_.insert(dev_.end(), {picks_dev_, picks_host_, rows_lg_});
+        bool ok = picks_dev_ && picks_host_ && rows_lg_;
+        for (uint32_t i = 0; i < n; ++i) {
+            pick_[i]   = sycl::malloc_device<int32_t>(1, q);
+            recent_[i] = sycl::malloc_device<int32_t>(512, q);
+            kept_[i]   = sycl::malloc_device<sycl::half>(V_, q);
+            dev_.insert(dev_.end(), {pick_[i], recent_[i], kept_[i]});
+            ok = ok && pick_[i] && recent_[i] && kept_[i];
+        }
+        return ok ? std::string() : std::string("dense lanes: sampler buffers alloc failed");
+    }
+
+    const char* tag() const override { return "dense lanes"; }
+    uint32_t n_lanes() const override { return m_.n_lanes(); }
+    uint32_t lane_cap(uint32_t lane) const override { const uint32_t c = m_.lane_ctx(lane); return c > 8 ? c - 8 : 0; }   // the engine's rule
+    uint32_t own_match(uint32_t, std::span<const int32_t>) const override { return 0; }
+    bool occupied(uint32_t) const override { return false; }
+    uint32_t last_end(uint32_t) const override { return 0; }
+    std::string prefix_prepare(uint32_t lane, const LanesRequest& rq, uint32_t& reused, std::string& source) override {
+        source.clear();
+        reused = 0;
+        if (auto e = clear(lane); !e.empty() || !cache_) return e;   // (clear selects the lane)
+        reused = fleet_cache_restore(m_, *cache_, *rq.ids, "dense-cache", rq.restore_ms);
+        return reused ? std::string() : clear(lane);                  // a miss or a failed restore: a full prefill
+    }
+    uint32_t cache_peek(const LanesRequest& rq) const override {
+        return cache_ ? dense_cache_serves(cache_->peek_longest_match(*rq.ids), uint32_t(rq.ids->size())) : 0u;
+    }
+    LanesPlan plan(const LanesRequest& rq, uint32_t reused) override {
+        return dense_lane_plan(uint32_t(rq.ids->size()), reused, rq.snap_at, cache_ != nullptr, pf_chunk_);
+    }
+    std::string prefill_serial(uint32_t lane, const LanesRequest& rq, std::span<const LanesChunk> chunks,
+                               const std::function<bool()>& stop, size_t& done) override {
+        done = 0;
+        for (const auto& [p0, n] : chunks) {
+            if (done > 0 && stop && stop()) break;
+            if (auto e = step(lane, rq.ids->data() + p0, n, p0); !e.empty()) return e;
+            ++done;
+        }
+        return {};
+    }
+    std::string prompt_end(uint32_t lane, const LanesRequest& rq, uint32_t Tp, uint32_t reused, bool kept) override {
+        if (auto e = m_.select_lane(lane); !e.empty()) return e;
+        bool ran = false;
+        const std::string e = dense_lane_prompt_end(
+            uint32_t(rq.ids->size()), Tp, reused, rq.snap_at, cache_ != nullptr, pf_chunk_, [&] { return m_.kv_cache(0).length(0); },
+            [&](uint32_t n) { insert(std::vector<int32_t>(rq.ids->begin(), rq.ids->begin() + n), "insert"); },
+            [&](uint32_t p0, uint32_t n) { return step(lane, rq.ids->data() + p0, n, p0); }, ran);
+        if (!e.empty()) return "dense lanes: " + e;
+        if (ran || !kept) keep_logits(lane);
+        return {};
+    }
+    // --parallel 1's reply snapshot (only after "stop" / "length": a cancelled reply never gets here)
+    std::string finish(uint32_t lane, const LanesRequest& rq, std::span<const int32_t> out, const std::string&, uint32_t pos) override {
+        if (!cache_) return {};
+        if (auto e = m_.select_lane(lane); !e.empty()) return e;
+        return dense_lane_finish(*rq.ids, out, pos, [&] { return m_.kv_cache(0).length(0); },
+                                 [&](int32_t id, uint32_t p) { return step(lane, &id, 1, p); },
+                                 [&](const std::vector<int32_t>& full) { insert(full, "reply snapshot"); });
+    }
+    std::string reset_lane(uint32_t lane) override {
+        const std::string pe = pipe_.reset_lane(lane);   // first: it must happen even when the model's reset fails
+        const std::string e = clear(lane);
+        return e.empty() ? pe : e;
+    }
+    int32_t sample(uint32_t lane, bool first, const LanesSampling& sp, std::span<const int32_t> window, uint64_t seed,
+                   std::string& err) override {
+        sycl::half* lg = first ? kept_[lane] : lg_[lane];
+        int32_t pick = 0;
+        try {
+            if (auto e = pick_kernels(lane, lg, sp, window, seed, pick_[lane]); !e.empty()) { err = e; return 0; }
+            m_.fleet()->dev(0).d2h(&pick, pick_[lane], sizeof(pick));
+        } catch (const std::exception& x) { err = x.what(); wait(); }
+        return pick;
+    }
+    void keep_logits(uint32_t lane) override { hq().memcpy(kept_[lane], lg_[lane], uint64_t(V_) * sizeof(sycl::half)).wait(); }
+    std::string sample_rows(std::span<const uint32_t> lanes, std::span<const LanesSampling* const> sp,
+                            std::span<const std::span<const int32_t>> windows, std::span<const uint64_t> seeds,
+                            std::span<int32_t> picks) override {
+        const uint32_t G = uint32_t(lanes.size());
+        if (G > m_.n_lanes()) return "sample_rows: " + std::to_string(G) + " rows, " + std::to_string(m_.n_lanes()) + " lanes";
+        try {
+            for (uint32_t r = 0; r < G; ++r)
+                if (auto e = pick_kernels(lanes[r], lg_[lanes[r]], *sp[r], windows[r], seeds[r], picks_dev_ + r); !e.empty()) { wait(); return e; }
+            hq().memcpy(picks_host_, picks_dev_, G * sizeof(int32_t)).wait();
+        } catch (const std::exception& x) { wait(); return x.what(); }
+        for (uint32_t r = 0; r < G; ++r) picks[r] = picks_host_[r];
+        return {};
+    }
+    bool is_stop(int32_t id) const override { return id == stop_[0] || id == stop_[1] || id == stop_[2]; }
+    std::string detok(std::span<const int32_t> out) const override {
+        return tok_.decode(out, /*skip_special=*/true, /*keep_special=*/std::span<const int32_t>(tool_, 2));
+    }
+    uint32_t vocab() const override { return V_; }
+    std::string pipe_start(DoneFn done) override { return pipe_.start(std::move(done)); }
+    bool        rows() const override { return rows_; }
+    std::string pipe_start_rows(DoneFn done, RowsDoneFn rows_done) override { return pipe_.start(std::move(done), std::move(rows_done)); }
+    std::string pipe_submit(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0) override { return pipe_.submit(lane, ids, T, pos0); }
+    uint32_t    abort() override { return pipe_.cancel(); }
+    std::string pipe_pause() override { return pipe_.pause(); }
+    std::string pipe_resume() override { return pipe_.resume(); }
+    bool        pipe_paused() const override { return pipe_.paused(); }
+    std::string pipe_stop() override { return pipe_.stop(); }
+    std::string pipe_error() const override { return pipe_.error(); }
+    uint32_t    pipe_max_rows() const override { return pipe_.max_rows(); }
+
+private:
+    sycl::queue& hq() { return m_.fleet()->dev(0).queue(); }
+    void wait() { try { hq().wait(); } catch (...) {} }
+    std::string clear(uint32_t lane) {
+        try {
+            hq().wait();
+            if (auto e = m_.select_lane(lane); !e.empty()) return e;
+            m_.kv_cache(0).reset();
+        } catch (const std::exception& x) { return x.what(); }
+        return {};
+    }
+    // the selected lane's state, which holds exactly `tokens`, into the prompt cache; logged, never the request's error
+    void insert(const std::vector<int32_t>& tokens, const char* what) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string e;
+        try { e = cache_->insert(m_, tokens); }
+        catch (const std::exception& x) { e = x.what(); wait(); }
+        std::fprintf(stderr, "[dense-cache] %s %zu tokens: %s (%.1f ms)\n", what, tokens.size(), e.empty() ? "inserted" : e.c_str(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::string pick_kernels(uint32_t lane, sycl::half* lg, const LanesSampling& sp, std::span<const int32_t> window, uint64_t seed,
+                             int32_t* out) {
+        if (sp.filter) return "dense lanes: no tool-call guard";
+        sycl::queue& q = hq();
+        if (!window.empty()) {
+            m_.fleet()->dev(0).h2d_async(recent_[lane], window.data(), window.size() * sizeof(int32_t));
+            sampling_penalties(q, lg, V_, recent_[lane], uint32_t(window.size()), sp.repeat_penalty, sp.presence_penalty, sp.frequency_penalty);
+        }
+        sample_softmax_topk_topp(q, lg, out, V_, sp.temperature, sp.top_k, sp.top_p, sp.min_p, seed);
+        return {};
+    }
+    std::string step(uint32_t lane, const int32_t* ids, uint32_t T, uint32_t pos0) {
+        std::string e;
+        try {
+            e = m_.select_lane(lane);
+            if (e.empty()) e = m_.forward(ids, T, pos0, /*reset_kv=*/false, host_.data());
+        } catch (const std::exception& x) { e = x.what(); }
+        if (!e.empty()) wait();   // nothing of a failed step still runs
+        else lg_[lane] = m_.logits();
+        return e;
+    }
+    std::string step_rows(std::span<const Glm5LanePipe::Step> steps) {
+        const uint32_t G = uint32_t(steps.size());
+        if (G > DenseModelTP::kRowsMax) return "dense lanes: " + std::to_string(G) + " rows";
+        uint32_t lanes[DenseModelTP::kRowsMax], pos[DenseModelTP::kRowsMax];
+        int32_t ids[DenseModelTP::kRowsMax];
+        for (uint32_t r = 0; r < G; ++r) {
+            if (steps[r].T != 1) return "dense lanes: a group step of " + std::to_string(steps[r].T) + " rows";
+            lanes[r] = steps[r].lane; ids[r] = steps[r].ids[0]; pos[r] = steps[r].pos0;
+        }
+        std::string e;
+        try { e = m_.forward_rows(lanes, ids, pos, G, rows_lg_); }
+        catch (const std::exception& x) { e = x.what(); }
+        if (!e.empty()) wait();
+        else for (uint32_t r = 0; r < G; ++r) lg_[lanes[r]] = rows_lg_ + uint64_t(r) * V_;
+        return e;
+    }
+
+    DenseModelTP& m_;
+    FleetPrefixCache* cache_;              // null = the prompt cache is off
+    const Tokenizer& tok_;
+    uint32_t pf_chunk_, V_;
+    bool rows_;
+    std::vector<sycl::half> host_;         // forward()'s host logits (not used)
+    int32_t stop_[3] = {-1, -1, -1};
+    int32_t tool_[2] = {-1, -1};
+    std::vector<int32_t*> pick_, recent_;
+    std::vector<sycl::half*> kept_;        // [lane] the prompt's last logits
+    std::vector<sycl::half*> lg_;          // [lane] where its last step's logits are, until the next step
+    sycl::half* rows_lg_ = nullptr;        // [kRowsMax x vocab] a group's logits
+    int32_t* picks_dev_ = nullptr;
+    int32_t* picks_host_ = nullptr;
+    std::vector<void*> dev_;
+    CardPipe pipe_;                        // last: its stage thread ends before the buffers above go
+};
+}  // namespace
+
+std::string Engine::dense_lanes_init() {
+    auto lm = std::make_unique<DenseLanesModel>(tp_model_, prompt_cache_on_ ? &fleet_cache_ : nullptr, tok_, stop_ids_, tool_call_ids_, std::max<uint32_t>(opts_.prefill_chunk, 1u));
+    if (auto e = lm->init(); !e.empty()) return e;
+    std::fprintf(stderr, "[dense lanes] ON: ie serve writes up to %u chats at once, %s (unset IE_DENSE_LANES = one at a time)\n",
+                 tp_model_.n_lanes(), lm->rows() ? "their tokens in one shared step" : "one lane a step");
+    dense_lanes_ = std::make_unique<Q35mLanes>();
+    dense_lanes_->lanes = std::move(lm);
+    dense_lanes_->serve = std::make_unique<LanesServe>(*dense_lanes_->lanes, LanesServe::Options{});
+    return {};
+}
+
 GenerateResult Engine::generate(const std::string& prompt,
                                 const SamplingParams& sp,
                                 const TokenCallback& on_token,
@@ -6056,6 +6303,7 @@ GenerateResult Engine::generate(const std::string& prompt,
     if (q4e_ && q4e_->serve) return q4e_generate_lanes(prompt, sp, on_token, cache_prefix_len, shared_prefix_len);
     if (q35m_ && q35m_->serve) return q35m_generate_lanes(prompt, sp, on_token, cache_prefix_len, reply_cache, shared_prefix_len, anchor);
     if (q27_ && q27_->serve) return q35m_generate_lanes(prompt, sp, on_token, cache_prefix_len, reply_cache, shared_prefix_len);   // P4 B18
+    if (dense_lanes_ && dense_lanes_->serve) return q35m_generate_lanes(prompt, sp, on_token, cache_prefix_len, reply_cache, shared_prefix_len);
     GenerateResult res;
     auto& q = alloc_.queue();
     qvis_active_ = false;   // re-armed below iff this request carries images
@@ -7930,6 +8178,7 @@ std::string Engine::serving_status_json() const {
     if (q4e_ && q4e_->serve) return q4e_->serve->status_json();   // P4 B8: Flash-Next's lanes
     if (q35m_ && q35m_->serve) return q35m_->serve->status_json(); // P4 B10: the crown split's lanes
     if (q27_ && q27_->serve) return q27_->serve->status_json();    // P4 B18: the 27B split's lanes
+    if (dense_lanes_ && dense_lanes_->serve) return dense_lanes_->serve->status_json();
     if (xg4_ && xg4_->serve) return xg4_->serve->status_json();    // xing4's lanes
     if (inkling2_ && inkling2_->serve) return inkling2_serve_status(*inkling2_);   // Inkling 2: the per-card batch loops
     return {};
@@ -7941,7 +8190,8 @@ uint32_t Engine::abort_all() {
     if (stopping_.exchange(true)) return 0;
     uint32_t held = 0;
     bool lanes = false;
-    for (LanesServe* s : {q4e_ ? q4e_->serve.get() : nullptr, q35m_ ? q35m_->serve.get() : nullptr, q27_ ? q27_->serve.get() : nullptr})
+    for (LanesServe* s : {q4e_ ? q4e_->serve.get() : nullptr, q35m_ ? q35m_->serve.get() : nullptr, q27_ ? q27_->serve.get() : nullptr,
+                          dense_lanes_ ? dense_lanes_->serve.get() : nullptr})
         if (s) { held += s->abort_all(); lanes = true; }
     if (qwen35moe_split_) qwen35moe_split_model_.request_abort();
     if (!lanes && gate_.inflight.load(std::memory_order_relaxed) > 0) held += 1;
