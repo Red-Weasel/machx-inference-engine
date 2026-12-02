@@ -521,6 +521,11 @@ struct Raon1Gpu::Impl {
     // The down experts reordered in place at load (same bytes) for 4-byte loads (IE_RAON_DOWN_SOA=0: the GGUF blocks as they
     // are). Decode 89.7 -> 97.8 tok/s; pieces of 2..31 tokens then take the down projection W8A8 like decode.
     const bool down_soa_on = [] { const char* v = std::getenv("IE_RAON_DOWN_SOA"); return !(v && *v == '0'); }();
+    // Prompt pieces' expert gate + up with gemv_q4_K_q8d_grouped_tiles (int8 DPAS, one 8x16x32 dpas per Q4_K sub-block, W4A8;
+    // the Qwen4exp prompt kernel) instead of the f16 XMX GEMM, same job table: prompt 839 -> 1,225 tok/s at 1,470 tokens.
+    // IE_RAON_GATEUP_DPAS=0: the f16 XMX GEMM.
+    const bool gateup_dpas = [] { const char* v = std::getenv("IE_RAON_GATEUP_DPAS"); return !(v && *v == '0'); }();
+    void* aq8s = nullptr;   // the gathered rows (amega) as block_q8_1s (48 B blocks)
     void* dq8T = nullptr;      // prompt pieces below kDownF16MinT: the picks' SiTU rows as block_q8_1x (soa down)
     int32_t* jobs3 = nullptr;  // ... and their jobs {row, slot, cell}
     std::string make_c32_copies() {
@@ -755,6 +760,7 @@ struct Raon1Gpu::Impl {
         ye = dev<float>(size_t(H));
         hc_part = dev<float>(size_t(T) * (H / kHcChunk2) * kHcVals);   // sized for one-token steps' narrower chunks and more values
         const size_t P = size_t(T) * c.top_k, F = c.expert_ffn;
+        aq8s = dev<uint8_t>(P * (H / 32) * sizeof(block_q8_1s));
         amega = dev<sycl::half>(P * H); gg16 = dev<sycl::half>(P * F); uu16 = dev<sycl::half>(P * F); hh16 = dev<sycl::half>(P * F);
         ed32 = dev<float>((P + 16) * H);   // the f16-down path's output (16 spare rows: gemm_fp16's tile overrun)
         dq8T = dev<uint8_t>(P * (F / 32) * sizeof(block_q8_1x)); jobs3 = dev<int32_t>(P * 3);
@@ -1560,6 +1566,10 @@ struct Raon1Gpu::Impl {
             pf("raon L864", sycl::range<2>(P, H), [=](sycl::id<2> i) { A[i[0] * H + i[1]] = X[size_t(tk[i[0]]) * H + i[1]]; });
         }
         const uint64_t gslot = uint64_t(y.gate_e.N) * y.gate_e.col_bytes, uoff = uint64_t(y.up_e.d - y.gate_e.d);
+        if (gateup_dpas && F % 16 == 0 && H % 256 == 0) {   // the jobs above: {first row, rows <= 16, expert, first output row}
+            quantize_q8_1s(Q(), amega, aq8s, uint64_t(P) * H);
+            gemv_q4_K_q8d_grouped_tiles(Q(), aq8s, y.gate_e.d, gslot, 0, uoff, jobs, gg16, uu16, H, F, J);
+        } else
         gemm_q4_K_xmx_grouped(Q(), amega, y.gate_e.d, gslot, 0, uoff, jobs, gg16, uu16, H, F, J);
         {
             sycl::half *G = gg16, *U = uu16, *Hh = hh16; const float be = c.situ_beta, lb = c.situ_linear_beta;

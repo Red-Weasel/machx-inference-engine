@@ -32,13 +32,14 @@ double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock:
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: ie-raon1-run MODEL.gguf (--prompt TEXT | --prompt-file F | --ids 1,2,3) [--gen N] [--effort A] [--ctx N] [--layers N] [--out DIR] [--cpu-device] [--warmup] [--ignore-eos] [--stepwise] [--logits-only] [--kprof N] [--piece N]\n");
+        std::fprintf(stderr, "usage: ie-raon1-run MODEL.gguf (--prompt TEXT | --prompt-file F | --ids 1,2,3) [--gen N] [--effort A] [--ctx N] [--layers N] [--out DIR] [--cpu-device] [--warmup] [--ignore-eos] [--stepwise] [--logits-only] [--kprof N] [--kprof-prompt] [--piece N]\n");
         return 2;
     }
     std::string prompt, ids_s, out_dir;
     bool have_prompt = false, cpu = false, warm = false, no_eos = false, stepwise = false, logits_only = false;
     float effort = 0.0f;
     uint32_t gen = 0, ctx = 4096, layers = 0, kprof = 0, piece = 0;
+    bool kprof_prompt = false;   // device time per kernel over the prompt (needs IE_QUEUE_PROFILING=1; the prompt's wall time is slower)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
@@ -65,6 +66,7 @@ int main(int argc, char** argv) {
         else if (a == "--logits-only") logits_only = true;
         else if (a == "--piece") piece = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else if (a == "--kprof") kprof = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
+        else if (a == "--kprof-prompt") kprof_prompt = true;
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     ie::GgufReader g;
@@ -110,6 +112,8 @@ int main(int argc, char** argv) {
         if (auto e = m.forward(w.data(), 1, effort, nullptr); !e.empty()) { std::fprintf(stderr, "warmup: %s\n", e.c_str()); return 1; }
         m.reset();
     }
+    ie::KernelProfiler pprof;
+    if (kprof_prompt) { ie::g_profiler = &pprof; pprof.begin_step(); }
     t0 = now_s();
     if (stepwise) {   // the prompt one token per call (the decode path), the dumps assembled as one call's
         const size_t T = ids.size(), per = size_t(c.hc) * c.hidden;
@@ -134,6 +138,20 @@ int main(int argc, char** argv) {
     } else if (auto e = m.forward(ids.data(), uint32_t(ids.size()), effort, &logits, dumps ? &lout : nullptr, dumps ? &ex : nullptr);
         !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
     { const double s = now_s() - t0; std::printf("prompt: %.2f s (%.1f tok/s)\n", s, double(ids.size()) / s); }
+    if (kprof_prompt) {
+        auto st = pprof.harvest();
+        ie::g_profiler = nullptr;
+        std::sort(st.begin(), st.end(), [](const auto& a, const auto& b) { return a.total_ns > b.total_ns; });
+        double dev = 0;
+        uint64_t calls = 0;
+        for (const auto& x : st) { dev += x.total_ms(); calls += x.calls; }
+        std::printf("kprof-prompt: %zu tokens, device busy %.1f ms (%.1f tok/s if nothing else), %llu kernels\n", ids.size(), dev,
+                    double(ids.size()) / (dev / 1e3), (unsigned long long)calls);
+        std::printf("  %-28s %8s %10s %10s %8s\n", "kernel", "calls", "ms", "us/call", "%");
+        for (const auto& x : st)
+            std::printf("  %-28s %8u %10.1f %10.1f %7.1f%%\n", x.name.c_str(), unsigned(x.calls), x.total_ms(), x.avg_ms() * 1e3, 100.0 * x.total_ms() / dev);
+        std::fflush(stdout);
+    }
     if (!out_dir.empty()) {
         bool ok = !dumps || (write_file(out_dir + "/l_out.f32", lout.data(), lout.size() * 4) && write_file(out_dir + "/experts.i32", ex.data(), ex.size() * 4));
         if (!logits.empty()) ok = ok && write_file(out_dir + "/logits.f32", logits.data(), logits.size() * 4);
