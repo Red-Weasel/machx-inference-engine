@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <span>
 #include <string>
 #include <vector>
@@ -56,6 +57,17 @@ inline std::string dense_lanes_refusal(const DenseLanesAsk& a) {
     if (a.spec)          return "not with --spec";
     if (a.parallel > a.max_lanes) return "at most " + std::to_string(a.max_lanes) + " lanes";
     return {};
+}
+
+// The scheduler's options for dense lanes. The decode quota is on: a long prompt's next piece waits until every decoding lane
+// made this many steps (at most quota_max_ms); without it a chat wrote 3 tok/s beside a 6.5K-token prompt (2026-12-02). Only
+// the order of whole pieces changes. short_rows = 0: long = above two pieces, not above the default 16,384 rows (short_first
+// is off, so it does nothing else). env = IE_DENSE_DECODE_QUOTA (may be null): 0 = off.
+inline LanesServe::Options dense_lanes_options(const char* env) {
+    LanesServe::Options o;
+    o.decode_quota = env && *env ? uint32_t(std::atoi(env) > 0 ? std::atoi(env) : 0) : 32u;
+    o.short_rows = 0;
+    return o;
 }
 
 // The rows of one shared step, before anything runs: every lane exists and appears once (two rows on one KV would race on

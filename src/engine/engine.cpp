@@ -6281,7 +6281,11 @@ std::string Engine::dense_lanes_init() {
                  tp_model_.n_lanes(), lm->rows() ? "their tokens in one shared step" : "one lane a step");
     dense_lanes_ = std::make_unique<Q35mLanes>();
     dense_lanes_->lanes = std::move(lm);
-    dense_lanes_->serve = std::make_unique<LanesServe>(*dense_lanes_->lanes, LanesServe::Options{});
+    const LanesServe::Options so = dense_lanes_options(std::getenv("IE_DENSE_DECODE_QUOTA"));
+    if (so.decode_quota)
+        std::fprintf(stderr, "[dense lanes] decode quota ON: a long prompt's next piece waits until every decoding lane made %u steps, at most "
+                             "%u ms (IE_DENSE_DECODE_QUOTA=0 = no wait)\n", so.decode_quota, so.quota_max_ms);
+    dense_lanes_->serve = std::make_unique<LanesServe>(*dense_lanes_->lanes, so);
     return {};
 }
 

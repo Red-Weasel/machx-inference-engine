@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -65,19 +66,22 @@ struct Fake final : ie::LanesModel {
     std::atomic<uint32_t> bad{0}, finishes{0}, groups{0};
     std::atomic<int> running{0};
     std::atomic<bool> watch{false}, evicted_while_watched{false};
+    std::mutex ev_mu;
+    std::vector<std::pair<uint32_t, uint32_t>> events;   // the pipe's steps in order: (lane, rows)
     ie::CardPipe pipe;
 
     explicit Fake(std::vector<uint32_t> caps)
         : kv(caps.size()), kept(caps.size()), cap(caps),
           pipe(uint32_t(caps.size()), kChunk, 1, 1,
-               [this](uint32_t, const ie::Glm5LanePipe::Step& x) { return timed([&] { return step(x.lane, x.ids, x.T, x.pos0); }); },
+               [this](uint32_t, const ie::Glm5LanePipe::Step& x) { return timed([&] { note(x.lane, x.T); return step(x.lane, x.ids, x.T, x.pos0); }); },
                [this](uint32_t, std::span<const ie::Glm5LanePipe::Step> xs, float*) {
                    ++groups;
                    return timed([&] {
-                       for (const auto& x : xs) if (auto e = step(x.lane, x.ids, 1, x.pos0); !e.empty()) return e;
+                       for (const auto& x : xs) { note(x.lane, 1); if (auto e = step(x.lane, x.ids, 1, x.pos0); !e.empty()) return e; }
                        return std::string();
                    });
                }, 16, 16) {}
+    void note(uint32_t lane, uint32_t rows) { std::lock_guard<std::mutex> g(ev_mu); events.emplace_back(lane, rows); }
     template <class F> std::string timed(F f) {
         ++running;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -350,6 +354,57 @@ void test_cancel() {
     check(m.bad == 0, "no wrong position, no wrong snapshot, no cache work beside a step");
     s.shutdown();
 }
+
+// A long prompt (`rows` tokens) beside a live chat: the live chat's steps between the prompt's pieces, smallest and largest
+struct Beside { bool right = false; uint32_t gaps = 0, lo = 0, hi = 0, pieces = 0; std::string live_end; };
+Beside beside(const char* quota, uint32_t rows, uint32_t live_n, int cancel_live_after = -1) {
+    Fake m({900, 900});
+    ie::LanesServe s(m, ie::dense_lanes_options(quota));
+    Req live{conv(12, 1000), live_n, 12, 1, false, {}, {}}, big{conv(rows, 5000), 6, rows, 2, false, {}, {}};
+    std::thread other;
+    int seen = 0;
+    live.on = [&](std::string_view t) {
+        if (t.empty()) return true;
+        if (!other.joinable()) other = std::thread([&] { big.run(s); });
+        return cancel_live_after < 0 || ++seen < cancel_live_after;
+    };
+    live.run(s);
+    if (other.joinable()) other.join();
+    Beside b;
+    b.live_end = live.res.finish_reason;
+    b.right = big.right() && (cancel_live_after >= 0 ? b.live_end == "abort" : live.right()) && m.bad == 0;
+    const uint32_t lane = big.res.lane;
+    uint32_t steps = 0;
+    bool first = true;
+    for (const auto& [l, r] : m.events) {
+        if (l != lane) { ++steps; continue; }
+        if (r == 1) break;   // the prompt is in: its reply's steps (every prompt here is whole pieces of 5)
+        ++b.pieces;
+        if (!first) { b.lo = b.gaps ? std::min(b.lo, steps) : steps; b.hi = std::max(b.hi, steps); ++b.gaps; }
+        first = false; steps = 0;
+    }
+    s.shutdown();
+    return b;
+}
+std::string show(const Beside& b) {
+    return std::to_string(b.lo) + "-" + std::to_string(b.hi) + " steps over " + std::to_string(b.gaps) + " gaps";
+}
+
+void test_quota() {
+    const auto o = ie::dense_lanes_options(nullptr);
+    check(o.decode_quota == 32 && o.short_rows == 0 && !o.short_first && o.mix_chunk == 0 && !o.recut, "options: quota 32, long above two pieces, the pieces' cuts unchanged");
+    check(ie::dense_lanes_options("0").decode_quota == 0 && ie::dense_lanes_options("-3").decode_quota == 0 && ie::dense_lanes_options("x").decode_quota == 0 &&
+          ie::dense_lanes_options("").decode_quota == 32 && ie::dense_lanes_options("8").decode_quota == 8, "options: IE_DENSE_DECODE_QUOTA");
+    const Beside off = beside("0", 60, 300), on = beside("8", 60, 300), dflt = beside(nullptr, 60, 600);
+    check(off.right && off.gaps >= 8 && off.hi <= 3, "no quota (the control): the live chat gets few steps between pieces: " + show(off));
+    check(on.right && on.gaps == off.gaps && on.pieces == off.pieces && on.lo >= 8 && on.hi <= 12, "quota 8: it gets at least 8 between all pieces, same pieces: " + show(on));
+    check(dflt.right && dflt.gaps == off.gaps && dflt.lo >= 32, "the default: at least 32: " + show(dflt));
+    const Beside sh = beside("8", 10, 100);
+    check(sh.right && sh.gaps == 1 && sh.hi <= 3, "a prompt of two pieces is not held: " + show(sh));
+    const Beside ends = beside("8", 200, 40), gone = beside("8", 200, 600, 25);
+    check(ends.right && ends.pieces == 40 && ends.lo == 0, "the live chat ends first: the held prompt goes on and is right (" + show(ends) + ")");
+    check(gone.right && gone.pieces == 40 && gone.lo == 0, "the live chat is cancelled: the held prompt goes on and is right (" + show(gone) + ")");
+}
 }  // namespace
 
 int main() {
@@ -357,6 +412,7 @@ int main() {
     test_shared();
     test_evict();
     test_cancel();
+    test_quota();
     std::printf("dense_lanes_cache_test: %s\n", g_fail ? "FAILED" : "PASS");
     return g_fail ? 1 : 0;
 }
