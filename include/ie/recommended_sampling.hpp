@@ -171,6 +171,17 @@ inline std::optional<Recommendation> recommended_sampling(ModelArch arch, std::s
         r.note = "temperature 1.0, top_k 20, top_p 0.95";
         return r;
     }
+    if (arch == ModelArch::kRaon1) {
+        Recommendation r;
+        r.model = "Raon-1 mini";
+        r.source = "the GGUF's general.sampling (temperature 1.0, top-k 20, top-p 0.95)";
+        r.thinking = {1.0, 0.95, 20, 0.0, 0.0, 1.0, "the default (the chat template thinks unless told not to)"};
+        r.instruct = RecommendedMode{1.0, 0.95, 20, 0.0, 0.0, 1.0, "one sampling set for both modes"};
+        r.max_output_note = "not specified";
+        r.context = 32768;
+        r.note = "temperature 1.0, top_k 20, top_p 0.95 (general.sampling)";
+        return r;
+    }
     if (arch == ModelArch::kLaguna) {
         Recommendation r;
         r.model = "Laguna-S-2.1";
@@ -194,11 +205,11 @@ inline const RecommendedMode& recommended_mode(const Recommendation& r, bool thi
 // DeepSeek-V4.1 and MiMo-V2.6 sample on the host (deepseek41_generate.cpp), which has no presence or frequency penalty:
 // such a setting is served WITHOUT it (owner decision 2026-09-28: warn, do not refuse). "" = nothing is dropped.
 inline std::string dropped_penalty_warning(ModelArch arch, const SamplingParams& sp) {
-    if (arch != ModelArch::kDeepSeek41 && arch != ModelArch::kMimo26 && arch != ModelArch::kLaguna && arch != ModelArch::kLing32 && arch != ModelArch::kInkling && arch != ModelArch::kHy4Flash) return {};
+    if (arch != ModelArch::kDeepSeek41 && arch != ModelArch::kMimo26 && arch != ModelArch::kLaguna && arch != ModelArch::kLing32 && arch != ModelArch::kRaon1 && arch != ModelArch::kInkling && arch != ModelArch::kHy4Flash) return {};
     if (sp.presence_penalty == 0.f && sp.frequency_penalty == 0.f) return {};
     return std::string("presence_penalty ") + std::to_string(sp.presence_penalty) + " / frequency_penalty " +
            std::to_string(sp.frequency_penalty) + " IGNORED: the " +
-           (arch == ModelArch::kMimo26 ? "MiMo-V2.6" : arch == ModelArch::kHy4Flash ? "Hy4-flash" : arch == ModelArch::kLaguna ? "Laguna" : arch == ModelArch::kLing32 ? "Ling-3.2" :
+           (arch == ModelArch::kMimo26 ? "MiMo-V2.6" : arch == ModelArch::kHy4Flash ? "Hy4-flash" : arch == ModelArch::kLaguna ? "Laguna" : arch == ModelArch::kLing32 ? "Ling-3.2" : arch == ModelArch::kRaon1 ? "Raon-1" :
             arch == ModelArch::kInkling ? "Inkling" : "DeepSeek-V4.1") +
            " sampler has no presence/frequency penalty (repeat_penalty works)";
 }

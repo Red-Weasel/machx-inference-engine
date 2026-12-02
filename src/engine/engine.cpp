@@ -12,6 +12,7 @@
 #include "ie/inkling_engine.hpp"
 #include "ie/inkling2_engine.hpp"
 #include "ie/ling32_engine.hpp"
+#include "ie/raon1_engine.hpp"
 #include "ie/mimo26_host_rules.hpp"  // mimo26_vision_refusal (vision_status_json)
 #include "ie/vision_required.hpp"   // vision_required_error: the image encoder is part of the load
 #include "ie/ds41_vision.hpp"        // kDs41VisMaxTok (vision_status_json)
@@ -2196,6 +2197,11 @@ std::unique_ptr<Engine> Engine::load(const std::string& gguf_path,
     }
     if (e->arch_ == ModelArch::kLaguna) {            // Laguna-S-2.1: its own runtime, one card or two (src/engine/laguna_engine.cpp)
         if (auto m = e->laguna_load(); !m.empty()) { err = m; return nullptr; }
+        e->prompt_cache_on_ = e->opts_.prompt_cache; // it keeps the live conversation's prefix
+        return e;
+    }
+    if (e->arch_ == ModelArch::kRaon1) {             // Raon-1 mini: its own one-card runtime, text only (src/engine/raon1_engine.cpp)
+        if (auto m = e->raon1_load(); !m.empty()) { err = m; return nullptr; }
         e->prompt_cache_on_ = e->opts_.prompt_cache; // it keeps the live conversation's prefix
         return e;
     }
@@ -6053,6 +6059,7 @@ GenerateResult Engine::generate(const std::string& prompt,
     if (arch_ == ModelArch::kInkling) return inkling_generate(prompt, sp, on_token);
     if (arch_ == ModelArch::kInkling2) return inkling2_generate(prompt, sp, on_token);
     if (arch_ == ModelArch::kLing32) return ling32_generate(prompt, sp, on_token);
+    if (arch_ == ModelArch::kRaon1) return raon1_generate(prompt, sp, on_token);
     if (q4e_ && q4e_->serve) return q4e_generate_lanes(prompt, sp, on_token, cache_prefix_len, shared_prefix_len);
     if (q35m_ && q35m_->serve) return q35m_generate_lanes(prompt, sp, on_token, cache_prefix_len, reply_cache, shared_prefix_len, anchor);
     if (q27_ && q27_->serve) return q35m_generate_lanes(prompt, sp, on_token, cache_prefix_len, reply_cache, shared_prefix_len);   // P4 B18
@@ -8076,6 +8083,9 @@ std::string Engine::vision_status_json() const {
         case ModelArch::kLing32:
             reason = "Ling-3.2-air is served text-only in this version (the vision tower is not loaded)";
             break;
+        case ModelArch::kRaon1:
+            reason = "Raon-1 mini is a text-only model";
+            break;
         default:
             reason = "this architecture has no vision input";
     }
@@ -8122,6 +8132,7 @@ GenerateResult Engine::chat(std::span<const ChatTurn> turns,
     if (arch_ == ModelArch::kInkling) return inkling_chat(turns, sp, on_token, enable_thinking, tools_json, reasoning_effort);
     if (arch_ == ModelArch::kInkling2) return inkling2_chat(turns, sp, on_token, enable_thinking, tools_json, reasoning_effort);
     if (arch_ == ModelArch::kLing32) return ling32_chat(turns, sp, on_token, enable_thinking, tools_json, reasoning_effort);
+    if (arch_ == ModelArch::kRaon1) return raon1_chat(turns, sp, on_token, enable_thinking, tools_json, reasoning_effort);
     // known_bugs 45 (2026-11-05): the request's own text never carries a control token. Every renderer below records the
     // request's byte ranges as it renders (PromptPiece, tokenizer.hpp) and hands them to t_chat_guard, held for this thread
     // until chat() returns; every encode on the way to the forward (encode_served) keeps a spelling inside them text.

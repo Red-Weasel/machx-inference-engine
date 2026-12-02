@@ -72,6 +72,8 @@ struct Mimo26Bundle;
 struct LagunaBundle;
 // Ling-3.2-air (kLing32): a model DIRECTORY (config.json model_type bailing_moe_v3_vl), text only. src/engine/ling32_engine.cpp.
 struct Ling32Bundle;
+// Raon-1 mini (kRaon1): the GGUF (general.architecture raon1), its one-card runtime, text only. src/engine/raon1_engine.cpp.
+struct Raon1Bundle;
 // Tencent Hy4-flash (kHy4Flash): a model DIRECTORY (hy4flash_ie.json), the two-card forward with 8-bit experts, the
 // tokenizer.json tokenizer and the checkpoint's chat template. src/engine/hy4flash_engine.cpp.
 struct Hy4FlashBundle;
@@ -688,6 +690,11 @@ private:
     GenerateResult ling32_chat(std::span<const ChatTurn> turns, const SamplingParams& sp, const TokenCallback& on_token,
                                bool enable_thinking, std::string_view tools_json, std::string_view reasoning_effort);
     GenerateResult ling32_generate(const std::string& prompt, const SamplingParams& sp, const TokenCallback& on_token);
+    // raon1 (src/engine/raon1_engine.cpp): the load and the chat/generate routes
+    std::string    raon1_load();
+    GenerateResult raon1_chat(std::span<const ChatTurn> turns, const SamplingParams& sp, const TokenCallback& on_token,
+                              bool enable_thinking, std::string_view tools_json, std::string_view reasoning_effort);
+    GenerateResult raon1_generate(const std::string& prompt, const SamplingParams& sp, const TokenCallback& on_token);
     // qwen4exp forward, defined in engine.cpp (Q4eBundle is incomplete here).
     sycl::event q4e_forward(sycl::queue& q, const int32_t* ids, uint32_t T, uint32_t pos);
     // P4 B8: Flash-Next at --parallel N > 1 on two cards -- the request on a lane of the shared lanes module (engine.cpp).
@@ -784,6 +791,8 @@ private:
     std::mutex inkling2_mu_;                     // one request at a time on the one runtime
     std::unique_ptr<Ling32Bundle> ling32_;       // ling32 only
     std::mutex ling32_mu_;                       // one request at a time on the one runtime
+    std::unique_ptr<Raon1Bundle> raon1_;         // raon1 only
+    std::mutex raon1_mu_;                        // one request at a time on the one runtime
     uint32_t        ds4_vocab_ = 0;       // cached: vocab() cannot see into Ds4Bundle
     // DeepSeek-V4-Flash-Vision-Exp (docs/deepseek4/70_VISION_EXP_PORT_PLAN.md P3/P4).
     // load() finds the vision sidecar beside the GGUF and uploads the tower on

@@ -785,6 +785,10 @@ target_include_directories(raon1_config_test PRIVATE
 target_compile_options(raon1_config_test PRIVATE -UNDEBUG)
 add_test(NAME raon1_config_test COMMAND raon1_config_test)
 set_tests_properties(raon1_config_test PROPERTIES SKIP_RETURN_CODE 77)
+# Raon-1 mini's chat renderer against its own template (jinja2-rendered cases in tests/data/raon1_template_cases.json).
+add_executable(raon1_template_test unit/raon1_template_test.cpp)
+target_link_libraries(raon1_template_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME raon1_template_test COMMAND raon1_template_test)
 
 add_executable(glm5_config_test unit/glm5_config_test.cpp)
 target_link_libraries(glm5_config_test PRIVATE ie_core ie_sycl_flags)

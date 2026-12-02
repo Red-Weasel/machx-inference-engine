@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+// Raon-1 mini on one device, v0 (correctness before speed; checked against raon1_ref.hpp, the host reference).
+//
+// Placement (the Q4_K_M file fits one 32 GB card): every quantized matrix stays in its GGUF bytes on the device and is
+// read by the raw kernels -- gemv_q4_K / gemv_q5_K / gemv_q6_K, qwen4_bank_gemv for Q8_0 / Q5_0 / Q4_0 (f16 activation,
+// fp32 accumulate, f16 out); the experts are the GGUF [K, N, E] banks as they are. The small BF16 / F32 matrices (the RDA
+// forget-gate pair, beta, the write gate, the mHC selectors, the router) and the MLA k_b / v_b are f32 on the device;
+// vectors are f32. The embedding stays in the mmapped file (one row per token, dequantized on the host).
+// State: per RDA layer a 128x128 f32 state per head and the three conv tails; per MLA layer an f32 cache of the normed
+// latent (512) and the unrotated key part (64) per position.
+// Every token of a call runs one kernel per step (no batching across experts yet): slow, simple, exact enough to compare.
+#pragma once
+
+#include "ie/raon1.hpp"
+
+#include <sycl/sycl.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ie {
+
+class DeviceAllocator;
+class GgufReader;
+
+class Raon1Gpu {
+public:
+    Raon1Gpu();
+    ~Raon1Gpu();
+    Raon1Gpu(const Raon1Gpu&) = delete;
+    Raon1Gpu& operator=(const Raon1Gpu&) = delete;
+
+    // n_layers: run only the first n layers (0 = all; fewer skips the head: for checks on a small device).
+    std::string load(DeviceAllocator& alloc, const GgufReader& g, const Raon1Config& c, uint32_t max_ctx, uint32_t n_layers = 0);
+    void reset();                         // empty state, position 0
+    uint32_t pos() const noexcept;
+    uint64_t device_bytes() const noexcept;
+
+    // T tokens at the current position. logits: the last token's [vocab] (only with all layers). l_out: the streams after
+    // each layer run, [n_layers][T][hc][hidden] (as raon1_ref's dump). experts: [n_layers][T][top_k], -1 in dense layers.
+    std::string forward(const int32_t* ids, uint32_t T, float effort_alpha, std::vector<float>* logits,
+                        std::vector<float>* l_out = nullptr, std::vector<int32_t>* experts = nullptr);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+}  // namespace ie
