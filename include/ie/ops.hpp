@@ -690,6 +690,15 @@ sycl::event gemv_q6_soa_q8_v2(sycl::queue& q,
                            sycl::half* y,
                            uint32_t K, uint32_t N,
                            const std::vector<sycl::event>& deps = {});
+// gemv_q6_soa_q8_v2 for T <= 16 rows in one launch, each row bit for bit v2's (the same adding order; x_q8 and y as
+// for gemv_q6_soa_q8_batched below, which can round differently).
+sycl::event gemv_q6_soa_q8_v2_rows(sycl::queue& q,
+                           const void* x_q8,
+                           const uint8_t* q6_lo, const uint8_t* q6_hi,
+                           const int8_t* q6_sc, const uint16_t* q6_d,
+                           sycl::half* y,
+                           uint32_t K, uint32_t N, uint32_t T,
+                           const std::vector<sycl::event>& deps = {});
 // BATCHED-T int-dot W6A8 GEMV over the SoA-Q6 streams (spec-decode verify):
 // reads each weight column ONCE, dots against T staged Q8_1 activation rows →
 // y[T,N] (y[t*N+n]). x_q8 = T contiguous block_q8_1x streams (row t at block

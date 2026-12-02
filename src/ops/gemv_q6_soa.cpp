@@ -406,6 +406,102 @@ sycl::event gemv_q6_soa_q8_v2(sycl::queue& q,
     return gemv_q6_soa_q8_v2_impl<32>(q, x_q8, q6_lo, q6_hi, q6_sc, q6_d, y, K, N, deps);
 }
 
+// gemv_q6_soa_q8_v2 for T rows. The same loads and the same adding order for every row (a lane sums ITS scale group over
+// all super-blocks, then the lanes are reduced); the weight words are read and unpacked once. gemv_q6_soa_q8_batched sums
+// whole super-blocks per lane instead, so it can round differently. tests/unit/q6_head_rows_test.cpp: bit for bit against v2.
+sycl::event gemv_q6_soa_q8_v2_rows(sycl::queue& q,
+                           const void* x_q8,
+                           const uint8_t* q6_lo, const uint8_t* q6_hi,
+                           const int8_t* q6_sc, const uint16_t* q6_d,
+                           sycl::half* y,
+                           uint32_t K, uint32_t N, uint32_t T,
+                           const std::vector<sycl::event>& deps) {
+    constexpr int SG_SIZE  = 16;
+    constexpr int N_PER_WG = 32;
+    constexpr int WG_ITEMS = N_PER_WG * SG_SIZE;
+    constexpr int T_MAX    = 16;
+
+    const auto* X8 = static_cast<const block_q8_1x*>(x_q8);
+    const uint32_t blocks_per_col = K / 256;
+    const uint32_t q8_blocks      = K / 32;   // blocks per row
+    const uint32_t n_wgs = (N + N_PER_WG - 1) / N_PER_WG;
+
+    return ie::ps(q, "gemv_q6_soa_v2_rows", [&](sycl::handler& h) {
+        h.depends_on(deps);
+        h.parallel_for(sycl::nd_range<1>(uint64_t(n_wgs) * WG_ITEMS, WG_ITEMS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const uint32_t lid   = uint32_t(it.get_local_id(0));
+            const uint32_t wgid  = uint32_t(it.get_group(0));
+            const uint32_t sg_id = lid / SG_SIZE;
+            const uint32_t lane  = lid % SG_SIZE;
+            const uint32_t n     = wgid * N_PER_WG + sg_id;
+            if (n >= N) return;
+
+            const uint32_t* lo_col = reinterpret_cast<const uint32_t*>(
+                q6_lo + uint64_t(n) * (uint64_t(K) / 2));
+            const uint32_t* hi_col = reinterpret_cast<const uint32_t*>(
+                q6_hi + uint64_t(n) * (uint64_t(K) / 4));
+            const int8_t*   sc_col = q6_sc + uint64_t(n) * (uint64_t(K) / 16);
+            const uint16_t* d_col  = q6_d  + uint64_t(n) * (uint64_t(K) / 256);
+
+            const uint32_t q8blk_lo = lane >> 1;
+            const uint32_t q8wbase  = (lane & 1u) * 4u;
+
+            float acc[T_MAX];
+            #pragma unroll
+            for (int t = 0; t < T_MAX; ++t) acc[t] = 0.f;
+
+            for (uint32_t b = 0; b < blocks_per_col; ++b) {
+                const float d6 = float(sycl::bit_cast<sycl::half>(d_col[b]));
+                const float dsc = d6 * float(sc_col[b * 16 + lane]);
+                const uint32_t loA = lo_col[b * 32 + 2u * lane];
+                const uint32_t loB = lo_col[b * 32 + 2u * lane + 1];
+                const uint32_t hi  = hi_col[b * 16 + lane];
+
+                uint32_t pack[4];
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const uint32_t lo_src = (w < 2) ? loA : loB;
+                    const uint32_t lo_pair = (lo_src >> ((w & 1) * 16)) & 0xFFFFu;
+                    const uint32_t b0 = lo_pair & 0xFFu;
+                    const uint32_t b1 = (lo_pair >> 8) & 0xFFu;
+                    const uint32_t n0 = b0 & 0x0Fu, n1 = (b0 >> 4) & 0x0Fu;
+                    const uint32_t n2 = b1 & 0x0Fu, n3 = (b1 >> 4) & 0x0Fu;
+                    const uint32_t hb = (hi >> (w * 8)) & 0xFFu;
+                    const uint32_t h0 = (hb >> 0) & 0x3u, h1 = (hb >> 2) & 0x3u;
+                    const uint32_t h2 = (hb >> 4) & 0x3u, h3 = (hb >> 6) & 0x3u;
+                    pack[w] = (n0 | (h0 << 4))         |
+                              ((n1 | (h1 << 4)) << 8)  |
+                              ((n2 | (h2 << 4)) << 16) |
+                              ((n3 | (h3 << 4)) << 24);
+                }
+                #pragma unroll
+                for (int t = 0; t < T_MAX; ++t) {
+                    if (uint32_t(t) >= T) break;
+                    const block_q8_1x& xb = X8[uint64_t(t) * q8_blocks + b * 8 + q8blk_lo];
+                    const uint32_t* xqw = reinterpret_cast<const uint32_t*>(xb.qs);
+                    const float d8 = xb.d;
+                    int32_t idot = 0, isum = 0;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const int32_t q8w = int32_t(xqw[q8wbase + w]);
+                        idot = ie::dp4a_us(pack[w], q8w, idot);
+                        isum = ie::dp4a_us(0x01010101u, q8w, isum);
+                    }
+                    acc[t] += dsc * d8 * (float(idot) - 32.0f * float(isum));
+                }
+            }
+
+            #pragma unroll
+            for (int t = 0; t < T_MAX; ++t) {
+                if (uint32_t(t) >= T) break;
+                const float r = sycl::reduce_over_group(it.get_sub_group(), acc[t], sycl::plus<float>());
+                if (lane == 0) y[uint64_t(t) * N + n] = sycl::half(r);
+            }
+        });
+    });
+}
+
 // -------------------------------------------------------------------------
 // BATCHED-T W6A8 GEMV over the SoA-Q6 streams (spec-decode verify, 2026-06-21).
 //

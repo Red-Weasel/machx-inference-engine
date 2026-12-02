@@ -52,6 +52,32 @@ int main() {
         const ie::LanesPlan p = ie::dense_lane_plan(100, 0, 100, true, 0);          // pf_chunk 0 = 1-row pieces
         CHECK(p.chunks.size() == 100); CHECK(p.chunks[99] == ie::LanesChunk(99, 1));
     }
+    {   // when ie serve turns the lanes on
+        ie::DenseLanesAsk a;
+        a.asked = true; a.one_card = true; a.parallel = 4;
+        CHECK(ie::dense_lanes_refusal(a).empty());
+        auto b = a; b.asked = false;        CHECK(!ie::dense_lanes_wanted(b) && !ie::dense_lanes_refusal(b).empty());   // off by default
+        b = a; b.parallel = 1;              CHECK(!ie::dense_lanes_wanted(b) && !ie::dense_lanes_refusal(b).empty());
+        b = a; b.parallel = 0;              CHECK(!ie::dense_lanes_wanted(b) && !ie::dense_lanes_refusal(b).empty());   // auto
+        b = a; b.one_card = false;          CHECK(ie::dense_lanes_refusal(b) == "one card only");
+        b = a; b.spec = true;               CHECK(ie::dense_lanes_refusal(b) == "not with --spec");
+        b = a; b.parallel = 16;             CHECK(ie::dense_lanes_refusal(b).empty());
+        b = a; b.parallel = 17;             CHECK(ie::dense_lanes_refusal(b) == "at most 16 lanes");
+    }
+    {   // the rows of one shared step: lanes 0..3, contexts 100 / 50 / 50 / 50, lengths 10 / 20 / 0 / 49
+        const uint32_t ctx[] = {100, 50, 50, 50}, len[] = {10, 20, 0, 49};
+        const auto chk = [&](std::vector<uint32_t> l, std::vector<uint32_t> p) {
+            return ie::dense_rows_check(l.data(), p.data(), uint32_t(l.size()), 4, [&](uint32_t i) { return ctx[i]; }, [&](uint32_t i) { return len[i]; });
+        };
+        CHECK(chk({0}, {10}).empty());
+        CHECK(chk({3, 0, 2, 1}, {49, 10, 0, 20}).empty());                          // any order; lane 3's last position
+        CHECK(chk({0, 1, 0}, {10, 20, 10}).find("row 2: lane 0 is also row 0") == 0);   // one chat twice
+        CHECK(chk({0, 4}, {10, 0}).find("row 1: lane 4 of 4") == 0);                // no such lane
+        CHECK(chk({1}, {21}).find("it holds 20") != std::string::npos);             // a gap
+        CHECK(chk({1}, {19}).find("it holds 20") != std::string::npos);             // an old position
+        const uint32_t full_l[] = {3}, full_p[] = {50};                             // a full lane: refused for its context
+        CHECK(ie::dense_rows_check(full_l, full_p, 1, 4, [&](uint32_t i) { return ctx[i]; }, [](uint32_t) { return 50u; }).find("past its context 50") != std::string::npos);
+    }
     if (fails) { std::fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     std::printf("dense_lanes_test: PASS\n");
     return 0;

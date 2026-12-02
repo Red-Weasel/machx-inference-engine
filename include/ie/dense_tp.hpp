@@ -68,12 +68,25 @@ public:
     // prefix snapshot restores exactly. One sequence (n_lanes 1) until the request lanes.
     DeviceFleet*   fleet()                      const noexcept { return fleet_; }
     uint32_t       n_devices()                  const noexcept { return n_dev_; }
-    KvCache&       kv_cache(uint32_t dev)                      { return kv_[dev]; }
+    KvCache&       kv_cache(uint32_t dev)                      { return kv(dev); }   // the selected lane's
     DeltaNetState& dn_state(uint32_t /*dev*/)                  { return dn_dummy_; }
     bool           dev_has_kv(uint32_t dev)     const          { return kv_[dev].ready(); }
     bool           dev_has_dn(uint32_t /*dev*/) const          { return false; }
-    uint32_t       n_lanes()                    const noexcept { return 1; }
+    uint32_t       n_lanes()                    const noexcept { return 1u + uint32_t(lane_kv_.size()); }
     uint32_t       max_ctx()                    const noexcept { return kv_.empty() ? 0u : kv_[0].config().max_ctx; }
+
+    // ---- 2026-12-01: request lanes on ONE card (the host rules: dense_lanes.hpp). A lane is one sequence's KV; lane 0
+    // is the load's. select_lane picks the lane that forward() and kv_cache() use. Not thread-safe: one caller at a time.
+    // init_lanes: once, after load; on an error nothing stays allocated and the model is as before. No lookup drafts with lanes.
+    std::string init_lanes(uint32_t n, uint32_t lane_ctx, uint64_t reserve_bytes);
+    std::string select_lane(uint32_t lane);
+    uint32_t    lane_ctx(uint32_t lane) const { return lane == 0 ? max_ctx() : lane <= lane_kv_.size() ? lane_kv_[lane - 1].config().max_ctx : 0u; }
+    // One token for each of G different lanes (pos[i] = that lane's length), row i's logits -> out_logits_dev + i * vocab (card
+    // 0). Every row is checked before anything runs. One launch per step when rows_batched(), else one forward() a row.
+    static constexpr uint32_t kRowsMax = 16;
+    bool        rows_batched() const noexcept { return rows_ok_; }
+    sycl::half* logits() const noexcept { return d_logits_; }   // card 0: the last forward()'s logits, until the next one
+    std::string forward_rows(const uint32_t* lanes, const int32_t* ids, const uint32_t* pos, uint32_t G, sycl::half* out_logits_dev);
 
     // ---- 2026-10-28 (serving campaign P2): prompt-lookup drafts at --parallel 1 (the 35B split's look_step rule,
     // qwen35moe_split.hpp P4 B53, on a KV-only model; the bookkeeping is DenseLookupPolicy, dense_lookup.hpp, host-tested).
@@ -150,6 +163,15 @@ private:
     std::vector<Shard>                    shard_;     // [dev]
     std::vector<std::vector<TpLayer>>     layers_;    // [dev][L]
     std::vector<KvCache>                  kv_;        // [dev]
+    std::vector<KvCache>                  lane_kv_;   // lanes 1.. on the one card
+    uint32_t                              lane_ = 0;  // the selected lane
+    bool                                  rows_ok_ = false;   // forward_rows can run its rows in one launch
+    void*                                 rows_q8_ = nullptr;         // [kRowsMax x the widest GEMV input / 32] block_q8_1x
+    float*                                rows_partials_ = nullptr;   // [kRowsMax x rows_partials_floats_]
+    uint64_t                              rows_partials_floats_ = 0;
+    void*                                 rows_table_ = nullptr;      // the attention plan's device table
+    KvCache&       kv(uint32_t dev)       { return lane_ == 0 ? kv_[dev] : lane_kv_[lane_ - 1]; }
+    KvCache&       lane_kv(uint32_t lane) { return lane == 0 ? kv_[0] : lane_kv_[lane - 1]; }
     DeltaNetState                         dn_dummy_;  // never inited (ready() false): the FleetPrefixCache's DN accessors
     sycl::half*                           d_logits_ = nullptr;   // card 0: the last row's logits [vocab], allocated at load
     // 2026-10-28 (P1 fix): the lm_head's SoA-Q6 streams for the int-dot decode kernel (DenseModel's universal Q6_K lm_head)

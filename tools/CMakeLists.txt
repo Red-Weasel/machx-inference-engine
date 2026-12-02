@@ -111,6 +111,10 @@ add_executable(ie_multi_gpu_ppl multi_gpu_ppl.cpp)
 target_link_libraries(ie_multi_gpu_ppl PRIVATE ie_core ie_sycl_flags)
 set_target_properties(ie_multi_gpu_ppl PROPERTIES OUTPUT_NAME "ie-multi-gpu-ppl")
 
+add_executable(dense_rows_check dense_rows_check.cpp)
+target_link_libraries(dense_rows_check PRIVATE ie_core ie_sycl_flags)
+set_target_properties(dense_rows_check PROPERTIES OUTPUT_NAME "ie-dense-rows-check")
+
 add_executable(ie_multi_gpu_tp_test multi_gpu_tp_test.cpp)
 target_link_libraries(ie_multi_gpu_tp_test PRIVATE ie_core ie_sycl_flags)
 set_target_properties(ie_multi_gpu_tp_test PROPERTIES OUTPUT_NAME "ie-multi-gpu-tp-test")

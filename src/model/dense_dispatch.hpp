@@ -276,9 +276,60 @@ inline bool upload_q6k_c32(DeviceAllocator& alloc, const void* blocks, uint32_t 
     return true;
 }
 
+// The same for the per-layer Q4_K projections (upload_q6k_c32's note): lo + u16 scale|min per 32 + u32 d|dmin per 256, no hi
+// plane (kq_hi stays null, dt = kQ4_K). These streams REPLACE the AoS blocks and the SoA v2 copy (maybe_upload_q4k_soa_v2 keeps
+// both), so a Q4_K weight is on the card once. OPT-IN with IE_DENSE_Q4K_C32=1; the lm_head and embeddings are not affected.
+inline bool q4k_c32_enabled() {
+    static const bool on = [] { const char* e = std::getenv("IE_DENSE_Q4K_C32"); return e && *e == '1'; }();
+    return on;
+}
+inline bool upload_q4k_c32(DeviceAllocator& alloc, const void* blocks, uint32_t K, uint32_t N,
+                           DenseQuantPtr& out, std::vector<void*>& owned) {
+    if (!q4k_c32_enabled() || !blocks || K == 0 || N == 0 || (K % kQK_K) != 0) return false;
+    const uint64_t lo_n = uint64_t(N) * (K / 2), sm_n = uint64_t(N) * (K / 32), dm_n = uint64_t(N) * (K / 256);
+    std::vector<uint8_t> h_lo(lo_n);
+    std::vector<uint16_t> h_sm(sm_n);
+    std::vector<uint32_t> h_dm(dm_n);
+    repack_q4_K_to_c32(blocks, K, N, h_lo.data(), h_sm.data(), h_dm.data());
+    void* d_lo = alloc.malloc(lo_n);
+    void* d_sm = alloc.malloc(sm_n * sizeof(uint16_t));
+    void* d_dm = alloc.malloc(dm_n * sizeof(uint32_t));
+    if (!d_lo || !d_sm || !d_dm) {
+        for (void* p : {d_lo, d_sm, d_dm}) if (p) alloc.free(p);
+        return false;   // the caller uploads the AoS blocks as before
+    }
+    owned.push_back(d_lo); owned.push_back(d_sm); owned.push_back(d_dm);
+    alloc.h2d(d_lo, h_lo.data(), lo_n);
+    alloc.h2d(d_sm, h_sm.data(), sm_n * sizeof(uint16_t));
+    alloc.h2d(d_dm, h_dm.data(), dm_n * sizeof(uint32_t));
+    out.kq_lo = d_lo; out.kq_hi = nullptr; out.kq_sc = d_sm; out.kq_d = d_dm;
+    out.p = nullptr; out.dt = DType::kQ4_K;
+    static bool said = false;
+    if (!said) { said = true; std::fprintf(stderr, "[dense] Q4_K projections on the c32 int-dot kernel (IE_DENSE_Q4K_C32=1)\n"); }
+    return true;
+}
+// A weight in the c32 streams (W.kq_lo set): T quantized rows through its int-dot kernel, and its fp16 expansion for the prefill
+// GEMM. The type picks the kernel; every c32 branch below goes through these two.
+inline sycl::event c32_gemv(sycl::queue& q, const void* x_q8, const DenseQuantPtr& W, sycl::half* y, uint32_t K, uint32_t N,
+                            uint32_t T, const std::vector<sycl::event>& deps = {}) {
+    if (W.dt == DType::kQ4_K)
+        return gemv_q4k_c32_q8(q, x_q8, static_cast<const uint8_t*>(W.kq_lo), static_cast<const uint16_t*>(W.kq_sc),
+                               static_cast<const uint32_t*>(W.kq_d), y, K, N, T, deps);
+    return gemv_q6k_c32_q8(q, x_q8, static_cast<const uint8_t*>(W.kq_lo), static_cast<const uint8_t*>(W.kq_hi),
+                           static_cast<const int8_t*>(W.kq_sc), static_cast<const uint16_t*>(W.kq_d), y, K, N, T, deps);
+}
+inline sycl::event c32_to_Bt(sycl::queue& q, const DenseQuantPtr& W, sycl::half* Bt, uint32_t K, uint32_t N,
+                             const std::vector<sycl::event>& deps = {}) {
+    if (W.dt == DType::kQ4_K)
+        return dequant_q4k_c32_to_Bt(q, static_cast<const uint8_t*>(W.kq_lo), static_cast<const uint16_t*>(W.kq_sc),
+                                     static_cast<const uint32_t*>(W.kq_d), Bt, K, N, deps);
+    return dequant_q6k_c32_to_Bt(q, static_cast<const uint8_t*>(W.kq_lo), static_cast<const uint8_t*>(W.kq_hi),
+                                 static_cast<const int8_t*>(W.kq_sc), static_cast<const uint16_t*>(W.kq_d), Bt, K, N, deps);
+}
+
 // Weight loader for the dense path.  [copied: qwen36.cpp:191-208, with the
 // hard-fail dtype policy + F16 transpose-upload changes documented above]
-// `c32`: a per-layer Q6_K projection may take the c32 streams (upload_q6k_c32); the lm_head and embeddings pass false.
+// `c32`: a per-layer Q6_K projection may take the c32 streams (upload_q6k_c32; Q4_K: upload_q4k_c32, opt-in); the lm_head and embeddings pass false.
 inline DenseQuantPtr upload_quant_dense(DeviceAllocator& alloc,
                                         const GgufTensorInfo* t,
                                         std::vector<void*>& owned,
@@ -348,6 +399,9 @@ inline DenseQuantPtr upload_quant_dense(DeviceAllocator& alloc,
     if (c32 && t->dtype == DType::kQ6_K && t->n_dims == 2 &&
         upload_q6k_c32(alloc, t->data, uint32_t(t->shape[0]), uint32_t(t->shape[1]), out, owned))
         return out;   // the c32 streams instead of the AoS blocks (same bytes)
+    if (c32 && t->dtype == DType::kQ4_K && t->n_dims == 2 &&
+        upload_q4k_c32(alloc, t->data, uint32_t(t->shape[0]), uint32_t(t->shape[1]), out, owned))
+        return out;   // (opt-in) instead of the AoS blocks and the SoA v2 copy
     void* d = alloc.malloc(t->nbytes);
     if (!d) { err = "malloc failed"; return out; }
     alloc.h2d(d, t->data, t->nbytes);
@@ -762,6 +816,9 @@ inline DenseQuantPtr upload_quant_dense_permuted(DeviceAllocator& alloc,
     if (c32 && t->dtype == DType::kQ6_K &&
         upload_q6k_c32(alloc, staging.data(), uint32_t(K), uint32_t(N), out, owned))
         return out;
+    if (c32 && t->dtype == DType::kQ4_K &&
+        upload_q4k_c32(alloc, staging.data(), uint32_t(K), uint32_t(N), out, owned))
+        return out;
     void* d = alloc.malloc(t->nbytes);
     if (!d) { err = "malloc failed"; return out; }
     alloc.h2d(d, staging.data(), t->nbytes);
@@ -842,22 +899,21 @@ inline GemvPrefillScratch& gemv_prefill_scratch(sycl::queue& q) {
 inline sycl::event gemv_q(sycl::queue& q, const sycl::half* A, DenseQuantPtr W,
                           sycl::half* y, uint32_t K, uint32_t N,
                           const std::vector<sycl::event>& deps = {}) {
-    if (W.dt == DType::kQ4_K) return gemv_q4_K(q, A, W.p, y, K, N, deps);
-    if (W.kq_lo) {
+    if (W.kq_lo) {   // FIRST: a c32 Q4_K weight has no AoS blocks (W.p is null)
         // c32 (2026-10-28): the fp16 activation quantized to one Q8_1 row in the per-device scratch (the decode step
         // normally hands gemv_q_i8 a ready x_q8 and never comes here), then the int-dot kernel at T = 1.
         GemvPrefillScratch& scr = gemv_prefill_scratch(q);
         const uint64_t q8_need = (uint64_t(K) / 32) * sizeof(block_q8_1x);
         if (q8_need > scr.q8_cap) {
-            if (scr.q8) sycl::free(scr.q8, q);
+            if (scr.q8) { q.wait(); sycl::free(scr.q8, q); }   // (a queued kernel may still read the old scratch)
             scr.q8 = sycl::malloc_device(q8_need, q);
             scr.q8_cap = scr.q8 ? q8_need : 0;
         }
         if (!scr.q8) return {};   // unreachable in practice: the scratch is a few KB
         sycl::event qe = quantize_q8_1(q, A, scr.q8, K, deps);
-        return gemv_q6k_c32_q8(q, scr.q8, static_cast<const uint8_t*>(W.kq_lo), static_cast<const uint8_t*>(W.kq_hi),
-                               static_cast<const int8_t*>(W.kq_sc), static_cast<const uint16_t*>(W.kq_d), y, K, N, 1, {qe});
+        return c32_gemv(q, scr.q8, W, y, K, N, 1, {qe});
     }
+    if (W.dt == DType::kQ4_K) return gemv_q4_K(q, A, W.p, y, K, N, deps);
     if (W.dt == DType::kQ6_K) {
         if (N >= 2048 && !q6k_slm_gemv_fits(K))
             return gemm_q6_K(q, A, W.p, y, /*M=*/1, K, N, deps);
@@ -889,8 +945,7 @@ inline sycl::event gemv_q_i8(sycl::queue& q, const sycl::half* x,
                              const void* x_q8, DenseQuantPtr W, sycl::half* y,
                              uint32_t K, uint32_t N) {
     if (x_q8 && W.kq_lo)   // c32 (2026-10-28): the decode step's ready Q8_1 row straight into the int-dot kernel
-        return gemv_q6k_c32_q8(q, x_q8, static_cast<const uint8_t*>(W.kq_lo), static_cast<const uint8_t*>(W.kq_hi),
-                               static_cast<const int8_t*>(W.kq_sc), static_cast<const uint16_t*>(W.kq_d), y, K, N, 1);
+        return c32_gemv(q, x_q8, W, y, K, N, 1);
     if (x_q8 && W.dt == DType::kQ4_K) {
         // IE_Q4K_SOA_V2: coalesced-load SoA int-dot decode kernel (numerics ==
         // gemv_q4_K_q8). Only when the loader repacked this weight; else AoS.
@@ -939,19 +994,17 @@ inline sycl::event gemv_q_T(sycl::queue& q, const sycl::half* A,
             const uint64_t bt_need = uint64_t(K) * N;
             const uint64_t c_need = (uint64_t(T) + 8) * N;   // +8: gemm_fp16's TM=8 tile may overrun
             if (bt_need > scr.bt_cap) {
-                if (scr.bt) sycl::free(scr.bt, q);
+                if (scr.bt) { q.wait(); sycl::free(scr.bt, q); }   // (a queued kernel may still read it)
                 scr.bt = sycl::malloc_device<sycl::half>(bt_need, q);
                 scr.bt_cap = scr.bt ? bt_need : 0;
             }
             if (c_need > scr.c_cap) {
-                if (scr.c) sycl::free(scr.c, q);
+                if (scr.c) { q.wait(); sycl::free(scr.c, q); }
                 scr.c = sycl::malloc_device<float>(c_need, q);
                 scr.c_cap = scr.c ? c_need : 0;
             }
             if (scr.bt && scr.c) {
-                sycl::event e = dequant_q6k_c32_to_Bt(q, static_cast<const uint8_t*>(W.kq_lo), static_cast<const uint8_t*>(W.kq_hi),
-                                                      static_cast<const int8_t*>(W.kq_sc), static_cast<const uint16_t*>(W.kq_d),
-                                                      scr.bt, K, N, deps);
+                sycl::event e = c32_to_Bt(q, W, scr.bt, K, N, deps);
                 static const bool onednn_env = std::getenv("IE_ONEDNN") != nullptr;
                 if (onednn_env || prefer_onednn())
                     return gemm_fp16_onednn(q, A, scr.bt, y, T, N, K, {e});
@@ -962,14 +1015,13 @@ inline sycl::event gemv_q_T(sycl::queue& q, const sycl::half* A,
         }
         const uint64_t q8_need = (uint64_t(T) * K / 32) * sizeof(block_q8_1x);
         if (q8_need > scr.q8_cap) {
-            if (scr.q8) sycl::free(scr.q8, q);
+            if (scr.q8) { q.wait(); sycl::free(scr.q8, q); }
             scr.q8 = sycl::malloc_device(q8_need, q);
             scr.q8_cap = scr.q8 ? q8_need : 0;
         }
         if (!scr.q8) return {};
         sycl::event qe = quantize_q8_1(q, A, scr.q8, uint32_t(uint64_t(T) * K), deps);
-        return gemv_q6k_c32_q8(q, scr.q8, static_cast<const uint8_t*>(W.kq_lo), static_cast<const uint8_t*>(W.kq_hi),
-                               static_cast<const int8_t*>(W.kq_sc), static_cast<const uint16_t*>(W.kq_d), y, K, N, T, {qe});
+        return c32_gemv(q, scr.q8, W, y, K, N, T, {qe});
     }
     // Spec-decode VERIFY (small T): batched int-dot W4A8 — read each Q4_K column
     // ONCE, dot against T staged Q8_1 activation rows.  Amortizes weight BW over

@@ -55,6 +55,8 @@ struct DenseQuantPtr {
     // (repack_q6_K_to_c32, gemv_kq_c32.cpp): int-dot W6A8 decode for any T, dequant_q6k_c32_to_Bt
     // for the prefill GEMM. 6.56 bpw, the GGUF's own bits -- the same bytes as the AoS blocks, which
     // are NOT uploaded when these are set (`p` is null then). IE_DENSE_KQ_C32=0 keeps the AoS path.
+    // Q4_K (opt-in, IE_DENSE_Q4K_C32=1): the same with no hi plane (kq_hi null), kq_sc = uint16 scale|min per 32 [N*(K/32)],
+    // kq_d = uint32 d|dmin per 256 [N*(K/256)]. dt picks the kernel (dense::c32_gemv).
     void* kq_lo = nullptr;         // 4-bit lo plane    [N*(K/2)]   uint8
     void* kq_hi = nullptr;         // 2-bit hi plane    [N*(K/4)]   uint8
     void* kq_sc = nullptr;         // per-16 int8 scale [N*(K/16)]  int8

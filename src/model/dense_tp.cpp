@@ -8,6 +8,7 @@
 
 #include "ie/dense_tp.hpp"
 
+#include "ie/dense_lanes.hpp"
 #include "ie/ops.hpp"
 #include "ie/quant_blocks.hpp"
 
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -58,6 +60,9 @@ DenseQuantPtr up_col(DeviceAllocator& alloc, const GgufTensorInfo* t,
     if (t->dtype == DType::kQ6_K &&
         dense::upload_q6k_c32(alloc, reinterpret_cast<const uint8_t*>(t->data) + uint64_t(n0) * row_bytes, uint32_t(K), ncount, out, owned))
         return out;
+    if (t->dtype == DType::kQ4_K &&   // (opt-in, IE_DENSE_Q4K_C32=1)
+        dense::upload_q4k_c32(alloc, reinterpret_cast<const uint8_t*>(t->data) + uint64_t(n0) * row_bytes, uint32_t(K), ncount, out, owned))
+        return out;
     void* d = alloc.malloc(uint64_t(ncount) * row_bytes);
     if (!d) { err = "col malloc"; return out; }
     alloc.queue().memcpy(d, reinterpret_cast<const uint8_t*>(t->data) + uint64_t(n0) * row_bytes,
@@ -92,6 +97,7 @@ DenseQuantPtr up_row(DeviceAllocator& alloc, const GgufTensorInfo* t,
         std::memcpy(stg.data() + r * new_row, src + r * row_bytes + sb0 * sb, new_row);
     // 2026-10-28 (P3-B): the sliced rows [N x klen] as the c32 streams
     if (t->dtype == DType::kQ6_K && dense::upload_q6k_c32(alloc, stg.data(), klen, uint32_t(N), out, owned)) return out;
+    if (t->dtype == DType::kQ4_K && dense::upload_q4k_c32(alloc, stg.data(), klen, uint32_t(N), out, owned)) return out;
     void* d = alloc.malloc(stg.size());
     if (!d) { err = "row malloc"; return out; }
     alloc.queue().memcpy(d, stg.data(), stg.size()).wait();
@@ -126,6 +132,7 @@ DenseQuantPtr up_col_perm(DeviceAllocator& alloc, const GgufTensorInfo* t,
                     src + uint64_t(perm[n0 + j]) * row_bytes, row_bytes);
     // 2026-10-28 (P3-B): the row-shuffled slice [ncount x K] as the c32 streams
     if (t->dtype == DType::kQ6_K && dense::upload_q6k_c32(alloc, stg.data(), uint32_t(K), ncount, out, owned)) return out;
+    if (t->dtype == DType::kQ4_K && dense::upload_q4k_c32(alloc, stg.data(), uint32_t(K), ncount, out, owned)) return out;
     void* d = alloc.malloc(stg.size());
     if (!d) { err = "col-perm malloc"; return out; }
     alloc.queue().memcpy(d, stg.data(), stg.size()).wait();
@@ -385,6 +392,8 @@ std::string DenseModelTP::forward(const int32_t* input_ids, uint32_t T,
                                   uint32_t start_pos, bool reset_kv,
                                   sycl::half* out_logits_host, sycl::half* all_logits_dev) {
     if (T == 0) return "T == 0";
+    if (lane_ && uint64_t(start_pos) + T > lane_ctx(lane_))
+        return "lane " + std::to_string(lane_) + ": position " + std::to_string(uint64_t(start_pos) + T) + " is past its context " + std::to_string(lane_ctx(lane_));
     const uint32_t H = cfg_.hidden, HD = cfg_.head_dim;
     const uint32_t rope_n = cfg_.rope_dim;
     const float eps = cfg_.rms_eps;
@@ -405,7 +414,7 @@ std::string DenseModelTP::forward(const int32_t* input_ids, uint32_t T,
     for (uint32_t d = 0; d < n_dev_; ++d) {
         if (T == 1) fleet_->dev(d).queue().fill(ws_[d].positions, int32_t(start_pos), 1);   // no host wait at decode
         else        fleet_->dev(d).queue().memcpy(ws_[d].positions, pos.data(), T * sizeof(int32_t)).wait();
-        if (reset_kv) kv_[d].reset();
+        if (reset_kv) kv(d).reset();
     }
 
     // embedding on card 0 → ws_[0].x, then broadcast the replicated x to all cards.
@@ -458,17 +467,17 @@ std::string DenseModelTP::forward(const int32_t* input_ids, uint32_t T,
                 rope_partial(q, w.q, w.positions, w.q, T, s.nq,  HD, rope_n, cfg_.rope_theta);
                 rope_partial(q, w.k, w.positions, w.k, T, s.nkv, HD, rope_n, cfg_.rope_theta);
             }
-            const uint64_t per_layer = uint64_t(s.nkv) * kv_[c].config().max_ctx * HD;
-            sycl::half* kc = kv_[c].k_ptr() + per_layer * L;
-            sycl::half* vc = kv_[c].v_ptr() + per_layer * L;
+            const uint64_t per_layer = uint64_t(s.nkv) * kv(c).config().max_ctx * HD;
+            sycl::half* kc = kv(c).k_ptr() + per_layer * L;
+            sycl::half* vc = kv(c).v_ptr() + per_layer * L;
             static const bool naive_attn = std::getenv("IE_DENSE_TP_NAIVE_ATTN") != nullptr;   // the before/after control
             if (T == 1 && w.attn_partials && !naive_attn)   // 2026-10-28 (P3-B step 2): the decode step on the fa2 kernel, as one card
                 full_attention_fa2_decode(q, w.q, w.k, w.v, kc, vc, w.attn_out, w.attn_partials, start_pos,
-                                          s.nq, s.nkv, HD, kv_[c].config().max_ctx);
+                                          s.nq, s.nkv, HD, kv(c).config().max_ctx);
             else
                 full_attention(q, w.q, w.k, w.v, kc, vc, w.attn_out, T, start_pos,
-                               s.nq, s.nkv, HD, kv_[c].config().max_ctx);
-            kv_[c].set_length(L, start_pos + T);
+                               s.nq, s.nkv, HD, kv(c).config().max_ctx);
+            kv(c).set_length(L, start_pos + T);
             // o-proj: this card's attn_out × its o-proj row-slice → PARTIAL [T,H] (DenseModel's rule: a Q4_K o-proj takes its
             // own quant + the int-dot GEMV; a c32 Q6_K one goes through gemv_q_T -> gemv_q's c32 branch)
             if (q8 && lw.attn_output.dt == DType::kQ4_K) {
@@ -553,12 +562,165 @@ std::string DenseModelTP::forward(const int32_t* input_ids, uint32_t T,
 }
 
 // ===========================================================================
+// 2026-12-01: request lanes on one card (the header's note).
+// ===========================================================================
+std::string DenseModelTP::init_lanes(uint32_t n, uint32_t lane_ctx, uint64_t reserve_bytes) {
+    if (!fleet_ || kv_.empty()) return "lanes: not loaded";
+    if (n_dev_ != 1) return "lanes: one card only";
+    if (!lane_kv_.empty() || rows_q8_) return "lanes: already initialised";
+    if (ls_.pol) return "lanes: not with lookup drafts";
+    if (n < 2 || n > kRowsMax) return "lanes: " + std::to_string(n) + " lanes (2 to " + std::to_string(kRowsMax) + ")";
+    auto& alloc = fleet_->dev(0);
+    auto& q = alloc.queue();
+    const Shard& s = shard_[0];
+    const uint32_t H = cfg_.hidden, HD = cfg_.head_dim;
+    const uint32_t ctx = dense_lane_ctx(lane_ctx, max_ctx());
+    const uint64_t kmax = std::max<uint64_t>({uint64_t(H), uint64_t(s.Nq), uint64_t(s.fc)});
+    const uint64_t q8_bytes = kRowsMax * (kmax / 32) * sizeof(block_q8_1x);
+    const uint64_t pf = fa2_decode_rows_partials_floats(s.nq, s.nkv, HD, max_ctx());
+    const uint64_t rows_bytes = q8_bytes + kRowsMax * pf * sizeof(float) + kFaDecodeRowsTableBytes;
+    if (auto m = ensure_ws(0, kRowsMax); !m.empty()) return m;
+    if (alloc.device().has(sycl::aspect::ext_intel_free_memory)) {
+        const uint64_t fr = alloc.device().get_info<sycl::ext::intel::info::device::free_memory>();
+        if (auto m = dense_lanes_fit(fr, dense_lane_bytes({cfg_.n_layers, s.nkv, HD}, ctx), n, ctx, reserve_bytes + rows_bytes, 0); !m.empty())
+            return m;
+    }
+    // Everything into locals first: an error frees it all (nothing has been submitted on it) and leaves the model as it was
+    std::vector<KvCache> kvs(n - 1);
+    KvCacheConfig kc{};
+    kc.n_layers_full = cfg_.n_layers;
+    kc.n_kv_heads    = s.nkv;
+    kc.max_ctx       = ctx;
+    kc.head_dim      = HD;
+    for (uint32_t i = 0; i + 1 < n; ++i)
+        if (auto m = kvs[i].init(alloc, kc); !m.empty()) return "lane " + std::to_string(i + 1) + " kv: " + m;
+    void* q8 = alloc.malloc(q8_bytes);
+    auto* pa = static_cast<float*>(alloc.malloc(kRowsMax * pf * sizeof(float)));
+    void* tb = alloc.malloc(kFaDecodeRowsTableBytes);
+    if (!q8 || !pa || !tb) {
+        for (void* p : {q8, static_cast<void*>(pa), tb}) if (p) alloc.free(p);
+        return "lanes: row buffers alloc failed";
+    }
+    q.wait();
+    owned_[0].insert(owned_[0].end(), {q8, static_cast<void*>(pa), tb});
+    rows_q8_ = q8; rows_partials_ = pa; rows_table_ = tb; rows_partials_floats_ = pf;
+    lane_kv_ = std::move(kvs);
+    // One launch a step needs every projection in the c32 streams (the single step's kernel, with more rows), the SoA Q6_K
+    // head and the decode step's attention kernel; anything else runs a forward() a row.
+    bool ok = dense::q8_decode_enabled() && dense::q6k_soa_v2_enabled() && ws_[0].q8 && ws_[0].attn_partials &&
+              output_dtype_ == DType::kQ6_K && out_soa_q6_lo_ && cfg_.vocab >= 32768 && !std::getenv("IE_DENSE_TP_NAIVE_ATTN");
+    for (const TpLayer& l : layers_[0])
+        for (const DenseQuantPtr* w : {&l.attn_q, &l.attn_k, &l.attn_v, &l.attn_output, &l.ffn_gate, &l.ffn_up, &l.ffn_down})
+            ok = ok && w->kq_lo;
+    rows_ok_ = ok;
+    std::fprintf(stderr, "[tp] %u request lanes: lane 0 at ctx %u, the others at %u (%.3f GiB each); steps of several lanes: %s\n", n, max_ctx(), ctx,
+                 double(dense_lane_bytes({cfg_.n_layers, s.nkv, HD}, ctx)) / 1073741824.0,
+                 ok ? "one launch" : "a forward a row (not every projection is c32, or another kernel switch is off)");
+    return {};
+}
+
+std::string DenseModelTP::select_lane(uint32_t lane) {
+    if (lane >= n_lanes()) return "lane " + std::to_string(lane) + " of " + std::to_string(n_lanes());
+    lane_ = lane;
+    return {};
+}
+
+std::string DenseModelTP::forward_rows(const uint32_t* lanes, const int32_t* ids, const uint32_t* pos, uint32_t G,
+                                       sycl::half* out_logits_dev) {
+    if (lane_kv_.empty()) return "forward_rows: no lanes";
+    if (!lanes || !ids || !pos || !out_logits_dev) return "forward_rows: null argument";
+    if (G == 0 || G > kRowsMax) return "forward_rows: " + std::to_string(G) + " rows";
+    if (auto m = dense_rows_check(lanes, pos, G, n_lanes(), [&](uint32_t l) { return lane_ctx(l); },
+                                  [&](uint32_t l) { return lane_kv(l).length(0); }); !m.empty()) return m;
+    for (uint32_t i = 0; i < G; ++i)
+        if (ids[i] < 0 || uint32_t(ids[i]) >= cfg_.vocab) return "forward_rows: token " + std::to_string(ids[i]);
+    auto& q = fleet_->dev(0).queue();
+    const uint32_t V = cfg_.vocab;
+    if (G == 1 || !rows_ok_) {   // the single step, a row at a time; the selected lane is put back
+        struct Back { uint32_t& l; uint32_t was; ~Back() { l = was; } } back{lane_, lane_};   // (an exception too)
+        std::vector<sycl::half> host(V);
+        std::string e;
+        for (uint32_t i = 0; i < G && e.empty(); ++i) {
+            lane_ = lanes[i];
+            e = forward(&ids[i], 1, pos[i], /*reset_kv=*/false, host.data());
+            if (e.empty()) q.memcpy(out_logits_dev + uint64_t(i) * V, d_logits_, uint64_t(V) * sizeof(sycl::half)).wait();
+        }
+        return e;   // (after an error, the rows before it have moved their lanes: the caller resets the group's lanes)
+    }
+    // The decode step's launches with G rows (forward() at T = 1 on one card: no reduction)
+    Workspace& w = ws_[0];
+    const Shard& s = shard_[0];
+    const uint32_t H = cfg_.hidden, HD = cfg_.head_dim, rope_n = cfg_.rope_dim;
+    const float eps = cfg_.rms_eps;
+    const float* ff = rope_freqs_per_dev_[0];
+    int32_t p32[kRowsMax];
+    FaDecodeRow fr[kRowsMax];
+    for (uint32_t i = 0; i < G; ++i) {
+        KvCache& c = lane_kv(lanes[i]);
+        p32[i] = int32_t(pos[i]);
+        fr[i].k_base = c.k_ptr();
+        fr[i].v_base = c.v_ptr();
+        fr[i].layer_stride = uint64_t(s.nkv) * c.config().max_ctx * HD;
+        fr[i].start_pos = pos[i];
+        fr[i].max_ctx = c.config().max_ctx;
+    }
+    FaDecodeRowsPlan plan;
+    fa2_decode_rows_plan(q, fr, G, s.nq, s.nkv, HD, rows_partials_floats_, rows_table_, plan);
+    q.memcpy(w.positions, p32, G * sizeof(int32_t));
+    q.memcpy(w.ids, ids, G * sizeof(int32_t)).wait();   // in order: the positions are copied too
+    if (token_embd_dtype_ == DType::kQ4_K) embedding_lookup_q4k(q, w.ids, token_embd_, w.x, G, H);
+    else                                    embedding_lookup_q6k(q, w.ids, token_embd_, w.x, G, H);
+    const auto gemv = [&](const DenseQuantPtr& W, sycl::half* y, uint32_t K, uint32_t N) { dense::c32_gemv(q, rows_q8_, W, y, K, N, G); };
+    for (uint32_t L = 0; L < cfg_.n_layers; ++L) {
+        const TpLayer& lw = layers_[0][L];
+        rms_norm_f32w(q, w.x, lw.attn_norm, w.x_normed, G, H, eps);
+        quantize_q8_1(q, w.x_normed, rows_q8_, G * H);
+        gemv(lw.attn_q, w.q, H, s.Nq);
+        gemv(lw.attn_k, w.k, H, s.Nkv);
+        gemv(lw.attn_v, w.v, H, s.Nkv);
+        if (lw.attn_q_bias) add_bias(q, w.q, lw.attn_q_bias, G, s.Nq);
+        if (lw.attn_k_bias) add_bias(q, w.k, lw.attn_k_bias, G, s.Nkv);
+        if (lw.attn_v_bias) add_bias(q, w.v, lw.attn_v_bias, G, s.Nkv);
+        if (lw.attn_q_norm) rms_norm_f32w(q, w.q, lw.attn_q_norm, w.q, G * s.nq,  HD, eps);
+        if (lw.attn_k_norm) rms_norm_f32w(q, w.k, lw.attn_k_norm, w.k, G * s.nkv, HD, eps);
+        if (ff) {
+            rope_partial_ff(q, w.q, w.positions, w.q, G, s.nq,  HD, rope_n, cfg_.rope_theta, ff);
+            rope_partial_ff(q, w.k, w.positions, w.k, G, s.nkv, HD, rope_n, cfg_.rope_theta, ff);
+        } else {
+            rope_partial(q, w.q, w.positions, w.q, G, s.nq,  HD, rope_n, cfg_.rope_theta);
+            rope_partial(q, w.k, w.positions, w.k, G, s.nkv, HD, rope_n, cfg_.rope_theta);
+        }
+        full_attention_fa2_decode_rows(q, plan, w.q, w.k, w.v, w.attn_out, rows_partials_, L);
+        quantize_q8_1(q, w.attn_out, rows_q8_, G * s.Nq);
+        gemv(lw.attn_output, w.attn_block, s.Nq, H);
+        residual_add_rms_norm_fused(q, w.x, w.attn_block, lw.ffn_norm, w.x_normed, G, H, eps);
+        quantize_q8_1(q, w.x_normed, rows_q8_, G * H);
+        gemv(lw.ffn_gate, w.gate, H, s.fc);
+        gemv(lw.ffn_up,   w.up,   H, s.fc);
+        swiglu(q, w.gate, w.up, w.h, uint64_t(G) * s.fc);
+        quantize_q8_1(q, w.h, rows_q8_, G * s.fc);
+        gemv(lw.ffn_down, w.attn_block, s.fc, H);
+        residual_add(q, w.x, w.attn_block, w.x, uint64_t(G) * H);
+    }
+    rms_norm_f32w(q, w.x, output_norm_, w.x_normed, G, H, eps);
+    quantize_q8_1(q, w.x_normed, rows_q8_, G * H);
+    gemv_q6_soa_q8_v2_rows(q, rows_q8_,   // (the single step's head, v2: gemv_q6_soa_q8_batched rounds differently)
+                           static_cast<const uint8_t*>(out_soa_q6_lo_), static_cast<const uint8_t*>(out_soa_q6_hi_),
+                           static_cast<const int8_t*>(out_soa_q6_sc_), static_cast<const uint16_t*>(out_soa_q6_d_), out_logits_dev, H, V, G);
+    q.wait();   // `plan` is on this stack
+    for (uint32_t i = 0; i < G; ++i)   // only a finished step moves the lanes
+        for (uint32_t L = 0; L < cfg_.n_layers; ++L) lane_kv(lanes[i]).set_length(L, pos[i] + 1);
+    return {};
+}
+
+// ===========================================================================
 // 2026-10-28 (serving campaign P2): prompt-lookup drafts at --parallel 1 (the header's note). The decisions are
 // DenseLookupPolicy's (dense_lookup.hpp, host-tested); this is the device side: the round's forward with every row's
 // logits kept, a served row's copy out, and the KV lengths back for rows not followed.
 // ===========================================================================
 std::string DenseModelTP::look_step_init(const DenseLookupParams& p) {
     if (ls_.pol) return {};
+    if (!lane_kv_.empty()) return "look_step: not with request lanes";
     if (!fleet_ || n_dev_ == 0 || kv_.empty()) return "look_step: not loaded";
     if (output_dtype_ != DType::kQ6_K || !out_soa_q6_lo_ || !dense::q6k_soa_v2_enabled())
         return "lookup needs a Q6_K lm_head with its SoA repack (IE_Q6K_SOA_V2 on)";
@@ -600,7 +762,7 @@ void DenseModelTP::look_step_reset() {
 
 void DenseModelTP::rollback_to(uint32_t pos) {
     for (uint32_t d = 0; d < n_dev_; ++d)
-        for (uint32_t l = 0; l < cfg_.n_layers; ++l) kv_[d].set_length(l, pos);
+        for (uint32_t l = 0; l < cfg_.n_layers; ++l) kv(d).set_length(l, pos);
 }
 
 std::string DenseModelTP::look_step_flush() {
