@@ -59,11 +59,36 @@ static int run() {
         q.memset(d_y, 0, size_t(P) * N * 2);
         ie::quantize_q8_1(q, d_h, d_q8, P * K);
         if (!ie::raon1_down_q8_grouped(q, dt, d_q8, d_bank, slot, d_jobs, d_y, N, K, N, P)) { std::printf("refused\n"); return 1; }
+        // the same bank reordered (separate quants / scales) through raon1_down_soa_grouped, and slot 3 decoded to f16
+        auto* d_bank2 = sycl::malloc_device<uint8_t>(bank.size(), q);
+        auto* d_y2 = sycl::malloc_device<sycl::half>(size_t(P) * N, q);
+        auto* d_kn = sycl::malloc_device<sycl::half>(size_t(K) * N, q);
+        q.memcpy(d_bank2, bank.data(), bank.size());
+        q.memset(d_y2, 0, size_t(P) * N * 2);
+        if (!ie::raon1_down_soa_reorder(q, dt, d_bank2, slot, K, N, E) ||
+            !ie::raon1_down_soa_grouped(q, dt, d_q8, d_bank2, slot, d_jobs, d_y2, N, K, N, P) ||
+            !ie::raon1_down_soa_to_kn(q, dt, d_bank2 + 3 * slot, d_kn, K, N)) { std::printf("refused (soa)\n"); return 1; }
         std::vector<ie::block_q8_1x> xq(size_t(P) * NB);
-        std::vector<sycl::half> y(size_t(P) * N);
+        std::vector<sycl::half> y(size_t(P) * N), y2(size_t(P) * N), kn(size_t(K) * N);
         q.memcpy(xq.data(), d_q8, xq.size() * sizeof(ie::block_q8_1x));
+        q.memcpy(y2.data(), d_y2, y2.size() * 2);
+        q.memcpy(kn.data(), d_kn, kn.size() * 2);
         q.memcpy(y.data(), d_y, y.size() * 2).wait();
-        double worst = 0;
+        {   // the f16 decode of the reordered slot 3 = dequant_ref of the original blocks, element for element
+            uint32_t bad = 0;
+            for (uint32_t n = 0; n < N; ++n)
+                for (uint32_t b = 0; b < NB; ++b) {
+                    float w[32];
+                    const uint8_t* blk = &bank[3 * slot + (uint64_t(n) * NB + b) * bb];
+                    if (dt == ie::DType::kQ8_0) ie::ref::dequant_q8_0(reinterpret_cast<const ie::block_q8_0*>(blk), w);
+                    else ie::ref::dequant_q5_0(reinterpret_cast<const ie::block_q5_0*>(blk), w);
+                    for (int i = 0; i < 32; ++i)
+                        if (float(kn[size_t(b * 32 + i) * N + n]) != float(sycl::half(w[i])) && ++bad <= 3)
+                            std::printf("  [FAIL] %s f16 decode col %u elem %u: %g vs %g\n", dt == ie::DType::kQ8_0 ? "Q8_0" : "Q5_0", n, b * 32 + i, float(kn[size_t(b * 32 + i) * N + n]), w[i]);
+                }
+            fails += bad ? 1 : 0;
+        }
+        double worst = 0, worst2 = 0;
         for (uint32_t p = 0; p < P; ++p) {
             const uint32_t e = uint32_t(jobs[3 * p + 1]), cell = uint32_t(jobs[3 * p + 2]);
             for (uint32_t n = 0; n < N; ++n) {
@@ -80,10 +105,15 @@ static int run() {
                 const double err = std::fabs(got - ref) / std::max(1.0, std::fabs(ref));
                 worst = std::max(worst, err);
                 if (err > 2e-3 && ++fails <= 5) std::printf("  [FAIL] %s pick %u col %u: got %.5f want %.5f\n", dt == ie::DType::kQ8_0 ? "Q8_0" : "Q5_0", p, n, got, ref);
+                const double got2 = double(float(y2[size_t(cell) * N + n]));
+                const double err2 = std::fabs(got2 - ref) / std::max(1.0, std::fabs(ref));
+                worst2 = std::max(worst2, err2);
+                if (err2 > 2e-3 && ++fails <= 10) std::printf("  [FAIL] %s soa pick %u col %u: got %.5f want %.5f\n", dt == ie::DType::kQ8_0 ? "Q8_0" : "Q5_0", p, n, got2, ref);
             }
         }
-        std::printf("%s: worst relative error %.2e over %u picks x %u columns\n", dt == ie::DType::kQ8_0 ? "Q8_0" : "Q5_0", worst, P, N);
-        for (void* ptr : {static_cast<void*>(d_bank), static_cast<void*>(d_h), static_cast<void*>(d_q8), static_cast<void*>(d_jobs), static_cast<void*>(d_y)}) sycl::free(ptr, q);
+        std::printf("%s: worst relative error %.2e (soa %.2e) over %u picks x %u columns\n", dt == ie::DType::kQ8_0 ? "Q8_0" : "Q5_0", worst, worst2, P, N);
+        for (void* ptr : {static_cast<void*>(d_bank), static_cast<void*>(d_h), static_cast<void*>(d_q8), static_cast<void*>(d_jobs), static_cast<void*>(d_y),
+                          static_cast<void*>(d_bank2), static_cast<void*>(d_y2), static_cast<void*>(d_kn)}) sycl::free(ptr, q);
     }
     std::printf("raon1_down_q8_test: %s\n", fails ? "FAILED" : "OK");
     return fails ? 1 : 0;

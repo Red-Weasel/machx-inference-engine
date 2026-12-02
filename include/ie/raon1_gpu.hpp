@@ -34,6 +34,15 @@ class GgufReader;
 bool raon1_down_q8_grouped(sycl::queue& q, DType dt, const void* x_q8, const uint8_t* bank, uint64_t slot_bytes,
                            const int32_t* jobs, sycl::half* y, uint32_t y_stride, uint32_t K, uint32_t N, uint32_t P);
 
+// The same projection over the experts' down weights with separate quants and scales (IE_RAON_DOWN_SOA): reorder each
+// [K, N] slot in place once (Q8_0: qs [N][K], then d [N][K/32]; Q5_0: qs [N][K/32][16], qh [N][K/32] u32, d [N][K/32]),
+// then the same jobs / rows / cells as raon1_down_q8_grouped with aligned 4-byte loads and int8 dots. N % 4 == 0, K % 32 == 0.
+bool raon1_down_soa_reorder(sycl::queue& q, DType dt, uint8_t* bank, uint64_t slot_bytes, uint32_t K, uint32_t N, uint32_t E);
+bool raon1_down_soa_grouped(sycl::queue& q, DType dt, const void* x_q8, const uint8_t* bank, uint64_t slot_bytes,
+                            const int32_t* jobs, sycl::half* y, uint32_t y_stride, uint32_t K, uint32_t N, uint32_t P);
+// One reordered slot as f16 [K, N] row-major (the f16 down of prompt pieces).
+bool raon1_down_soa_to_kn(sycl::queue& q, DType dt, const uint8_t* slot, sycl::half* out, uint32_t K, uint32_t N);
+
 class Raon1Gpu {
 public:
     Raon1Gpu();

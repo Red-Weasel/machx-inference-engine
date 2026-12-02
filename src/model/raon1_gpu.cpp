@@ -10,6 +10,7 @@
 #include "ie/glm5next.hpp"   // glm5_router_logits / glm5_router_topk (sigmoid + bias selection, normalized unbiased weights)
 #include "ie/ops.hpp"
 #include "ie/quant_blocks.hpp"
+#include "ie/dp4a_native.hpp"
 #include "ie/qwen4_bank.hpp"
 
 #include <algorithm>
@@ -189,6 +190,130 @@ bool raon1_down_q8_grouped(sycl::queue& q, DType dt, const void* x_q8, const uin
     return true;
 }
 
+// ---- the routed experts' down projection with separate quants and scales (IE_RAON_DOWN_SOA) -----------------------------
+// Per expert slot, the same bytes reordered: Q8_0 = qs [N][K] int8, then d [N][K/32] f16; Q5_0 = qs [N][K/32][16] nibbles,
+// then qh [N][K/32] u32, then d [N][K/32] f16. Columns stay in order; every word load below is 4-byte aligned (N % 4 == 0,
+// K % 32 == 0, slots of N * K/32 * bb bytes).
+bool raon1_down_soa_reorder(sycl::queue& q, DType dt, uint8_t* bank, uint64_t slot_bytes, uint32_t K, uint32_t N, uint32_t E) {
+    if ((dt != DType::kQ8_0 && dt != DType::kQ5_0) || K % 32 || N % 4) return false;
+    const uint32_t nb = K / 32, bb = dt == DType::kQ8_0 ? 34u : 22u;
+    if (slot_bytes != uint64_t(N) * nb * bb) return false;
+    uint8_t* tmp = sycl::malloc_device<uint8_t>(slot_bytes, q);
+    if (!tmp) return false;
+    const bool q5 = dt == DType::kQ5_0;
+    for (uint32_t e = 0; e < E; ++e) {
+        uint8_t* slot = bank + uint64_t(e) * slot_bytes;
+        q.memcpy(tmp, slot, slot_bytes);
+        q.parallel_for(sycl::range<2>(N, nb), [=](sycl::id<2> id) {
+            const uint32_t n = uint32_t(id[0]), b = uint32_t(id[1]);
+            const uint8_t* src = tmp + (uint64_t(n) * nb + b) * bb;
+            const uint16_t d = uint16_t(src[0] | (src[1] << 8));
+            if (!q5) {
+                for (uint32_t j = 0; j < 32; ++j) slot[uint64_t(n) * K + b * 32 + j] = src[2 + j];
+                reinterpret_cast<uint16_t*>(slot + uint64_t(N) * K)[uint64_t(n) * nb + b] = d;
+            } else {
+                for (uint32_t j = 0; j < 16; ++j) slot[(uint64_t(n) * nb + b) * 16 + j] = src[6 + j];
+                reinterpret_cast<uint32_t*>(slot + uint64_t(N) * nb * 16)[uint64_t(n) * nb + b] =
+                    uint32_t(src[2]) | uint32_t(src[3]) << 8 | uint32_t(src[4]) << 16 | uint32_t(src[5]) << 24;
+                reinterpret_cast<uint16_t*>(slot + uint64_t(N) * nb * 20)[uint64_t(n) * nb + b] = d;
+            }
+        });
+    }
+    q.wait();
+    sycl::free(tmp, q);
+    return true;
+}
+
+namespace {
+// 4 bits t -> bit 4 of bytes 0..3 (the Q5_0 fifth bits of 4 neighbouring quants)
+inline uint32_t spread4(uint32_t t) { return ((t & 1u) << 4) | ((t & 2u) << 11) | ((t & 4u) << 18) | ((t & 8u) << 25); }
+
+template <int NC, bool Q5>
+sycl::event down_soa_cols(sycl::queue& q, const block_q8_1x* X, const uint8_t* bank, uint64_t slot_bytes, const int32_t* jobs,
+                          sycl::half* y, uint32_t y_stride, uint32_t K, uint32_t N, uint32_t P) {
+    constexpr int SG = 16;
+    const uint32_t nb = K / 32, NG = N / NC, KW = Q5 ? nb * 4 : K / 4;   // words a column (Q5_0: of the nibbles)
+    return q.parallel_for(sycl::nd_range<1>(size_t(P) * NG * SG, SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const size_t gi = it.get_group(0);
+        const uint32_t p = uint32_t(gi / NG), n0 = uint32_t(gi % NG) * NC, l = uint32_t(it.get_local_id(0));
+        const int32_t slot = jobs[3 * p + 1], cell = jobs[3 * p + 2];
+        const uint8_t* base = bank + uint64_t(slot) * slot_bytes;
+        const uint32_t* qsw = reinterpret_cast<const uint32_t*>(base);
+        const uint16_t* dd = reinterpret_cast<const uint16_t*>(base + (Q5 ? uint64_t(N) * nb * 20 : uint64_t(N) * K));
+        const uint32_t* qh = reinterpret_cast<const uint32_t*>(base + uint64_t(N) * nb * 16);
+        const block_q8_1x* xr = X + size_t(p) * nb;
+        float acc[NC];
+        for (int c = 0; c < NC; ++c) acc[c] = 0;
+        for (uint32_t w = l; w < KW; w += SG) {
+            if constexpr (!Q5) {
+                const uint32_t b = w >> 3;
+                const block_q8_1x& xb = xr[b];
+                const uint32_t xw = reinterpret_cast<const uint32_t*>(xb.qs)[w & 7];
+                const float xd = xb.d;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const uint32_t col = n0 + uint32_t(c);
+                    const int32_t dot = dp4a_ss_native(qsw[size_t(col) * KW + w], xw, 0);
+                    acc[c] += fp16_to_fp32(dd[size_t(col) * nb + b]) * xd * float(dot);
+                }
+            } else {
+                const uint32_t b = w >> 2, m = w & 3;
+                const block_q8_1x& xb = xr[b];
+                const uint32_t xlo = reinterpret_cast<const uint32_t*>(xb.qs)[m], xhi = reinterpret_cast<const uint32_t*>(xb.qs)[4 + m];
+                const int32_t sx = dp4a_ss_native(0x01010101u, xlo, dp4a_ss_native(0x01010101u, xhi, 0));
+                const float xd = xb.d;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const uint32_t col = n0 + uint32_t(c);
+                    const uint32_t qw = qsw[size_t(col) * KW + w], h = qh[size_t(col) * nb + b];
+                    const uint32_t vlo = (qw & 0x0F0F0F0Fu) | spread4((h >> (4 * m)) & 0xFu);
+                    const uint32_t vhi = ((qw >> 4) & 0x0F0F0F0Fu) | spread4((h >> (16 + 4 * m)) & 0xFu);
+                    const int32_t dot = dp4a_ss_native(vlo, xlo, dp4a_ss_native(vhi, xhi, 0)) - 16 * sx;   // quants 0..31, minus 16
+                    acc[c] += fp16_to_fp32(dd[size_t(col) * nb + b]) * xd * float(dot);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float a = sycl::reduce_over_group(it.get_sub_group(), acc[c], sycl::plus<float>());
+            if (l == 0) y[size_t(cell) * y_stride + n0 + c] = sycl::half(a);
+        }
+    });
+}
+}  // namespace
+
+bool raon1_down_soa_grouped(sycl::queue& q, DType dt, const void* x_q8, const uint8_t* bank, uint64_t slot_bytes,
+                            const int32_t* jobs, sycl::half* y, uint32_t y_stride, uint32_t K, uint32_t N, uint32_t P) {
+    if ((dt != DType::kQ8_0 && dt != DType::kQ5_0) || K % 32 || N % 4) return false;
+    const auto* X = static_cast<const block_q8_1x*>(x_q8);
+    sycl::event e = dt == DType::kQ8_0 ? down_soa_cols<4, false>(q, X, bank, slot_bytes, jobs, y, y_stride, K, N, P)
+                                       : down_soa_cols<4, true>(q, X, bank, slot_bytes, jobs, y, y_stride, K, N, P);
+    if (g_profiler) g_profiler->push("raon down soa", e, q);
+    return true;
+}
+
+bool raon1_down_soa_to_kn(sycl::queue& q, DType dt, const uint8_t* slot, sycl::half* out, uint32_t K, uint32_t N) {
+    if ((dt != DType::kQ8_0 && dt != DType::kQ5_0) || K % 32 || N % 4) return false;
+    const uint32_t nb = K / 32;
+    if (dt == DType::kQ8_0) {
+        const uint16_t* dd = reinterpret_cast<const uint16_t*>(slot + uint64_t(N) * K);
+        q.parallel_for(sycl::range<2>(K, N), [=](sycl::id<2> id) {
+            const uint32_t k = uint32_t(id[0]), n = uint32_t(id[1]);
+            out[size_t(k) * N + n] = sycl::half(fp16_to_fp32(dd[size_t(n) * nb + k / 32]) * float(int8_t(slot[size_t(n) * K + k])));
+        });
+    } else {
+        const uint32_t* qh = reinterpret_cast<const uint32_t*>(slot + uint64_t(N) * nb * 16);
+        const uint16_t* dd = reinterpret_cast<const uint16_t*>(slot + uint64_t(N) * nb * 20);
+        q.parallel_for(sycl::range<2>(K, N), [=](sycl::id<2> id) {
+            const uint32_t k = uint32_t(id[0]), n = uint32_t(id[1]), b = k / 32, j = k % 32;
+            const uint8_t qb = slot[(size_t(n) * nb + b) * 16 + (j % 16)];
+            const uint32_t nib = j < 16 ? (qb & 0x0Fu) : (qb >> 4), hb = (qh[size_t(n) * nb + b] >> j) & 1u;
+            out[size_t(k) * N + n] = sycl::half(fp16_to_fp32(dd[size_t(n) * nb + b]) * float(int32_t(nib | (hb << 4)) - 16));
+        });
+    }
+    return true;
+}
+
 struct Raon1Gpu::Impl {
     DeviceAllocator* alloc = nullptr;
     const GgufReader* g = nullptr;
@@ -216,6 +341,7 @@ struct Raon1Gpu::Impl {
         RawW up, gt, down;             // dense
         float *gate_inp = nullptr, *probs_b = nullptr, *steer = nullptr;
         RawW gate_e, up_e, down_e, gate_s, up_s, down_s;
+        bool down_soa = false;   // down_e reordered to separate quants / scales (raon1_down_soa_*): only those kernels read it
     };
     std::vector<Layer> L;
     RawW output;
@@ -392,6 +518,11 @@ struct Raon1Gpu::Impl {
     void* dq8 = nullptr;   // the picks' SiTU rows as block_q8_1x (raon1_down_q8_grouped)
     const bool down_q8 = [] { const char* v = std::getenv("IE_RAON_DOWN_Q8"); return !(v && *v == '0'); }();
     const bool expert_gemv = [] { const char* v = std::getenv("IE_RAON_EXPERT_GEMV"); return !(v && *v == '0'); }();
+    // The down experts reordered in place at load (same bytes) for 4-byte loads (IE_RAON_DOWN_SOA=0: the GGUF blocks as they
+    // are). Decode 89.7 -> 97.8 tok/s; pieces of 2..31 tokens then take the down projection W8A8 like decode.
+    const bool down_soa_on = [] { const char* v = std::getenv("IE_RAON_DOWN_SOA"); return !(v && *v == '0'); }();
+    void* dq8T = nullptr;      // prompt pieces below kDownF16MinT: the picks' SiTU rows as block_q8_1x (soa down)
+    int32_t* jobs3 = nullptr;  // ... and their jobs {row, slot, cell}
     std::string make_c32_copies() {
         std::vector<RawW*> ws;
         for (auto& y : L)
@@ -569,6 +700,19 @@ struct Raon1Gpu::Impl {
             dq8 = dev<uint8_t>(size_t(c.top_k) * (c.expert_ffn / 32) * sizeof(block_q8_1x));
             if (!eq8 || !dq8) e = "raon1 gpu: out of device memory (expert q8 rows)";
         }
+        if (e.empty() && down_soa_on && expert_gemv && down_q8 && eq8) {
+            for (uint32_t l = 0; l < n_run && e.empty(); ++l) {
+                Layer& y = L[l];
+                BankQ dk;
+                if (!c.is_moe(l) || !(y.gate_e.dt == DType::kQ4_K && y.up_e.dt == DType::kQ4_K && y.gate_e.N % 64 == 0 &&
+                                      c.hidden % 256 == 0 && qwen4_bank_kind(y.down_e.dt, y.down_e.K, dk))) continue;
+                const uint64_t dslot = uint64_t(y.down_e.N) * y.down_e.col_bytes;
+                if (raon1_down_soa_reorder(Q(), y.down_e.dt, const_cast<uint8_t*>(y.down_e.d), dslot, y.down_e.K, y.down_e.N, c.n_expert))
+                    y.down_soa = true;
+            }
+            static bool said = false;
+            if (!said) { said = true; std::fprintf(stderr, "[raon1] expert down: separate quants / scales (IE_RAON_DOWN_SOA)\n"); }
+        }
         if (!e.empty()) { free_all(); return e; }
         reset();
         return {};
@@ -613,6 +757,7 @@ struct Raon1Gpu::Impl {
         const size_t P = size_t(T) * c.top_k, F = c.expert_ffn;
         amega = dev<sycl::half>(P * H); gg16 = dev<sycl::half>(P * F); uu16 = dev<sycl::half>(P * F); hh16 = dev<sycl::half>(P * F);
         ed32 = dev<float>((P + 16) * H);   // the f16-down path's output (16 spare rows: gemm_fp16's tile overrun)
+        dq8T = dev<uint8_t>(P * (F / 32) * sizeof(block_q8_1x)); jobs3 = dev<int32_t>(P * 3);
         dd16 = dev<sycl::half>(P * H); jobs = dev<int32_t>((P + c.n_expert) * 4); prow = dev<int32_t>(P); ptok = dev<int32_t>(P); pw = dev<float>(P);
         ctx_pad = (max_ctx + 15) / 16 * 16;
         const uint32_t KV = c.kv_rank + c.rope_dims;
@@ -673,7 +818,13 @@ struct Raon1Gpu::Impl {
         else matvec(W, X, ldx, Y, ldy, N, K, T);
     }
     // X16 rows -> raw GEMV per row -> f32 Y [T][N] (ldy). The slice at byte off (an expert).
-    std::string mm(const RawW& w, const sycl::half* X16, uint32_t ldx, float* Y, uint32_t ldy, uint32_t T, uint64_t off = 0) {
+    // q8_reuse (one row): the caller's previous mm read the same X16, so its int8 copy in q8buf is still valid -- used only if
+    // that call really quantized this X16 with this K (q8_from / q8_k); any call without q8_reuse forgets it.
+    const sycl::half* q8_from = nullptr;
+    uint32_t q8_k = 0;
+    std::string mm(const RawW& w, const sycl::half* X16, uint32_t ldx, float* Y, uint32_t ldy, uint32_t T, uint64_t off = 0,
+                   bool q8_reuse = false) {
+        if (!q8_reuse) q8_from = nullptr;
         // several rows: the XMX GEMMs (16 rows a call; they do nothing on a shape they do not take, so it is checked here)
         // or the bank's batched rows; else one GEMV a row
         if (T > 1 && w.w16 && off == 0 && ldx == w.K && ldy == w.N) {
@@ -682,7 +833,7 @@ struct Raon1Gpu::Impl {
             return {};
         }
         if (T == 1 && w.c_lo && off == 0) {   // one row: int8 activations + the c32 int-dot GEMV
-            quantize_q8_1(Q(), X16, q8buf, w.K);
+            if (!(q8_reuse && q8_from == X16 && q8_k == w.K)) { quantize_q8_1(Q(), X16, q8buf, w.K); q8_from = X16; q8_k = w.K; }
             if (w.dt == DType::kQ8_0)
                 gemv_q8_0_soa_q8_v2(Q(), q8buf, reinterpret_cast<const int8_t*>(w.c_lo), static_cast<const uint16_t*>(w.c_d), y16, w.K, w.N);
             else if (w.dt == DType::kQ6_K)
@@ -1071,7 +1222,7 @@ struct Raon1Gpu::Impl {
         float* out3[3] = {q, k, v};
         RawW* w3[3] = {&y.wq, &y.wk, &y.wv};
         for (int z = 0; z < 3 && e.empty(); ++z) {
-            e = mm(*w3[z], x16, H, tmp, di, T);
+            e = mm(*w3[z], x16, H, tmp, di, T, 0, z > 0);   // one int8 copy of x16 for q, k, v and the gate
             // causal conv (width 4, the tail of earlier calls in conv_state) + silu
             float *raw = tmp, *cw = y.conv[z], *st = y.conv_state + size_t(z) * K1 * di, *outp = out3[z];
             pf("raon L625", sycl::range<1>(di), [=](sycl::id<1> id) {
@@ -1118,7 +1269,7 @@ struct Raon1Gpu::Impl {
         }
         kda_l2norm(Q(), q, q, T * nh, hd, 1.0f / std::sqrt(float(hd)), 1e-6f);
         kda_l2norm(Q(), k, k, T * nh, hd, 1.0f, 1e-6f);
-        if (auto e2 = mm(y.wg, x16, H, g2, di, T); !e2.empty()) return e2;
+        if (auto e2 = mm(y.wg, x16, H, g2, di, T, 0, true); !e2.empty()) return e2;   // (nothing above rewrote x16 or q8buf)
         tick("rda gates, beta, l2, g2");
         kda_recurrence(Q(), q, k, v, g1, bt, y.S, o, 1, T, nh, hd, hd);
         tick("rda scan");
@@ -1146,14 +1297,15 @@ struct Raon1Gpu::Impl {
         std::string e = mm(y.q_a, x16, H, tmp, QR, T);
         if (!e.empty()) return e;
         rmsnorm(tmp, QR, y.q_a_norm, nullptr, 0, h16, QR, QR, T, c.latent_eps);
-        if (!(e = mm(y.q_b, h16, QR, q, nh * nk, T)).empty()) return e;               // q [T][nh][nk]
-        if (!(e = mm(y.kv_a, x16, H, tmp, KV, T)).empty()) return e;                  // [T][R + nr]
+        // kv_a and the gate read x16 too: before q_b, so they share q_a's int8 copy of x16 (q_b quantizes h16 over it)
+        if (!(e = mm(y.kv_a, x16, H, tmp, KV, T, 0, true)).empty()) return e;        // [T][R + nr]
         rmsnorm(tmp, KV, y.kv_a_norm, tmp, KV, nullptr, 0, R, T, c.latent_eps);      // the latent normed in place
         {
             float* src = tmp; sycl::half* cache = y.cache; const int32_t* DP = d_pos;   // the position from the card (graphs)
             pf("raon mla cache store", sycl::range<2>(T, KV), [=](sycl::id<2> id) { cache[(size_t(DP[0]) + id[0]) * KV + id[1]] = sycl::half(src[id[0] * KV + id[1]]); });
         }
-        if (!(e = mm(y.gate, x16, H, k, nh * dv, T)).empty()) return e;               // gate pre-sigmoid [T][nh*dv]
+        if (!(e = mm(y.gate, x16, H, k, nh * dv, T, 0, true)).empty()) return e;     // gate pre-sigmoid [T][nh*dv]
+        if (!(e = mm(y.q_b, h16, QR, q, nh * nk, T)).empty()) return e;               // q [T][nh][nk] (h16: q_a normed)
         tick("mla projections");
         if (T > 1) {   // per head: ql_h [T][R] = q_nope_h [T][nn] @ k_b_h^T [nn][R]
             const uint32_t S = maxT;
@@ -1428,7 +1580,8 @@ struct Raon1Gpu::Impl {
                 const uint32_t m = uint32_t(by[ex].size());
                 if (m) {
                     sycl::half* dn = edn16 + size_t(ex) * F * H;
-                    if (!dequant_q8q5_to_kn(Q(), y.down_e.dt, y.down_e.d + ex * dslot, dn, F, H)) return "raon1 gpu: f16 down decode";
+                    if (!(y.down_soa ? raon1_down_soa_to_kn(Q(), y.down_e.dt, y.down_e.d + ex * dslot, dn, F, H)
+                                     : dequant_q8q5_to_kn(Q(), y.down_e.dt, y.down_e.d + ex * dslot, dn, F, H))) return "raon1 gpu: f16 down decode";
                     // rows r0 .. r0 + m; the tile overrun (< 8 rows) lands in the next expert's rows, written after it
                     gemm_fp16(Q(), hh16 + size_t(r0) * F, dn, ed32 + size_t(r0) * H, m, H, F);
                 }
@@ -1443,6 +1596,15 @@ struct Raon1Gpu::Impl {
             });
             return {};
         }
+        if (y.down_soa) {   // one job a row: row r (expert-major) reads SiTU row r and writes dd16 row r
+            std::vector<int32_t> j3(size_t(P) * 3);
+            uint32_t r = 0;
+            for (uint32_t ex = 0; ex < c.n_expert; ++ex)
+                for (size_t i = 0; i < by[ex].size(); ++i, ++r) { j3[3 * r] = int32_t(r); j3[3 * r + 1] = int32_t(ex); j3[3 * r + 2] = int32_t(r); }
+            Q().memcpy(jobs3, j3.data(), j3.size() * 4);
+            quantize_q8_1(Q(), hh16, dq8T, P * F);
+            if (!raon1_down_soa_grouped(Q(), y.down_e.dt, dq8T, y.down_e.d, dslot, jobs3, dd16, H, F, H, P)) return "raon1 gpu: soa down";
+        } else
         qwen4_bank_gemv_grouped_tiles(Q(), dk, hh16, y.down_e.d, dslot, 0, 0, jobs, dd16, nullptr, F, H, J, 1);
         {
             float* B = branch; sycl::half* D = dd16; int32_t* ro = prow; float* pwv = pw;
@@ -1461,7 +1623,7 @@ struct Raon1Gpu::Impl {
                          uint64_t go = 0, uint64_t uo = 0, uint64_t dof = 0) {
         const uint32_t F = gw.N, H = c.hidden;
         std::string e = mm(gw, X16, H, q, F, T, go);
-        if (e.empty()) e = mm(uw, X16, H, k, F, T, uo);
+        if (e.empty()) e = mm(uw, X16, H, k, F, T, uo, true);
         if (!e.empty()) return e;
         float *G = q, *U = k; sycl::half* A16 = h16; const float be = c.situ_beta, lb = c.situ_linear_beta;
         pf("raon L923", sycl::range<1>(size_t(T) * F), [=](sycl::id<1> i) {
@@ -1572,7 +1734,8 @@ struct Raon1Gpu::Impl {
                         }
                         const uint64_t dslot = uint64_t(y.down_e.N) * y.down_e.col_bytes;
                         quantize_q8_1(Q(), hh16, dq8, K * F);   // the K picks' SiTU rows, F % 32 == 0: row p = blocks p*F/32 ..
-                        if (!down_q8 || !raon1_down_q8_grouped(Q(), y.down_e.dt, dq8, y.down_e.d, dslot, J3, dd16, H, F, H, K))
+                        if (y.down_soa) { if (!raon1_down_soa_grouped(Q(), y.down_e.dt, dq8, y.down_e.d, dslot, J3, dd16, H, F, H, K)) return "raon1 gpu: soa down"; }
+                        else if (!down_q8 || !raon1_down_q8_grouped(Q(), y.down_e.dt, dq8, y.down_e.d, dslot, J3, dd16, H, F, H, K))
                             qwen4_bank_gemv_grouped(Q(), dk1, hh16, y.down_e.d, dslot, 0, J3, dd16, H, F, H, K);
                     } else {
                     st("raon L993", [=] {
@@ -1591,6 +1754,7 @@ struct Raon1Gpu::Impl {
                         });
                     }
                     const uint64_t dslot = uint64_t(y.down_e.N) * y.down_e.col_bytes;
+                    if (y.down_soa) return "raon1 gpu: the reordered down experts need the one-row expert kernels";
                     qwen4_bank_gemv_grouped_tiles(Q(), dk1, hh16, y.down_e.d, dslot, 0, 0, Jd, dd16, nullptr, F, H, K, 1);
                     }
                     {
@@ -1635,6 +1799,7 @@ struct Raon1Gpu::Impl {
                         const uint64_t go = uint64_t(ex) * y.gate_e.N * y.gate_e.col_bytes;
                         const uint64_t uo = uint64_t(ex) * y.up_e.N * y.up_e.col_bytes;
                         const uint64_t dof = uint64_t(ex) * y.down_e.N * y.down_e.col_bytes;
+                        if (y.down_soa) return "raon1 gpu: the reordered down experts need the grouped expert path";
                         if (!(e = situ_ffn(y.gate_e, y.up_e, y.down_e, x16 + size_t(t) * H, 1, ye, go, uo, dof)).empty()) return e;
                         float *B = branch + size_t(t) * H, *Yv = ye; const float wv = hw[size_t(t) * c.top_k + kk];
                         pf("raon L1054", sycl::range<1>(H), [=](sycl::id<1> i) { B[i] += wv * Yv[i]; });
@@ -1662,7 +1827,7 @@ struct Raon1Gpu::Impl {
             });
             rmsnorm(x, H, out_norm, nullptr, 0, x16, H, H, 1, c.eps);
             if (output.c_lo) {   // the head on the c32 int-dot GEMV
-                quantize_q8_1(Q(), x16, q8buf, output.K);
+                quantize_q8_1(Q(), x16, q8buf, output.K); q8_from = nullptr;
                 gemv_q6k_c32_q8(Q(), q8buf, output.c_lo, static_cast<const uint8_t*>(output.c_hi), static_cast<const int8_t*>(output.c_sc),
                                 static_cast<const uint16_t*>(output.c_d), y16, output.K, output.N, 1);
             } else if (auto e = gemv_raw(Q(), x16, output, 0, y16); !e.empty()) return e;
