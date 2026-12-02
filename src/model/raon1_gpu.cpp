@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <thread>
 
 namespace ie {
@@ -260,6 +261,19 @@ struct Raon1Gpu::Impl {
     // thrown at submission; a wait per step costs ~75 host round trips a decode step)
     const bool check_each = [] { const char* v = std::getenv("IE_RAON_CHECK"); return v && *v == '1'; }();
     void check() { if (check_each) Q().wait_and_throw(); }
+    // One-token steps (IE_RAON_GRAPH=0 turns it off) replay a recorded SYCL command graph of the layers and the head, one
+    // graph per (attention kernel, effort alpha, head); the position is read from d_pos on the card, so the graph stays valid
+    // from step to step. Recorded again after the scratch grows (new buffers). Off with per-layer dumps, IE_RAON_PROF,
+    // IE_RAON_CHECK and the kernel profiler (they wait or time single launches).
+    const bool graph_on = [] { const char* v = std::getenv("IE_RAON_GRAPH"); return !(v && *v == '0'); }();   // 80.2 -> 82.4 tok/s
+    bool recording = false;        // the step is being recorded: flash decoding launches its whole grid
+    int32_t* d_pos = nullptr;      // [1] the step's first position
+    float* lg_all = nullptr;       // [vocab] the logits as f32 (one copy to the host)
+    uint32_t scratch_gen = 0, graph_gen = 0;
+    std::map<std::tuple<bool, float, bool>, sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>> graphs;
+    std::map<std::tuple<bool, float, bool>, uint32_t> graph_seen;   // a key is recorded on its second step (llama.cpp's warm-up:
+                                                                    // first-call setup runs outside the recording)
     std::chrono::steady_clock::time_point prof_t;
     void tick(const char* what) {
         if (!prof) return;
@@ -549,6 +563,8 @@ struct Raon1Gpu::Impl {
         const uint32_t H = c.hidden, hc = c.hc, di = c.d_inner(), nh = c.n_head, R = c.kv_rank, nk = c.key_mla, dv = c.value_mla;
         const size_t wide = std::max<size_t>({size_t(di), size_t(nh) * nk, size_t(nh) * dv, size_t(c.ffn), size_t(c.kv_rank) + c.rope_dims, size_t(H)});
         maxT = T;
+        ++scratch_gen;   // new buffers: recorded graphs point at the old ones
+        if (!d_pos) { d_pos = dev<int32_t>(1); lg_all = dev<float>(c.vocab); }
         inp = dev<float>(size_t(T) * hc * H); x = dev<float>(size_t(T) * H); branch = dev<float>(size_t(T) * H);
         post = dev<float>(size_t(T) * hc); comb = dev<float>(size_t(T) * hc * hc);
         x16 = dev<sycl::half>(size_t(T) * wide); h16 = dev<sycl::half>(size_t(T) * wide);
@@ -1010,8 +1026,8 @@ struct Raon1Gpu::Impl {
         if (!(e = mm(y.kv_a, x16, H, tmp, KV, T)).empty()) return e;                  // [T][R + nr]
         rmsnorm(tmp, KV, y.kv_a_norm, tmp, KV, nullptr, 0, R, T, c.latent_eps);      // the latent normed in place
         {
-            float* src = tmp; sycl::half* cache = y.cache;
-            pf("raon mla cache store", sycl::range<2>(T, KV), [=](sycl::id<2> id) { cache[(size_t(p0) + id[0]) * KV + id[1]] = sycl::half(src[id[0] * KV + id[1]]); });
+            float* src = tmp; sycl::half* cache = y.cache; const int32_t* DP = d_pos;   // the position from the card (graphs)
+            pf("raon mla cache store", sycl::range<2>(T, KV), [=](sycl::id<2> id) { cache[(size_t(DP[0]) + id[0]) * KV + id[1]] = sycl::half(src[id[0] * KV + id[1]]); });
         }
         if (!(e = mm(y.gate, x16, H, k, nh * dv, T)).empty()) return e;               // gate pre-sigmoid [T][nh*dv]
         tick("mla projections");
@@ -1088,13 +1104,18 @@ struct Raon1Gpu::Impl {
             float *Qf = q, *QL = ql, *FM = fd_m, *FL = fd_l, *FO = fd_o, *OL = ol; sycl::half* cache = y.cache;
             const float scale = 1.0f / std::sqrt(float(nk));
             constexpr int WG = 256, SUB = 32, KVc = 576, Rc = 512;
+            constexpr uint32_t FDC = kFdChunks;
             const uint32_t NH = nh;
+            const int32_t* DP = d_pos;   // the kernels size the chunks from the card's position (the same rule as above)
+            const uint32_t ngrp = recording ? FDC : nck;   // a recorded graph launches every chunk; the unused ones return
             sb("raon mla flash A", [&](sycl::handler& h) {
                 sycl::local_accessor<sycl::half, 1> ks(sycl::range<1>(SUB * KVc), h);
                 sycl::local_accessor<float, 1> ps(sycl::range<1>(64 * SUB), h);
                 sycl::local_accessor<float, 1> st(sycl::range<1>(3 * 64), h);   // running max, sum, rescale factor per head
-                h.parallel_for(sycl::nd_range<1>(size_t(nck) * WG, WG), [=](sycl::nd_item<1> it) {
+                h.parallel_for(sycl::nd_range<1>(size_t(ngrp) * WG, WG), [=](sycl::nd_item<1> it) {
                     const uint32_t ck = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
+                    const uint32_t n = uint32_t(DP[0]) + 1, chn = ((n + FDC - 1) / FDC + 31) / 32 * 32, nck = (n + chn - 1) / chn;
+                    if (ck >= nck) return;   // the whole group
                     const uint32_t j0 = ck * chn, j1 = sycl::min(n, j0 + chn);
                     if (l < NH) { st[l] = -INFINITY; st[64 + l] = 0.0f; }
                     float acc[kFdHeads][2];   // 80 floats a thread: kept small (a big private array failed to launch here before)
@@ -1152,6 +1173,7 @@ struct Raon1Gpu::Impl {
             });
             pf("raon mla flash B", sycl::nd_range<1>(size_t(NH) * WG, WG), [=](sycl::nd_item<1> it) {
                 const uint32_t hh = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
+                const uint32_t n = uint32_t(DP[0]) + 1, chn = ((n + FDC - 1) / FDC + 31) / 32 * 32, nck = (n + chn - 1) / chn;
                 float M = -INFINITY;
                 for (uint32_t ck = 0; ck < nck; ++ck) M = sycl::fmax(M, FM[size_t(ck) * 64 + hh]);
                 float L2 = 0, o0 = 0, o1 = 0;
@@ -1167,13 +1189,13 @@ struct Raon1Gpu::Impl {
         } else {   // one token: scores over positions 0 .. p0, softmax, mix of the latents
             static bool said_old = false;
             if (!said_old) { said_old = true; std::fprintf(stderr, "[raon1] one-token MLA attention: the per-head kernel\n"); }
-            float *Qf = q, *QL = ql, *S = sc, *OL = ol; sycl::half* cache = y.cache;
+            float *Qf = q, *QL = ql, *S = sc, *OL = ol; sycl::half* cache = y.cache; const int32_t* DP = d_pos;
             const uint32_t mc = max_ctx; const float scale = 1.0f / std::sqrt(float(nk));
             constexpr int WG = 256;
             pf("raon L775", sycl::nd_range<1>(size_t(T) * nh * WG, WG), [=](sycl::nd_item<1> it) {
                 const size_t th = it.get_group(0); const uint32_t l = uint32_t(it.get_local_id(0));
                 const size_t t = th / nh, hh = th % nh;
-                const uint32_t np = p0 + uint32_t(t) + 1;
+                const uint32_t np = uint32_t(DP[0]) + uint32_t(t) + 1;
                 const float* qlat = QL + th * R;
                 const float* qex = Qf + th * nk + nn;
                 float* s = S + th * mc;
@@ -1326,6 +1348,17 @@ struct Raon1Gpu::Impl {
         return mm(dw, h16, F, Y, H, T, dof);
     }
 
+    // Every MoE layer takes the one-token path that keeps the expert ids on the card (no host wait inside a step).
+    bool all_moe_on_card() const {
+        BankQ dk;
+        for (uint32_t l = 0; l < n_run; ++l) {
+            if (!c.is_moe(l)) continue;
+            const Layer& y = L[l];
+            if (!(y.gate_e.dt == DType::kQ4_K && y.up_e.dt == DType::kQ4_K && y.gate_e.N % 64 == 0 && c.hidden % 256 == 0 &&
+                  qwen4_bank_kind(y.down_e.dt, y.down_e.K, dk) && eq8)) return false;
+        }
+        return true;
+    }
     std::string forward(const int32_t* ids, uint32_t T, float alpha, std::vector<float>* logits, std::vector<float>* lout,
                         std::vector<int32_t>* experts) {
         if (T == 0) return "raon1 gpu: no tokens";
@@ -1354,6 +1387,15 @@ struct Raon1Gpu::Impl {
         std::vector<int32_t> hid(size_t(T) * c.top_k);
         std::vector<float> hw(size_t(T) * c.top_k);
         if (prof) { Q().wait(); prof_t = std::chrono::steady_clock::now(); }
+        Q().fill(d_pos, int32_t(pos), 1);
+        const bool head = logits && n_run == c.n_layer;
+        if (head) logits->assign(c.vocab, 0.0f);
+        // the layers, the last post-mix and the head (to lg_all): run now, or recorded once and replayed (IE_RAON_GRAPH)
+        // (IE_RAON_FUSED_DUMP=1, a check: the graph runs and the expert dump stays -1, its read-back would wait inside the step)
+        const bool graph = graph_on && T == 1 && (!experts || fused_dump) && (!lout || fuse_ok) && !prof && !check_each &&
+                           !g_profiler && all_moe_on_card();
+        if (graph) experts = nullptr;
+        auto body = [&]() -> std::string {
         for (uint32_t l = 0; l < n_run; ++l) {
             Layer& y = L[l];
             std::string e;
@@ -1485,8 +1527,49 @@ struct Raon1Gpu::Impl {
             if (lout && !fuse_ok) Q().memcpy(lout->data() + size_t(l) * T * hc * H, inp, size_t(T) * hc * H * 4);
         }
         if (fuse_ok) hc_fused(true, nullptr, nullptr, nullptr, nullptr, T);   // the last layer's FFN post-mix
-        if (lout && fuse_ok) Q().memcpy(lout->data() + size_t(n_run - 1) * T * hc * H, inp, size_t(T) * hc * H * 4).wait();
         tick("mhc + norms");
+        if (head) {
+            // the mean of the streams (last token), the final norm, the head
+            float *I = inp + size_t(T - 1) * hc * H, *X = x;
+            pf("raon L1086", sycl::range<1>(H), [=](sycl::id<1> i) {
+                float a = 0;
+                for (uint32_t s = 0; s < hc; ++s) a += I[s * H + i[0]];
+                X[i] = a * (1.0f / float(hc));
+            });
+            rmsnorm(x, H, out_norm, nullptr, 0, x16, H, H, 1, c.eps);
+            if (output.c_lo) {   // the head on the c32 int-dot GEMV
+                quantize_q8_1(Q(), x16, q8buf, output.K);
+                gemv_q6k_c32_q8(Q(), q8buf, output.c_lo, static_cast<const uint8_t*>(output.c_hi), static_cast<const int8_t*>(output.c_sc),
+                                static_cast<const uint16_t*>(output.c_d), y16, output.K, output.N, 1);
+            } else if (auto e = gemv_raw(Q(), x16, output, 0, y16); !e.empty()) return e;
+            to32(y16, lg_all, c.vocab);
+        }
+        return {};
+        };
+        if (!graph) { if (auto e = body(); !e.empty()) return e; }
+        else {
+            namespace sx = sycl::ext::oneapi::experimental;
+            if (graph_gen != scratch_gen) { Q().wait(); graphs.clear(); graph_seen.clear(); graph_gen = scratch_gen; }
+            const auto key = std::make_tuple(flash_dec && pos + 1 > kFdMinPos, alpha, head);
+            auto it = graphs.find(key);
+            if (it == graphs.end() && graph_seen[key]++ == 0) {   // first step with this key: launched one by one
+                if (auto e = body(); !e.empty()) return e;
+            } else if (it == graphs.end()) {
+                sx::command_graph<sx::graph_state::modifiable> gr(Q().get_context(), Q().get_device());
+                std::string e;
+                gr.begin_recording(Q());
+                recording = true;
+                try { e = body(); } catch (const sycl::exception& ex) { e = std::string("raon1 gpu: recording the step: ") + ex.what(); }
+                recording = false;
+                gr.end_recording(Q());
+                if (!e.empty()) return e;
+                it = graphs.emplace(key, gr.finalize()).first;
+                static bool said = false;
+                if (!said) { said = true; std::fprintf(stderr, "[raon1] one-token steps: SYCL command graph (IE_RAON_GRAPH=0: launched one by one)\n"); }
+            }
+            if (it != graphs.end()) Q().ext_oneapi_graph(it->second);
+        }
+        if (lout && fuse_ok) Q().memcpy(lout->data() + size_t(n_run - 1) * T * hc * H, inp, size_t(T) * hc * H * 4).wait();
         if (prof && T > 1) {
             double tot = 0;
             for (const auto& [k2, v2] : prof_ms) tot += v2;
@@ -1501,28 +1584,7 @@ struct Raon1Gpu::Impl {
             prof_ms.clear();
             prof_dec_n = 0;
         }
-        if (logits && n_run == c.n_layer) {
-            // the mean of the streams (last token), the final norm, the head
-            float *I = inp + size_t(T - 1) * hc * H, *X = x;
-            pf("raon L1086", sycl::range<1>(H), [=](sycl::id<1> i) {
-                float a = 0;
-                for (uint32_t s = 0; s < hc; ++s) a += I[s * H + i[0]];
-                X[i] = a * (1.0f / float(hc));
-            });
-            rmsnorm(x, H, out_norm, nullptr, 0, x16, H, H, 1, c.eps);
-            logits->assign(c.vocab, 0.0f);
-            if (output.c_lo) {   // the head on the c32 int-dot GEMV
-                quantize_q8_1(Q(), x16, q8buf, output.K);
-                gemv_q6k_c32_q8(Q(), q8buf, output.c_lo, static_cast<const uint8_t*>(output.c_hi), static_cast<const int8_t*>(output.c_sc),
-                                static_cast<const uint16_t*>(output.c_d), y16, output.K, output.N, 1);
-            } else if (auto e = gemv_raw(Q(), x16, output, 0, y16); !e.empty()) return e;
-            float* lg = tmp;   // [T][wide] f32 scratch: the vocab goes through it in hidden-sized chunks
-            for (uint32_t b0 = 0; b0 < c.vocab; b0 += H) {
-                const uint32_t n = std::min<uint32_t>(H, c.vocab - b0);
-                to32(y16 + b0, lg, n);
-                Q().memcpy(logits->data() + b0, lg, size_t(n) * 4).wait();
-            }
-        }
+        if (head) Q().memcpy(logits->data(), lg_all, size_t(c.vocab) * 4).wait();
         Q().wait();
         pos += T;
         return {};
