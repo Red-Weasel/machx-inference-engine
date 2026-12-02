@@ -94,6 +94,9 @@ bool dequant_q8q5_to_kn(sycl::queue& q, DType dt, const uint8_t* W, sycl::half* 
 bool raon1_down_q8_grouped(sycl::queue& q, DType dt, const void* x_q8, const uint8_t* bank, uint64_t slot_bytes,
                            const int32_t* jobs, sycl::half* y, uint32_t y_stride, uint32_t K, uint32_t N, uint32_t P) {
     if ((dt != DType::kQ8_0 && dt != DType::kQ5_0) || K % 32) return false;
+    // A sub-group per (pick, column) walks the column's blocks together: per block, lane l takes elements l and l + 16
+    // (Q8_0: two 2-byte loads of neighbouring quants; Q5_0: qs[l] and its two 5th bits), so the 16 lanes read the block's
+    // bytes side by side. Integer dot per lane per block, fp32 across blocks, one sub-group sum at the end.
     constexpr int SG = 16;
     const uint32_t nb = K / 32, bb = dt == DType::kQ8_0 ? 34u : 22u;
     const bool q5 = dt == DType::kQ5_0;
@@ -105,25 +108,20 @@ bool raon1_down_q8_grouped(sycl::queue& q, DType dt, const void* x_q8, const uin
         const uint8_t* col = bank + uint64_t(slot) * slot_bytes + (uint64_t(n) * nb) * bb;
         const block_q8_1x* xr = X + size_t(p) * nb;
         float acc = 0;
-        for (uint32_t b = l; b < nb; b += SG) {
+        for (uint32_t b = 0; b < nb; ++b) {
             const uint8_t* wb = col + uint64_t(b) * bb;
-            const float dw = fp16_to_fp32(uint16_t(wb[0] | (wb[1] << 8)));
             const block_q8_1x& xb = xr[b];
-            int32_t dot = 0;
+            int32_t w0, w1;   // the weights of elements l and l + 16
             if (!q5) {
-                const int8_t* qw = reinterpret_cast<const int8_t*>(wb + 2);
-                for (int i = 0; i < 32; ++i) dot += int32_t(qw[i]) * int32_t(xb.qs[i]);
-                acc += dw * xb.d * float(dot);
-            } else {   // (q5 - 16) * d: sum q5 * x, then minus 16 * s (s = d_x * sum of the block's int8s)
+                w0 = int32_t(int8_t(wb[2 + l])); w1 = int32_t(int8_t(wb[2 + 16 + l]));
+            } else {
                 const uint32_t qh = uint32_t(wb[2]) | uint32_t(wb[3]) << 8 | uint32_t(wb[4]) << 16 | uint32_t(wb[5]) << 24;
-                const uint8_t* qs = wb + 6;
-                for (int j = 0; j < 16; ++j) {
-                    const int32_t lo = int32_t((qs[j] & 0x0F) | (((qh >> j) << 4) & 0x10));
-                    const int32_t hi = int32_t((qs[j] >> 4) | ((qh >> (j + 12)) & 0x10));
-                    dot += lo * int32_t(xb.qs[j]) + hi * int32_t(xb.qs[j + 16]);
-                }
-                acc += dw * (xb.d * float(dot) - 16.0f * xb.s);
+                const uint8_t qv = wb[6 + l];
+                w0 = int32_t((qv & 0x0F) | (((qh >> l) << 4) & 0x10)) - 16;
+                w1 = int32_t((qv >> 4) | ((qh >> (l + 12)) & 0x10)) - 16;
             }
+            const int32_t dot = w0 * int32_t(xb.qs[l]) + w1 * int32_t(xb.qs[l + 16]);
+            acc += fp16_to_fp32(uint16_t(wb[0] | (wb[1] << 8))) * xb.d * float(dot);
         }
         acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
         if (l == 0) y[size_t(cell) * y_stride + n] = sycl::half(acc);
@@ -146,7 +144,7 @@ struct Raon1Gpu::Impl {
         float *hc_base[2] = {}, *hc_scale[2] = {}, *hc_fn[2] = {};   // [0] attention, [1] FFN; fn f32 [hm][hc*H]
         // RDA
         RawW wq, wk, wv, wg, wo;
-        float *conv[3] = {}, *f_a = nullptr, *f_b = nullptr, *beta = nullptr, *rda = nullptr, *A = nullptr, *dtb = nullptr, *onorm = nullptr;
+        float *conv[3] = {}, *f_a = nullptr, *f_b = nullptr, *beta = nullptr, *rda = nullptr, *brda = nullptr, *A = nullptr, *dtb = nullptr, *onorm = nullptr;
         float *conv_state = nullptr;   // [3][conv_k - 1][d_inner]
         float *S = nullptr;            // [n_head][128][128]
         // MLA
@@ -189,7 +187,8 @@ struct Raon1Gpu::Impl {
     // own pass over the whole latent cache (40 passes; 6.9 tok/s at 32K tokens). Kernel A: a work-group per chunk of
     // positions (<= kFdChunks chunks, whole 32-position sub-chunks) loads each sub-chunk into SLM once and runs all heads
     // (scores, online softmax, the weighted latents); kernel B merges the chunks per head.
-    static constexpr uint32_t kFdChunks = 512, kFdHeads = 40;   // Raon-1 mini's 40 heads; other counts use the old kernel
+    static constexpr uint32_t kFdChunks = 512, kFdHeads = 40;
+    static constexpr uint32_t kFdMinPos = 256;   // up to this many positions the per-head kernel is cheaper (measured ~3 % at 12)   // Raon-1 mini's 40 heads; other counts use the old kernel
     float *fd_m = nullptr, *fd_l = nullptr, *fd_o = nullptr;   // [chunk][64]; [chunk][64][512]
     const bool flash_dec = [] { const char* v = std::getenv("IE_RAON_FLASH_DEC"); return !(v && *v == '0'); }();
     sycl::half* abs_a = nullptr;   // [nh][maxT][<= R] per-head GEMM inputs (rows padded: gemm_fp16's tile overrun stays in a head's slab)
@@ -407,6 +406,12 @@ struct Raon1Gpu::Impl {
                 W(b + "ssm_g.weight", y.wg); W(b + "attn_output.weight", y.wo);
                 F(b + "ssm_conv1d_q.weight", y.conv[0]); F(b + "ssm_conv1d_k.weight", y.conv[1]); F(b + "ssm_conv1d_v.weight", y.conv[2]);
                 F(b + "ssm_f_a.weight", y.f_a); F(b + "ssm_f_b.weight", y.f_b); F(b + "ssm_beta.weight", y.beta); F(b + "ssm_rda.weight", y.rda);
+                if (e.empty()) {   // beta's and the write gate's rows stacked: one 2 * n_head matvec
+                    const size_t rows = size_t(c.n_head) * c.hidden;
+                    y.brda = dev<float>(2 * rows);
+                    if (!y.brda) e = "raon1 gpu: out of device memory (beta / rda)";
+                    else { Q().memcpy(y.brda, y.beta, rows * 4); Q().memcpy(y.brda + rows, y.rda, rows * 4).wait(); }
+                }
                 F(b + "ssm_a", y.A); F(b + "ssm_dt.bias", y.dtb); F(b + "ssm_norm.weight", y.onorm);
                 if (e.empty()) {
                     y.conv_state = dev<float>(size_t(3) * K1 * di);
@@ -493,7 +498,7 @@ struct Raon1Gpu::Impl {
         q = dev<float>(size_t(T) * wide); k = dev<float>(size_t(T) * wide); v = dev<float>(size_t(T) * wide);
         g1 = dev<float>(size_t(T) * di); g2 = dev<float>(size_t(T) * di); o = dev<float>(size_t(T) * wide);
         tmp = dev<float>(size_t(T) * wide); tmp2 = dev<float>(size_t(T) * std::max<uint32_t>(c.f_rank, c.hc_mix()));
-        bt = dev<float>(size_t(T) * nh); dl = dev<float>(size_t(T) * nh);
+        bt = dev<float>(size_t(T) * nh); dl = dev<float>(size_t(T) * 2 * nh);
         ql = dev<float>(size_t(T) * nh * R); ol = dev<float>(size_t(T) * nh * R);
         if (!sc) sc = dev<float>(size_t(nh) * max_ctx);   // one-token attention only (prompt pieces use the GEMM path)
         if (!fd_o) {
@@ -663,7 +668,8 @@ struct Raon1Gpu::Impl {
         const bool pre = fn != nullptr;
         sb("raon hc A", [&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sp(sycl::range<1>(kMaxHc + kMaxHc * kMaxHc), h);
-            h.parallel_for(sycl::nd_range<1>(size_t(T) * NC * CH, CH), [=](sycl::nd_item<1> it) {
+            sycl::local_accessor<float, 1> red(sycl::range<1>((CH / 16) * (HM + 1)), h);   // per sub-group: HM dots + the sum of squares
+            h.parallel_for(sycl::nd_range<1>(size_t(T) * NC * CH, CH), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 const uint32_t gidx = uint32_t(it.get_group(0)), t = gidx / NC, ck = gidx % NC, l = uint32_t(it.get_local_id(0));
                 const uint32_t hh = ck * CH + l;
                 float* f = I + size_t(t) * hc * H;
@@ -682,23 +688,30 @@ struct Raon1Gpu::Impl {
                     for (uint32_t d = 0; d < hc; ++d) { v[d] = nv[d]; f[size_t(d) * H + hh] = nv[d]; }
                 }
                 if (!pre) return;
+                auto sg = it.get_sub_group();
+                const uint32_t sgi = uint32_t(sg.get_group_linear_id()), sl = uint32_t(sg.get_local_linear_id());
                 float ss = 0;
                 for (uint32_t s2 = 0; s2 < hc; ++s2) ss += v[s2] * v[s2];
-                ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
-                float* out = PT + (size_t(t) * NC + ck) * (HM + 1);
-                if (l == 0) out[HM] = ss;
+                ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+                if (sl == 0) red[sgi * (HM + 1) + HM] = ss;
                 for (uint32_t r = 0; r < HM; ++r) {
                     float a = 0;
                     for (uint32_t s2 = 0; s2 < hc; ++s2) a += fn[size_t(r) * hc * H + size_t(s2) * H + hh] * v[s2];
-                    a = sycl::reduce_over_group(it.get_group(), a, sycl::plus<float>());
-                    if (l == 0) out[r] = a;
+                    a = sycl::reduce_over_group(sg, a, sycl::plus<float>());
+                    if (sl == 0) red[sgi * (HM + 1) + r] = a;
+                }
+                sycl::group_barrier(it.get_group());
+                if (l <= HM) {   // the chunk's sums: one thread per value over the sub-groups
+                    float a = 0;
+                    for (uint32_t g2 = 0; g2 < CH / 16; ++g2) a += red[g2 * (HM + 1) + l];
+                    PT[(size_t(t) * NC + ck) * (HM + 1) + l] = a;
                 }
             });
         });
         if (!pre) return;
         constexpr int WG = 256;
         sb("raon hc B", [&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sp(sycl::range<1>(kMaxHc + HM + 1), h);   // pre, then the summed selectors
+            sycl::local_accessor<float, 1> sp(sycl::range<1>(kMaxHc + HM + 1 + kMaxHc * kMaxHc + 1), h);   // pre, summed selectors, E, rho
             h.parallel_for(sycl::nd_range<1>(size_t(T) * WG, WG), [=](sycl::nd_item<1> it) {
                 const uint32_t t = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
                 const float* f = I + size_t(t) * hc * H;
@@ -708,27 +721,41 @@ struct Raon1Gpu::Impl {
                     sp[kMaxHc + l] = a;
                 }
                 sycl::group_barrier(it.get_group());
-                if (l == 0) {
+                {   // the hc x hc maths spread over threads: E entries, pre, post; then rho; then comb
                     const float* acc = &sp[kMaxHc];
+                    float* Eb = &sp[kMaxHc + HM + 1];
+                    float* rhob = &sp[kMaxHc + HM + 1 + kMaxHc * kMaxHc];
                     const float rr = 1.0f / sycl::sqrt(acc[HM] / float(hc * H) + eps);
-                    for (uint32_t i = 0; i < hc; ++i) sp[i] = sigm(acc[i] * rr * scale[0] + base[i]);
-                    for (uint32_t i = 0; i < hc; ++i) P[size_t(t) * hc + i] = mag * sigm(acc[hc + i] * rr * scale[1] + base[hc + i]);
                     auto hel = [=](uint32_t i, uint32_t j) { return (i <= j ? 1.0f : i == j + 1 ? -float(j + 1) : 0.0f) / sycl::sqrt(float((j + 1) * (j + 2))); };
-                    float mx = -INFINITY;
-                    for (int pass = 0; pass < 2; ++pass) {
-                        const float rho = sycl::fmax(mx, 0.0f) + 1.0f, gam = sigm(scale[3]);
-                        for (uint32_t i = 0; i < hc; ++i)
-                            for (uint32_t i2 = 0; i2 < hc; ++i2) {
-                                float a = 0;
-                                for (uint32_t bb = 0; bb < nm; ++bb) {
-                                    float e1 = 0;
-                                    for (uint32_t j = 0; j < nm; ++j) e1 += hel(i, j) * (acc[2 * hc + j + nm * bb] * rr * scale[2] + base[2 * hc + j + nm * bb]);
-                                    a += hel(i2, bb) * e1;
-                                }
-                                const float id2 = (i == i2) ? 1.0f : 0.0f, chart = id2 * 0.5f + 0.5f / float(hc);
-                                if (pass == 0) mx = sycl::fmax(mx, -a / chart);
-                                else CB[size_t(t) * hc * hc + i2 + hc * i] = (a / rho + chart - id2) * gam + id2;
-                            }
+                    if (l < hc * hc) {   // E[i2 + hc * i] = sum_bb Hm(i2, bb) sum_j Hm(i, j) Z(j, bb)
+                        const uint32_t i = l / hc, i2 = l % hc;
+                        float a = 0;
+                        for (uint32_t bb = 0; bb < nm; ++bb) {
+                            float e1 = 0;
+                            for (uint32_t j = 0; j < nm; ++j) e1 += hel(i, j) * (acc[2 * hc + j + nm * bb] * rr * scale[2] + base[2 * hc + j + nm * bb]);
+                            a += hel(i2, bb) * e1;
+                        }
+                        Eb[i2 + hc * i] = a;
+                    } else if (l < hc * hc + hc) {
+                        const uint32_t i = l - hc * hc;
+                        sp[i] = sigm(acc[i] * rr * scale[0] + base[i]);
+                    } else if (l < hc * hc + 2 * hc) {
+                        const uint32_t i = l - hc * hc - hc;
+                        P[size_t(t) * hc + i] = mag * sigm(acc[hc + i] * rr * scale[1] + base[hc + i]);
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (l == 0) {
+                        float mx = -INFINITY;
+                        for (uint32_t k = 0; k < hc * hc; ++k) {
+                            const float id2 = (k % (hc + 1) == 0) ? 1.0f : 0.0f;
+                            mx = sycl::fmax(mx, -Eb[k] / (id2 * 0.5f + 0.5f / float(hc)));
+                        }
+                        rhob[0] = sycl::fmax(mx, 0.0f) + 1.0f;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (l < hc * hc) {
+                        const float id2 = (l % (hc + 1) == 0) ? 1.0f : 0.0f, chart = id2 * 0.5f + 0.5f / float(hc);
+                        CB[size_t(t) * hc * hc + l] = (Eb[l] / rhob[0] + chart - id2) * sigm(scale[3]) + id2;
                     }
                 }
                 sycl::group_barrier(it.get_group());
@@ -807,14 +834,13 @@ struct Raon1Gpu::Impl {
             });
         }
         // erase gate sigmoid(max(b, -60)), write gate sigmoid(b + delta), v *= write / erase
-        matvec(y.beta, x, H, bt, nh, nh, H, T);
-        matvec(y.rda, x, H, dl, nh, nh, H, T);
+        matvec(y.brda, x, H, dl, 2 * nh, 2 * nh, H, T);   // dl [T][2 nh]: beta then the write gate
         {
             float *B = bt, *D = dl, *V = v;
             pf("raon L660", sycl::range<2>(T, nh), [=](sycl::id<2> id) {
                 const size_t t = id[0], hh = id[1];
-                const float b = B[t * nh + hh];
-                const float wr = sigm(b + D[t * nh + hh]), er = sigm(sycl::fmax(b, -60.0f));
+                const float b = D[t * 2 * nh + hh];   // the stacked matvec: beta, then the write gate
+                const float wr = sigm(b + D[t * 2 * nh + nh + hh]), er = sigm(sycl::fmax(b, -60.0f));
                 B[t * nh + hh] = er;
                 for (uint32_t i = 0; i < hd; ++i) V[(t * nh + hh) * hd + i] *= wr / er;
             });
@@ -922,7 +948,7 @@ struct Raon1Gpu::Impl {
                 gemm_fp16(Q(), att_p, att_v, ol + size_t(m0) * R, mc, R, np);
             }
             (void)cp;
-        } else if (flash_dec && R == 512 && nr == 64 && nh == kFdHeads) {   // one token, flash decoding (see the members)
+        } else if (flash_dec && R == 512 && nr == 64 && nh == kFdHeads && p0 + 1 > kFdMinPos) {   // one token, flash decoding (see the members)
             static bool said = false;
             if (!said) { said = true; std::fprintf(stderr, "[raon1] one-token MLA attention: flash decoding (IE_RAON_FLASH_DEC=0: the old kernel)\n"); }
             const uint32_t n = p0 + 1;
