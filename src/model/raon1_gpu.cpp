@@ -507,7 +507,7 @@ struct Raon1Gpu::Impl {
         }
         rl = dev<float>(size_t(T) * c.n_expert); tw = dev<float>(size_t(T) * c.top_k); ti = dev<int32_t>(size_t(T) * c.top_k);
         ye = dev<float>(size_t(H));
-        hc_part = dev<float>(size_t(T) * (H / kHcChunk) * (kFusedHm + 1));
+        hc_part = dev<float>(size_t(T) * (H / kHcChunk2) * (kFusedHm + 1));   // sized for the narrower chunks of IE_RAON_HCA2
         const size_t P = size_t(T) * c.top_k, F = c.expert_ffn;
         amega = dev<sycl::half>(P * H); gg16 = dev<sycl::half>(P * F); uu16 = dev<sycl::half>(P * F); hh16 = dev<sycl::half>(P * F);
         ed32 = dev<float>((P + 16) * H);   // the f16-down path's output (16 spare rows: gemm_fp16's tile overrun)
@@ -659,14 +659,69 @@ struct Raon1Gpu::Impl {
     //     and the HM partial selector dots -> hc_part[t][chunk][HM + 1];
     //  B: a work-group per token: the chunks' sums, the hc x hc maths (one thread), the stream mix and the RMSNorm.
     static constexpr uint32_t kHcChunk = 64;
-    float* hc_part = nullptr;   // [maxT][H / kHcChunk][kFusedHm + 1]
+    // One-token steps (IE_RAON_HCA2=0 turns it off): A with 32 columns and 4 row slices a work-group (128 threads; twice the
+    // groups, a quarter of the selector rows a thread), B adds the chunk partials with all its threads. Slice 0 writes the
+    // post-mixed streams; every slice recomputes them for its rows. Decode 68.0 -> 73.3 tok/s; prompt pieces keep A
+    // (A2 read prompts 3.8 % slower: T x 40 groups are already enough). Index arithmetic: proof/HcA2.lean in the run notes.
+    static constexpr uint32_t kHcChunk2 = 32, kHcSlices = 4;
+    const bool hca2_on = [] { const char* v = std::getenv("IE_RAON_HCA2"); return !(v && *v == '0'); }();
+    float* hc_part = nullptr;   // [maxT][H / kHcChunk2][kFusedHm + 1] (prompt pieces use H / kHcChunk chunks)
     void hc_fused(bool do_post, const float* fn, const float* scale, const float* base, const float* norm_w, uint32_t T) {
-        const uint32_t H = c.hidden, hc = c.hc, nm = hc - 1, NC = H / kHcChunk;
+        const bool hca2 = hca2_on && T == 1;
+        const uint32_t H = c.hidden, hc = c.hc, nm = hc - 1, NC = H / (hca2 ? kHcChunk2 : kHcChunk);
         const float eps = c.hc_eps, mag = c.hc_magnitude, neps = c.eps;
         float *I = inp, *B = branch, *P = post, *CB = comb, *X = x, *PT = hc_part; sycl::half* X16 = x16;
         constexpr uint32_t HM = kFusedHm, CH = kHcChunk;
         const bool pre = fn != nullptr;
-        sb("raon hc A", [&](sycl::handler& h) {
+        if (hca2) sb("raon hc A2", [&](sycl::handler& h) {
+            constexpr uint32_t C2 = kHcChunk2, NS = kHcSlices, WG2 = C2 * NS, NSG = WG2 / 16;
+            sycl::local_accessor<float, 1> sp(sycl::range<1>(kMaxHc + kMaxHc * kMaxHc), h);
+            sycl::local_accessor<float, 1> red(sycl::range<1>(NSG * (HM + 1)), h);   // per sub-group: its rows' dots (+ squares)
+            h.parallel_for(sycl::nd_range<1>(size_t(T) * NC * WG2, WG2), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const uint32_t gidx = uint32_t(it.get_group(0)), t = gidx / NC, ck = gidx % NC, l = uint32_t(it.get_local_id(0));
+                const uint32_t col = l % C2, slice = l / C2, hh = ck * C2 + col;
+                float* f = I + size_t(t) * hc * H;
+                float v[kMaxHc];
+                for (uint32_t s2 = 0; s2 < hc; ++s2) v[s2] = f[size_t(s2) * H + hh];
+                if (do_post) {
+                    if (l < hc) sp[l] = P[size_t(t) * hc + l];
+                    if (l < hc * hc) sp[kMaxHc + l] = CB[size_t(t) * hc * hc + l];
+                    sycl::group_barrier(it.get_group());
+                    float nv[kMaxHc];
+                    for (uint32_t d = 0; d < hc; ++d) {
+                        float a = 0;
+                        for (uint32_t s2 = 0; s2 < hc; ++s2) a += v[s2] * sp[kMaxHc + d + hc * s2];
+                        nv[d] = a + B[size_t(t) * H + hh] * sp[d];
+                    }
+                    for (uint32_t d = 0; d < hc; ++d) v[d] = nv[d];
+                    sycl::group_barrier(it.get_group());   // every slice has read the old streams before slice 0 writes
+                    if (slice == 0) for (uint32_t d = 0; d < hc; ++d) f[size_t(d) * H + hh] = nv[d];
+                }
+                if (!pre) return;
+                auto sg = it.get_sub_group();
+                const uint32_t sgi = uint32_t(sg.get_group_linear_id()), sl = uint32_t(sg.get_local_linear_id());
+                const uint32_t half = sgi % (C2 / 16);   // which 16 columns of the chunk this sub-group holds
+                if (slice == 0) {
+                    float ss = 0;
+                    for (uint32_t s2 = 0; s2 < hc; ++s2) ss += v[s2] * v[s2];
+                    ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+                    if (sl == 0) red[half * (HM + 1) + HM] = ss;
+                }
+                for (uint32_t r = slice; r < HM; r += NS) {
+                    float a = 0;
+                    for (uint32_t s2 = 0; s2 < hc; ++s2) a += fn[size_t(r) * hc * H + size_t(s2) * H + hh] * v[s2];
+                    a = sycl::reduce_over_group(sg, a, sycl::plus<float>());
+                    if (sl == 0) red[half * (HM + 1) + r] = a;
+                }
+                sycl::group_barrier(it.get_group());
+                if (l <= HM) {   // the chunk's sums: one thread per value over the column halves
+                    float a = 0;
+                    for (uint32_t g2 = 0; g2 < C2 / 16; ++g2) a += red[g2 * (HM + 1) + l];
+                    PT[(size_t(t) * NC + ck) * (HM + 1) + l] = a;
+                }
+            });
+        });
+        else sb("raon hc A", [&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sp(sycl::range<1>(kMaxHc + kMaxHc * kMaxHc), h);
             sycl::local_accessor<float, 1> red(sycl::range<1>((CH / 16) * (HM + 1)), h);   // per sub-group: HM dots + the sum of squares
             h.parallel_for(sycl::nd_range<1>(size_t(T) * NC * CH, CH), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -712,13 +767,31 @@ struct Raon1Gpu::Impl {
         constexpr int WG = 256;
         sb("raon hc B", [&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sp(sycl::range<1>(kMaxHc + HM + 1 + kMaxHc * kMaxHc + 1), h);   // pre, summed selectors, E, rho
+            sycl::local_accessor<float, 1> part(sycl::range<1>(WG), h);   // the chunk sums' partials (IE_RAON_HCA2)
+            const bool wide = hca2;
             h.parallel_for(sycl::nd_range<1>(size_t(T) * WG, WG), [=](sycl::nd_item<1> it) {
                 const uint32_t t = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
                 const float* f = I + size_t(t) * hc * H;
-                if (l <= HM) {   // one thread per selector (and the sum of squares): add up the chunks
-                    float a = 0;
-                    for (uint32_t ck = 0; ck < NC; ++ck) a += PT[(size_t(t) * NC + ck) * (HM + 1) + l];
-                    sp[kMaxHc + l] = a;
+                if (!wide) {
+                    if (l <= HM) {   // one thread per selector (and the sum of squares): add up the chunks
+                        float a = 0;
+                        for (uint32_t ck = 0; ck < NC; ++ck) a += PT[(size_t(t) * NC + ck) * (HM + 1) + l];
+                        sp[kMaxHc + l] = a;
+                    }
+                } else {   // IE_RAON_HCA2's 2x chunks: 14 threads per value take every 14th chunk, then one adds the 14
+                    constexpr uint32_t NP = WG / (HM + 1);
+                    if (l < NP * (HM + 1)) {
+                        const uint32_t vv = l % (HM + 1), pp = l / (HM + 1);
+                        float a = 0;
+                        for (uint32_t ck = pp; ck < NC; ck += NP) a += PT[(size_t(t) * NC + ck) * (HM + 1) + vv];
+                        part[pp * (HM + 1) + vv] = a;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (l <= HM) {
+                        float a = 0;
+                        for (uint32_t pp = 0; pp < NP; ++pp) a += part[pp * (HM + 1) + l];
+                        sp[kMaxHc + l] = a;
+                    }
                 }
                 sycl::group_barrier(it.get_group());
                 {   // the hc x hc maths spread over threads: E entries, pre, post; then rho; then comb
@@ -1215,6 +1288,10 @@ struct Raon1Gpu::Impl {
             alloc->h2d(inp, h.data(), h.size() * 4);
         }
         if (lout) lout->assign(size_t(n_run) * T * hc * H, 0.0f);
+        // IE_RAON_FUSED_DUMP=1 (a check): keep the fused mHC kernels and fill only the last layer's slot of l_out (after the
+        // final post-mix); the other slots stay 0
+        static const bool fused_dump = [] { const char* v = std::getenv("IE_RAON_FUSED_DUMP"); return v && *v == '1'; }();
+        const bool fuse_ok = hc_fusable() && (!lout || fused_dump);
         if (experts) experts->assign(size_t(n_run) * T * c.top_k, -1);
         std::vector<int32_t> hid(size_t(T) * c.top_k);
         std::vector<float> hw(size_t(T) * c.top_k);
@@ -1223,7 +1300,7 @@ struct Raon1Gpu::Impl {
             Layer& y = L[l];
             std::string e;
             const std::string at = " (layer " + std::to_string(l) + ")";
-            const bool fuse = hc_fusable() && !lout;   // a per-layer dump needs each layer's post-mix done at its end
+            const bool fuse = fuse_ok;   // a per-layer dump needs each layer's post-mix done at its end
             try {
                 if (fuse) hc_fused(l > 0, y.hc_fn[0], y.hc_scale[0], y.hc_base[0], y.attn_norm, T);   // the previous layer's FFN post-mix first
                 else { hc_pre(y.hc_fn[0], y.hc_scale[0], y.hc_base[0], T); rmsnorm(x, H, y.attn_norm, x, H, x16, H, H, T, c.eps); }
@@ -1347,9 +1424,10 @@ struct Raon1Gpu::Impl {
             if (!fuse) hc_post(T);
             check();
             } catch (const sycl::exception& ex) { return std::string("raon1 gpu: ffn / hc_post") + at + ": " + ex.what(); }
-            if (lout) Q().memcpy(lout->data() + size_t(l) * T * hc * H, inp, size_t(T) * hc * H * 4);
+            if (lout && !fuse_ok) Q().memcpy(lout->data() + size_t(l) * T * hc * H, inp, size_t(T) * hc * H * 4);
         }
-        if (hc_fusable() && !lout) hc_fused(true, nullptr, nullptr, nullptr, nullptr, T);   // the last layer's FFN post-mix
+        if (fuse_ok) hc_fused(true, nullptr, nullptr, nullptr, nullptr, T);   // the last layer's FFN post-mix
+        if (lout && fuse_ok) Q().memcpy(lout->data() + size_t(n_run - 1) * T * hc * H, inp, size_t(T) * hc * H * 4).wait();
         tick("mhc + norms");
         if (prof && T > 1) {
             double tot = 0;
