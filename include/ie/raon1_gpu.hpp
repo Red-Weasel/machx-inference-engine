@@ -43,6 +43,11 @@ bool raon1_down_soa_grouped(sycl::queue& q, DType dt, const void* x_q8, const ui
 // One reordered slot as f16 [K, N] row-major (the f16 down of prompt pieces).
 bool raon1_down_soa_to_kn(sycl::queue& q, DType dt, const uint8_t* slot, sycl::half* out, uint32_t K, uint32_t N);
 
+// The experts' down for prompt pieces over the reordered slots on f16 DPAS (A16): jobs [J][4] {first row, rows <= 16, slot,
+// first output row} over f16 rows x [*, K] (15 rows of slack after the last job); y [*, N] f16. N % 16, K % 32.
+bool raon1_down_soa_f16d_tiles(sycl::queue& q, DType dt, const sycl::half* x, const uint8_t* bank, uint64_t slot_bytes,
+                               const int32_t* jobs, sycl::half* y, uint32_t K, uint32_t N, uint32_t J);
+
 class Raon1Gpu {
 public:
     Raon1Gpu();

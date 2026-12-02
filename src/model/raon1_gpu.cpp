@@ -11,6 +11,8 @@
 #include "ie/ops.hpp"
 #include "ie/quant_blocks.hpp"
 #include "ie/dp4a_native.hpp"
+
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include "ie/qwen4_bank.hpp"
 
 #include <algorithm>
@@ -314,6 +316,99 @@ bool raon1_down_soa_to_kn(sycl::queue& q, DType dt, const uint8_t* slot, sycl::h
     return true;
 }
 
+// ---- the routed experts' down projection for prompt pieces on f16 DPAS, over the reordered (separate quants / scales) slots --
+// qwen4_bank_dpas.cpp's tiles_down_f16d_q8_0 with the B stage reading raon1_down_soa_reorder's layout: one sub-group per (job,
+// 16-column tile); per 32-block the 16 columns' quants as f16 (Q8_0: q; Q5_0: (nibble | fifth bit << 4) - 16; exact in f16) in
+// SLM (double-buffered by block parity, one barrier a block), A = the job's f16 rows straight from global, two 8x16x16 f16 dpas
+// per 8-row group into fp32, d_b applied per block in fp32, block-ascending per output. No activation quantization (A16).
+// x needs 15 rows of slack past the last job's rows (an 8-row A tile is loaded whole). N % 16 == 0, K % 32 == 0.
+bool raon1_down_soa_f16d_tiles(sycl::queue& q, DType dt, const sycl::half* x, const uint8_t* bank, uint64_t slot_bytes,
+                               const int32_t* jobs, sycl::half* y, uint32_t K, uint32_t N, uint32_t J) {
+    namespace mat = sycl::ext::oneapi::experimental::matrix;
+    namespace imat = sycl::ext::intel::experimental::matrix;
+    if ((dt != DType::kQ8_0 && dt != DType::kQ5_0) || K % 32 || N % 16 || J == 0) return false;
+    constexpr int SG = 16, TM = 8, TN = 16, TKF = 16;
+    const uint32_t nb = K / 32, n_tiles = N / TN;
+    const bool q5 = dt == DType::kQ5_0;
+    auto e = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half, 1> sBt(2 * 32 * TN, h);
+        h.parallel_for(sycl::nd_range<2>({uint64_t(J), uint64_t(n_tiles) * SG}, {1, SG}), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const uint32_t j = uint32_t(it.get_group(0)), nt = uint32_t(it.get_group(1)), lane = uint32_t(it.get_local_id(1));
+            const int32_t xbase = jobs[4 * j + 0], rows = jobs[4 * j + 1], slot = jobs[4 * j + 2], ybase = jobs[4 * j + 3];
+            const uint32_t n = nt * TN + lane, mg = (uint32_t(rows) + TM - 1) / TM;
+            const uint8_t* base = bank + uint64_t(slot) * slot_bytes;
+            const uint32_t* qw8 = reinterpret_cast<const uint32_t*>(base) + uint64_t(n) * (K / 4);                  // Q8_0 quants
+            const uint32_t* qw5 = reinterpret_cast<const uint32_t*>(base) + uint64_t(n) * nb * 4;                   // Q5_0 nibbles
+            const uint32_t* qh5 = reinterpret_cast<const uint32_t*>(base + uint64_t(N) * nb * 16) + uint64_t(n) * nb;
+            const uint16_t* dd = reinterpret_cast<const uint16_t*>(base + (q5 ? uint64_t(N) * nb * 20 : uint64_t(N) * K)) + uint64_t(n) * nb;
+            const sycl::half* Ag = x + uint64_t(xbase) * K;
+            float facc[2][TM];
+            for (int g = 0; g < 2; ++g)
+                for (int r = 0; r < TM; ++r) facc[g][r] = 0.f;
+            int rowmap[TM]; bool have_map = false;
+            for (int r = 0; r < TM; ++r) rowmap[r] = r;
+            sycl::half* sB0 = &sBt.get_multi_ptr<sycl::access::decorated::no>()[0];
+            for (uint32_t b = 0; b < nb; ++b) {
+                sycl::half* sBb = sB0 + (b & 1u) * 32 * TN;
+                if (!q5) {
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) {
+                        const uint32_t v = qw8[b * 8 + uint32_t(w)];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) sBb[uint32_t(4 * w + i) * TN + lane] = sycl::half(float(int8_t(uint8_t(v >> (8 * i)))));
+                    }
+                } else {
+                    const uint32_t hb = qh5[b];
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t v = qw5[b * 4 + uint32_t(w)];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const uint32_t e0 = uint32_t(4 * w + i), byte = (v >> (8 * i)) & 0xFFu;
+                            sBb[e0 * TN + lane] = sycl::half(float(int32_t((byte & 0x0Fu) | (((hb >> e0) & 1u) << 4)) - 16));
+                            sBb[(e0 + 16) * TN + lane] = sycl::half(float(int32_t((byte >> 4) | (((hb >> (e0 + 16)) & 1u) << 4)) - 16));
+                        }
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const float d_b = fp16_to_fp32(dd[b]);
+                auto bl = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sBb);
+                for (uint32_t g = 0; g < mg; ++g) {
+                    mat::joint_matrix<sycl::sub_group, float, mat::use::accumulator, TM, TN> C;
+                    mat::joint_matrix_fill(sg, C, 0.f);
+#pragma unroll
+                    for (int kt = 0; kt < 2; ++kt) {
+                        mat::joint_matrix<sycl::sub_group, sycl::half, mat::use::b, TKF, TN, mat::layout::row_major> B;
+                        mat::joint_matrix_load(sg, B, bl + kt * TKF * TN, TN);
+                        mat::joint_matrix<sycl::sub_group, sycl::half, mat::use::a, TM, TKF, mat::layout::row_major> A;
+                        mat::joint_matrix_load(sg, A,
+                            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                                const_cast<sycl::half*>(Ag + uint64_t(g) * TM * K + b * 32 + kt * TKF)), K);
+                        mat::joint_matrix_mad(sg, C, A, B, C);
+                    }
+                    int idx = 0;
+                    imat::joint_matrix_apply(sg, C, [&](float& v, size_t r2, size_t c2) {
+                        (void)c2;
+                        if (!have_map && g == 0) rowmap[idx] = int(r2);
+                        facc[g][idx] += d_b * v;
+                        ++idx;
+                    });
+                }
+                have_map = true;
+            }
+            if (n < N)
+                for (uint32_t g = 0; g < mg; ++g)
+                    for (int i = 0; i < TM; ++i) {
+                        const int r2 = rowmap[i] + int(g) * TM;
+                        if (r2 < rows) y[uint64_t(ybase + r2) * N + n] = sycl::half(facc[g][i]);
+                    }
+        });
+    });
+    if (g_profiler) g_profiler->push("raon down soa f16d", e, q);
+    return true;
+}
+
 struct Raon1Gpu::Impl {
     DeviceAllocator* alloc = nullptr;
     const GgufReader* g = nullptr;
@@ -526,6 +621,10 @@ struct Raon1Gpu::Impl {
     // IE_RAON_GATEUP_DPAS=0: the f16 XMX GEMM.
     const bool gateup_dpas = [] { const char* v = std::getenv("IE_RAON_GATEUP_DPAS"); return !(v && *v == '0'); }();
     void* aq8s = nullptr;   // the gathered rows (amega) as block_q8_1s (48 B blocks)
+    // Prompt pieces' expert down (reordered slots) with raon1_down_soa_f16d_tiles (f16 DPAS, A16) over the job table instead of
+    // the f16 decode + one gemm_fp16 per expert (>= 32 tokens) / the W8A8 rows kernel (< 32): prompt 1,222 -> 1,410 tok/s at
+    // 1,470 tokens, 476 -> 716 at 31.8K. IE_RAON_DOWN_DPAS=0: the old paths.
+    const bool down_dpas = [] { const char* v = std::getenv("IE_RAON_DOWN_DPAS"); return !(v && *v == '0'); }();
     void* dq8T = nullptr;      // prompt pieces below kDownF16MinT: the picks' SiTU rows as block_q8_1x (soa down)
     int32_t* jobs3 = nullptr;  // ... and their jobs {row, slot, cell}
     std::string make_c32_copies() {
@@ -761,7 +860,7 @@ struct Raon1Gpu::Impl {
         hc_part = dev<float>(size_t(T) * (H / kHcChunk2) * kHcVals);   // sized for one-token steps' narrower chunks and more values
         const size_t P = size_t(T) * c.top_k, F = c.expert_ffn;
         aq8s = dev<uint8_t>(P * (H / 32) * sizeof(block_q8_1s));
-        amega = dev<sycl::half>(P * H); gg16 = dev<sycl::half>(P * F); uu16 = dev<sycl::half>(P * F); hh16 = dev<sycl::half>(P * F);
+        amega = dev<sycl::half>(P * H); gg16 = dev<sycl::half>(P * F); uu16 = dev<sycl::half>(P * F); hh16 = dev<sycl::half>((P + 16) * F);   // + 16 rows: the DPAS down's 8-row A tiles
         ed32 = dev<float>((P + 16) * H);   // the f16-down path's output (16 spare rows: gemm_fp16's tile overrun)
         dq8T = dev<uint8_t>(P * (F / 32) * sizeof(block_q8_1x)); jobs3 = dev<int32_t>(P * 3);
         dd16 = dev<sycl::half>(P * H); jobs = dev<int32_t>((P + c.n_expert) * 4); prow = dev<int32_t>(P); ptok = dev<int32_t>(P); pw = dev<float>(P);
@@ -1580,6 +1679,17 @@ struct Raon1Gpu::Impl {
             });
         }
         const uint64_t dslot = uint64_t(y.down_e.N) * y.down_e.col_bytes;
+        if (down_dpas && y.down_soa && H % 16 == 0) {   // the jobs above: rows of hh16 (expert-major) -> the same rows of dd16
+            if (!raon1_down_soa_f16d_tiles(Q(), y.down_e.dt, hh16, y.down_e.d, dslot, jobs, dd16, F, H, J)) return "raon1 gpu: dpas down";
+            float* B = branch; sycl::half* D = dd16; int32_t* ro = prow; float* pwv = pw;
+            pf("raon L905", sycl::range<2>(T, H), [=](sycl::id<2> i) {
+                const size_t t = i[0], hh = i[1];
+                float a = 0;
+                for (uint32_t k = 0; k < K; ++k) a += pwv[t * K + k] * float(D[size_t(ro[t * K + k]) * H + hh]);
+                B[t * H + hh] += a;
+            });
+            return {};
+        }
         if (down_f16 && T >= kDownF16MinT && (y.down_e.dt == DType::kQ8_0 || y.down_e.dt == DType::kQ5_0)) {
             if (!edn16) {
                 edn16 = dev<sycl::half>(size_t(c.n_expert) * F * H);
