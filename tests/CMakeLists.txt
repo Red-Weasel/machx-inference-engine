@@ -756,6 +756,35 @@ add_executable(tokenizer_qwen35_golden_test unit/tokenizer_qwen35_golden_test.cp
 target_link_libraries(tokenizer_qwen35_golden_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME tokenizer_qwen35_golden_test COMMAND tokenizer_qwen35_golden_test)
 set_tests_properties(tokenizer_qwen35_golden_test PROPERTIES SKIP_RETURN_CODE 77)
+# The "raon" pre-tokenizer and its NFC step (Raon-1 mini) against llama.cpp's ids (tests/data/raon_pretok_*); host-only, like
+# tekken_tokenizer_test. The NFC cases always run; the encoding needs the Raon-1 mini GGUF (IE_RAON_GGUF), else exit 77.
+add_executable(tokenizer_raon_golden_test
+  unit/tokenizer_raon_golden_test.cpp
+  ${CMAKE_SOURCE_DIR}/src/tokenizer/tokenizer.cpp
+  ${CMAKE_SOURCE_DIR}/src/loaders/gguf_reader.cpp
+  ${CMAKE_SOURCE_DIR}/src/core/dtype.cpp)
+target_link_libraries(tokenizer_raon_golden_test PRIVATE ie_sycl_flags)
+target_include_directories(tokenizer_raon_golden_test PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_SOURCE_DIR}/third_party)
+target_compile_options(tokenizer_raon_golden_test PRIVATE -UNDEBUG)
+add_test(NAME tokenizer_raon_golden_test COMMAND tokenizer_raon_golden_test)
+set_tests_properties(tokenizer_raon_golden_test PROPERTIES SKIP_RETURN_CODE 77)
+# Raon-1 mini settings and tensor check: a tiny file written by the test (valid + 14 broken copies), and the real GGUF when
+# IE_RAON_GGUF is set (else exit 77). Host-only, like tekken_tokenizer_test.
+add_executable(raon1_config_test
+  unit/raon1_config_test.cpp
+  ${CMAKE_SOURCE_DIR}/src/model/raon1_config.cpp
+  ${CMAKE_SOURCE_DIR}/src/loaders/gguf_reader.cpp
+  ${CMAKE_SOURCE_DIR}/src/loaders/gguf_writer.cpp
+  ${CMAKE_SOURCE_DIR}/src/core/dtype.cpp)
+target_link_libraries(raon1_config_test PRIVATE ie_sycl_flags)
+target_include_directories(raon1_config_test PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_SOURCE_DIR}/third_party)
+target_compile_options(raon1_config_test PRIVATE -UNDEBUG)
+add_test(NAME raon1_config_test COMMAND raon1_config_test)
+set_tests_properties(raon1_config_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(glm5_config_test unit/glm5_config_test.cpp)
 target_link_libraries(glm5_config_test PRIVATE ie_core ie_sycl_flags)

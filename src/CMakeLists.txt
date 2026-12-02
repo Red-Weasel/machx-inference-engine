@@ -124,6 +124,7 @@ add_library(ie_core
   model/inkling2_vision.cpp
   model/inkling2_draft.cpp
   model/ling32.cpp
+  model/raon1_config.cpp
   model/qwen4_vision.cpp
   model/qwen4_image.cpp
   model/ds4_vision.cpp

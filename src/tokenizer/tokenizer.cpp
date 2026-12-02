@@ -330,6 +330,189 @@ inline bool is_joyai_cjk(uint32_t cp) {
     return (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x4E00 && cp <= 0x9FA5);
 }
 
+// ---- NFC ("raon": Raon-1 mini's HF tokenizer normalizes to NFC before it pre-tokenizes) ----------------------------
+// llama.cpp unicode_cpts_normalize_nfc (unicode.cpp, #30390) step for step: canonical decomposition (Hangul by the
+// algorithm), a stable sort of each run of non-starters by combining class, then primary composition. The tables are
+// llama.cpp's own (scripts/gen_unicode_nfc.py makes the same three sets; checked entry for entry when generated).
+struct NfcDecomp { uint32_t cp, first, second; };
+struct NfcComp   { uint64_t pair; uint32_t cp; };
+#include "unicode_nfc_data.inc"
+
+inline uint8_t nfc_ccc(uint32_t cp) {
+    const uint32_t* e = std::end(kNfcCcc);
+    const uint32_t* it = std::lower_bound(std::begin(kNfcCcc), e, cp << 8);
+    return (it != e && (*it >> 8) == cp) ? uint8_t(*it & 0xFF) : 0;
+}
+
+inline void nfc_decompose(uint32_t cp, std::vector<uint32_t>& out, std::vector<uint32_t>& pending) {
+    pending.push_back(cp);
+    while (!pending.empty()) {
+        cp = pending.back();
+        pending.pop_back();
+        if (cp >= 0xAC00 && cp < 0xAC00 + 11172) {   // Hangul syllable (UAX #15)
+            const uint32_t s = cp - 0xAC00;
+            out.push_back(0x1100 + s / 588);
+            out.push_back(0x1161 + (s % 588) / 28);
+            if (s % 28) out.push_back(0x11A7 + s % 28);
+            continue;
+        }
+        const NfcDecomp* e = std::end(kNfcDecomp);
+        const NfcDecomp* it = std::lower_bound(std::begin(kNfcDecomp), e, cp, [](const NfcDecomp& d, uint32_t c) { return d.cp < c; });
+        if (it == e || it->cp != cp) { out.push_back(cp); continue; }
+        if (it->second) pending.push_back(it->second);
+        pending.push_back(it->first);
+    }
+}
+
+inline uint32_t nfc_compose(uint32_t a, uint32_t b) {
+    if (a >= 0x1100 && a < 0x1100 + 19 && b >= 0x1161 && b < 0x1161 + 21) return 0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28;
+    if (a >= 0xAC00 && a < 0xAC00 + 11172 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11A7 + 28) return a + b - 0x11A7;
+    const uint64_t key = (uint64_t(a) << 32) | b;
+    const NfcComp* e = std::end(kNfcComp);
+    const NfcComp* it = std::lower_bound(std::begin(kNfcComp), e, key, [](const NfcComp& c, uint64_t k) { return c.pair < k; });
+    return (it != e && it->pair == key) ? it->cp : 0;
+}
+
+// llama.cpp unicode_cpts_from_utf8: a byte that does not start a valid sequence (a stray continuation byte, a truncated
+// or overlong sequence, past U+10FFFF) becomes U+FFFD and only that byte is consumed. Surrogates pass, as upstream.
+inline std::vector<uint32_t> utf8_to_cpts_fffd(std::string_view s) {
+    std::vector<uint32_t> out;
+    out.reserve(s.size());
+    auto cont = [&](size_t p) { return p < s.size() && (uint8_t(s[p]) & 0xC0) == 0x80; };
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t c = uint8_t(s[i]);
+        uint32_t cp = 0;
+        size_t n = 0;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0x40) == 0) {}
+        else if ((c & 0x20) == 0) { if (cont(i + 1)) { cp = ((c & 0x1Fu) << 6) | (uint8_t(s[i + 1]) & 0x3Fu); n = cp >= 0x80 ? 2 : 0; } }
+        else if ((c & 0x10) == 0) {
+            if (cont(i + 1) && cont(i + 2)) {
+                cp = ((c & 0x0Fu) << 12) | ((uint8_t(s[i + 1]) & 0x3Fu) << 6) | (uint8_t(s[i + 2]) & 0x3Fu);
+                n = cp >= 0x800 ? 3 : 0;
+            }
+        } else if ((c & 0x08) == 0) {
+            if (cont(i + 1) && cont(i + 2) && cont(i + 3)) {
+                cp = ((c & 0x07u) << 18) | ((uint8_t(s[i + 1]) & 0x3Fu) << 12) | ((uint8_t(s[i + 2]) & 0x3Fu) << 6) | (uint8_t(s[i + 3]) & 0x3Fu);
+                n = (cp >= 0x10000 && cp <= 0x10FFFF) ? 4 : 0;
+            }
+        }
+        if (n == 0) { out.push_back(0xFFFD); ++i; } else { out.push_back(cp); i += n; }
+    }
+    return out;
+}
+
+inline void utf8_append(std::string& o, uint32_t cp) {
+    if (cp < 0x80) { o += char(cp); }
+    else if (cp < 0x800) { o += char(0xC0 | (cp >> 6)); o += char(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { o += char(0xE0 | (cp >> 12)); o += char(0x80 | ((cp >> 6) & 0x3F)); o += char(0x80 | (cp & 0x3F)); }
+    else { o += char(0xF0 | (cp >> 18)); o += char(0x80 | ((cp >> 12) & 0x3F)); o += char(0x80 | ((cp >> 6) & 0x3F)); o += char(0x80 | (cp & 0x3F)); }
+}
+
+}  // namespace
+
+std::string unicode_nfc(std::string_view text) {
+    std::vector<uint32_t> dec, pending;
+    dec.reserve(text.size());
+    for (const uint32_t cp : utf8_to_cpts_fffd(text)) nfc_decompose(cp, dec, pending);
+    // Sort each run of non-starters by class; equal classes keep their order.
+    for (size_t i = 0; i < dec.size();) {
+        if (nfc_ccc(dec[i]) == 0) ++i;
+        const size_t b = i;
+        while (i < dec.size() && nfc_ccc(dec[i]) != 0) ++i;
+        std::stable_sort(dec.begin() + b, dec.begin() + i, [](uint32_t x, uint32_t y) { return nfc_ccc(x) < nfc_ccc(y); });
+    }
+    std::vector<uint32_t> res;
+    res.reserve(dec.size());
+    size_t starter = 0;
+    uint8_t prev = 0;
+    for (const uint32_t cp : dec) {
+        const uint8_t cur = nfc_ccc(cp);
+        const uint32_t comp = !res.empty() && (prev == 0 || prev < cur) ? nfc_compose(res[starter], cp) : 0;
+        if (comp) { res[starter] = comp; continue; }
+        if (cur == 0) starter = res.size();
+        res.push_back(cp);
+        prev = cur;
+    }
+    std::string out;
+    out.reserve(text.size());
+    for (const uint32_t cp : res) utf8_append(out, cp);
+    return out;
+}
+
+namespace {
+
+// "raon" (llama.cpp LLAMA_VOCAB_PRE_TYPE_RAON, unicode_regex_split_custom_raon; Raon-1 mini), over NFC text:
+//    ?[CJK]+| ?(?:(?:(?![CJK])\p{L})\p{M}*)+(?: (?:(?:(?![CJK])\p{L})\p{M}*)+)*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+//   | ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+          with [CJK] = [一-龥぀-ゟ゠-ヿ]
+// A letter run keeps its marks and continues over ONE space before another non-CJK letter ("hello world" is one
+// pretoken); a CJK run is split from other letters; a digit run is cut into threes from the right (1234 -> 1 + 234); a
+// mark that does not follow a letter is punctuation. Walked by codepoint like upstream's custom splitter.
+std::vector<std::string_view> pretokenize_raon(std::string_view text) {
+    std::vector<std::string_view> out;
+    const size_t n = text.size();
+    auto cp_at = [&](size_t p, size_t& next) -> uint32_t { size_t q = p; const uint32_t cp = utf8_decode(text, q); next = q; return cp; };
+    auto cls_at = [&](size_t p, size_t& next) -> UniCls { return uni_class(cp_at(p, next)); };
+    auto is_cjk = [&](size_t p, size_t& next) { if (p >= n) return false; return is_joyai_cjk(cp_at(p, next)); };
+    auto is_letter = [&](size_t p, size_t& next) {
+        if (p >= n) return false;
+        const uint32_t cp = cp_at(p, next);
+        return uni_class(cp) == kULet && !is_joyai_cjk(cp);
+    };
+    auto is_punct = [&](size_t p, size_t& next) {
+        if (p >= n) return false;
+        const UniCls k = cls_at(p, next);
+        return k != kUWs && k != kULet && k != kUNum;
+    };
+    auto is_crlf_slash = [&](size_t p) { return p < n && (text[p] == '\r' || text[p] == '\n' || text[p] == '/'); };
+    size_t i = 0;
+    while (i < n) {
+        size_t i1 = 0;
+        const UniCls k0 = cls_at(i, i1);
+        const size_t j0 = i + (text[i] == ' ');   // the CJK, letter and punctuation alternatives take one leading space
+        size_t q = 0;
+        if (is_cjk(j0, q)) {
+            size_t j = q;
+            while (is_cjk(j, q)) j = q;
+            out.emplace_back(text.substr(i, j - i)); i = j; continue;
+        }
+        if (is_letter(j0, q)) {
+            size_t j = q;
+            for (;;) {
+                while (j < n && cls_at(j, q) == kUMrk) j = q;
+                if (is_letter(j, q)) { j = q; continue; }
+                if (j < n && text[j] == ' ' && is_letter(j + 1, q)) { j = q; continue; }
+                break;
+            }
+            out.emplace_back(text.substr(i, j - i)); i = j; continue;
+        }
+        if (k0 == kUNum) {
+            std::vector<size_t> ends;   // the byte end of each digit
+            size_t j = i;
+            while (j < n && cls_at(j, q) == kUNum) { j = q; ends.push_back(j); }
+            const size_t cnt = ends.size();
+            size_t start = i, d = cnt % 3;
+            if (d) { out.emplace_back(text.substr(start, ends[d - 1] - start)); start = ends[d - 1]; }
+            for (; d < cnt; d += 3) { out.emplace_back(text.substr(start, ends[d + 2] - start)); start = ends[d + 2]; }
+            i = j; continue;
+        }
+        if (is_punct(j0, q)) {
+            size_t j = q;
+            while (is_punct(j, q)) j = q;
+            while (is_crlf_slash(j)) ++j;
+            out.emplace_back(text.substr(i, j - i)); i = j; continue;
+        }
+        // whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
+        size_t e = i, cnt = 0, last_nl = 0, last_start = i;
+        while (e < n && cls_at(e, q) == kUWs) { if (text[e] == '\r' || text[e] == '\n') last_nl = q; last_start = e; e = q; ++cnt; }
+        if (last_nl)               { out.emplace_back(text.substr(i, last_nl - i)); i = last_nl; continue; }
+        if (cnt > 1 && e < n)      { out.emplace_back(text.substr(i, last_start - i)); i = last_start; continue; }
+        if (cnt > 0)               { out.emplace_back(text.substr(i, e - i)); i = e; continue; }
+        out.emplace_back(text.substr(i, i1 - i)); i = i1;   // no alternative matched (upstream's "no matches": one codepoint)
+    }
+    return out;
+}
+
 }  // namespace
 
 void Tokenizer::build_byte_maps() {
@@ -448,6 +631,7 @@ std::string Tokenizer::load_from_gguf(const GgufReader& g) {
     laguna_        = (pre_ == "laguna");
     inkling_       = (pre_ == "inkling");   // the o200k-family split (pretokenize_inkling); ignore_merges off, as upstream
     qwen35_        = (pre_ == "qwen35");    // the qwen2 regex with \p{M} letters, real Unicode classes (pretokenize_qwen35_unicode)
+    raon_          = (pre_ == "raon");      // NFC, then pretokenize_raon; ignore_merges off, as upstream
     // tekken splits digits singly (\p{N}); llama-bpe and dbrx group runs of 1-3.
     // dbrx (Phi-4, cl100k/gpt2 BPE) pretokenizes IDENTICALLY to llama-bpe — the
     // only split delta vs the qwen2 default is digit-runs-≤3 (which digits_1to3_
@@ -493,7 +677,7 @@ std::string Tokenizer::load_from_gguf(const GgufReader& g) {
         const bool implemented = pre_.empty() || pre_ == "default" || pre_ == "qwen2" ||
                                  pre_ == "llama-bpe" || pre_ == "dbrx" || pre_ == "tekken" ||
                                  pre_ == "joyai-llm" || pre_ == "glm4" || pre_ == "hyv4" || pre_ == "laguna" ||
-                                 pre_ == "inkling" || pre_ == "qwen35";
+                                 pre_ == "inkling" || pre_ == "qwen35" || pre_ == "raon";
         if (!implemented) {
             pre_warning_ = "tokenizer.ggml.pre=\"" + pre_ +
                            "\" has no dedicated pre-tokenizer in this engine; falling back to "
@@ -1393,6 +1577,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool allow_special
         // Split into pretokens. joyai-llm and tekken each use a distinct split;
         // all other pre-types (default/qwen2/llama-bpe) use the shared simple path.
         std::vector<std::string_view> pretoks;
+        std::string nfc;
         if (laguna_) {
             for (size_t a = 0; a < chunk.size();) {
                 const bool nl = chunk[a] == '\n';
@@ -1402,6 +1587,9 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool allow_special
                 pretoks.insert(pretoks.end(), part.begin(), part.end());
                 a = b;
             }
+        } else if (raon_) {
+            nfc = unicode_nfc(chunk);   // pretoks point into it
+            pretoks = pretokenize_raon(nfc);
         } else
             pretoks = qwen35_ ? pretokenize_qwen35_unicode(chunk)
                     : inkling_ ? pretokenize_inkling(chunk)
