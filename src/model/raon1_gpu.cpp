@@ -6,14 +6,20 @@
 #include "ie/allocator.hpp"
 #include "ie/dequant_ref.hpp"
 #include "ie/gguf.hpp"
+#include "ie/kernel_profiler.hpp"
 #include "ie/glm5next.hpp"   // glm5_router_logits / glm5_router_topk (sigmoid + bias selection, normalized unbiased weights)
 #include "ie/ops.hpp"
 #include "ie/quant_blocks.hpp"
 #include "ie/qwen4_bank.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <thread>
 
 namespace ie {
 
@@ -28,6 +34,11 @@ struct RawW {
     DType dt = DType::kF32;
     uint32_t K = 0, N = 0;
     uint64_t col_bytes = 0;
+    sycl::half* w16 = nullptr;   // the same matrix as f16 [K, N] (dense matrices, for prompt pieces), or null
+    std::string name;
+    // c32 streams (repack_q6_K_to_c32 / repack_q4_K_to_c32) for the one-row int-dot GEMVs: Q6_K lo, hi, sc, d;
+    // Q4_K lo, sm (in sc's slot as uint16), dm (in d's slot as uint32). Null when absent.
+    uint8_t* c_lo = nullptr; void* c_hi = nullptr; void* c_sc = nullptr; void* c_d = nullptr;
 };
 
 // y[N] (f16) = A[K] (f16) @ W[K, N], the slice starting at byte `off`.
@@ -50,7 +61,76 @@ std::string gemv_raw(sycl::queue& q, const sycl::half* A, const RawW& w, uint64_
 
 float sigm(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 
+// A raw Q8_0 or Q5_0 matrix (column n = K/32 consecutive blocks) as f16 [K, N] row-major (gemm_fp16's B), one work-item per
+// element, n fastest; false for other types. The decode is dequant_ref.hpp's element by element (the Q5_0 formula is the one
+// proved equal for every input: development-runs/machx-raon-gpu-20261202/proof).
+bool dequant_q8q5_to_kn(sycl::queue& q, DType dt, const uint8_t* W, sycl::half* out, uint32_t K, uint32_t N) {
+    if (K % 32) return false;
+    const uint32_t nb = K / 32;
+    if (dt == DType::kQ8_0) {
+        q.parallel_for(sycl::range<2>(K, N), [=](sycl::id<2> id) {
+            const uint32_t k = uint32_t(id[0]), n = uint32_t(id[1]);
+            const block_q8_0* b = reinterpret_cast<const block_q8_0*>(W) + size_t(n) * nb + k / 32;
+            out[size_t(k) * N + n] = sycl::half(fp16_to_fp32(b->d) * float(b->qs[k % 32]));
+        });
+        return true;
+    }
+    if (dt == DType::kQ5_0) {
+        q.parallel_for(sycl::range<2>(K, N), [=](sycl::id<2> id) {
+            const uint32_t k = uint32_t(id[0]), n = uint32_t(id[1]), j = k % 32;
+            const block_q5_0* b = reinterpret_cast<const block_q5_0*>(W) + size_t(n) * nb + k / 32;
+            const uint32_t qh = uint32_t(b->qh[0]) | uint32_t(b->qh[1]) << 8 | uint32_t(b->qh[2]) << 16 | uint32_t(b->qh[3]) << 24;
+            const int32_t x = j < 16 ? int32_t((b->qs[j] & 0x0F) | (((qh >> j) << 4) & 0x10)) - 16
+                                     : int32_t((b->qs[j - 16] >> 4) | ((qh >> (j - 16 + 12)) & 0x10)) - 16;
+            out[size_t(k) * N + n] = sycl::half(float(x) * fp16_to_fp32(b->d));
+        });
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
+
+bool raon1_down_q8_grouped(sycl::queue& q, DType dt, const void* x_q8, const uint8_t* bank, uint64_t slot_bytes,
+                           const int32_t* jobs, sycl::half* y, uint32_t y_stride, uint32_t K, uint32_t N, uint32_t P) {
+    if ((dt != DType::kQ8_0 && dt != DType::kQ5_0) || K % 32) return false;
+    constexpr int SG = 16;
+    const uint32_t nb = K / 32, bb = dt == DType::kQ8_0 ? 34u : 22u;
+    const bool q5 = dt == DType::kQ5_0;
+    const auto* X = static_cast<const block_q8_1x*>(x_q8);
+    auto e = q.parallel_for(sycl::nd_range<1>(size_t(P) * N * SG, SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const size_t gi = it.get_group(0);
+        const uint32_t p = uint32_t(gi / N), n = uint32_t(gi % N), l = uint32_t(it.get_local_id(0));
+        const int32_t slot = jobs[3 * p + 1], cell = jobs[3 * p + 2];   // pick p reads activation row p (the bank kernels' rule)
+        const uint8_t* col = bank + uint64_t(slot) * slot_bytes + (uint64_t(n) * nb) * bb;
+        const block_q8_1x* xr = X + size_t(p) * nb;
+        float acc = 0;
+        for (uint32_t b = l; b < nb; b += SG) {
+            const uint8_t* wb = col + uint64_t(b) * bb;
+            const float dw = fp16_to_fp32(uint16_t(wb[0] | (wb[1] << 8)));
+            const block_q8_1x& xb = xr[b];
+            int32_t dot = 0;
+            if (!q5) {
+                const int8_t* qw = reinterpret_cast<const int8_t*>(wb + 2);
+                for (int i = 0; i < 32; ++i) dot += int32_t(qw[i]) * int32_t(xb.qs[i]);
+                acc += dw * xb.d * float(dot);
+            } else {   // (q5 - 16) * d: sum q5 * x, then minus 16 * s (s = d_x * sum of the block's int8s)
+                const uint32_t qh = uint32_t(wb[2]) | uint32_t(wb[3]) << 8 | uint32_t(wb[4]) << 16 | uint32_t(wb[5]) << 24;
+                const uint8_t* qs = wb + 6;
+                for (int j = 0; j < 16; ++j) {
+                    const int32_t lo = int32_t((qs[j] & 0x0F) | (((qh >> j) << 4) & 0x10));
+                    const int32_t hi = int32_t((qs[j] >> 4) | ((qh >> (j + 12)) & 0x10));
+                    dot += lo * int32_t(xb.qs[j]) + hi * int32_t(xb.qs[j + 16]);
+                }
+                acc += dw * (xb.d * float(dot) - 16.0f * xb.s);
+            }
+        }
+        acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
+        if (l == 0) y[size_t(cell) * y_stride + n] = sycl::half(acc);
+    });
+    if (g_profiler) g_profiler->push("raon down q8 grouped", e, q);
+    return true;
+}
 
 struct Raon1Gpu::Impl {
     DeviceAllocator* alloc = nullptr;
@@ -72,7 +152,8 @@ struct Raon1Gpu::Impl {
         // MLA
         RawW q_a, q_b, kv_a, gate;
         float *q_a_norm = nullptr, *kv_a_norm = nullptr, *k_b = nullptr, *v_b = nullptr;   // k_b [nh][R][nope], v_b [nh][dv][R]
-        float *cache = nullptr;        // [max_ctx][R + rope]
+        sycl::half *kbT = nullptr, *vbT = nullptr;   // f16 per head: k_b^T [nh][nope][R], v_b^T [nh][R][dv] (prompt pieces' GEMMs)
+        sycl::half* cache = nullptr;   // [max_ctx][R + rope], f16 (llama.cpp's f16 K cache; half the bytes of f32)
         // FFN
         RawW up, gt, down;             // dense
         float *gate_inp = nullptr, *probs_b = nullptr, *steer = nullptr;
@@ -88,7 +169,48 @@ struct Raon1Gpu::Impl {
     float *q = nullptr, *k = nullptr, *v = nullptr, *g1 = nullptr, *g2 = nullptr, *o = nullptr, *tmp = nullptr, *tmp2 = nullptr;
     float *bt = nullptr, *dl = nullptr, *ql = nullptr, *ol = nullptr, *sc = nullptr, *rl = nullptr, *tw = nullptr, *ye = nullptr;
     int32_t* ti = nullptr;
+    sycl::half *amega = nullptr, *gg16 = nullptr, *uu16 = nullptr, *hh16 = nullptr, *dd16 = nullptr;   // the grouped MoE
+    int32_t *jobs = nullptr, *prow = nullptr, *ptok = nullptr;
+    float* pw = nullptr;
+    // The down projection of prompt pieces (IE_RAON_DOWN_F16, default on, pieces of kDownF16MinT+ tokens): each used expert's
+    // down decoded once to f16 [F][H] (slot = expert id; 0.7 GB, allocated on first use), then one gemm_fp16 per expert.
+    // Measured (1,470 tokens): the bank kernel takes 1.20 s (it decodes per row); f16 decode + per-expert GEMMs ~0.4 s.
+    sycl::half* edn16 = nullptr;
+    float* ed32 = nullptr;
+    const bool down_f16 = [] { const char* v = std::getenv("IE_RAON_DOWN_F16"); return !(v && *v == '0'); }();
+    static constexpr uint32_t kDownF16MinT = 32;
+    // MLA as GEMMs for prompt pieces: K^T [576][ctx_pad], V [ctx_pad][512], Q [rows][576] (f16); scores / probabilities for
+    // att_rows rows at a time: as many as keep the f32 scores at ~256 MB (16 .. 4096, a multiple of 16)
+    uint32_t att_rows = 4096;
+    sycl::half *att_kt = nullptr, *att_v = nullptr, *att_q = nullptr, *att_p = nullptr;
+    float* att_s = nullptr;
+    uint32_t ctx_pad = 0;
+    // One-token MLA attention as flash decoding (IE_RAON_FLASH_DEC, default on): the old one-token kernel gave every head its
+    // own pass over the whole latent cache (40 passes; 6.9 tok/s at 32K tokens). Kernel A: a work-group per chunk of
+    // positions (<= kFdChunks chunks, whole 32-position sub-chunks) loads each sub-chunk into SLM once and runs all heads
+    // (scores, online softmax, the weighted latents); kernel B merges the chunks per head.
+    static constexpr uint32_t kFdChunks = 512, kFdHeads = 40;   // Raon-1 mini's 40 heads; other counts use the old kernel
+    float *fd_m = nullptr, *fd_l = nullptr, *fd_o = nullptr;   // [chunk][64]; [chunk][64][512]
+    const bool flash_dec = [] { const char* v = std::getenv("IE_RAON_FLASH_DEC"); return !(v && *v == '0'); }();
+    sycl::half* abs_a = nullptr;   // [nh][maxT][<= R] per-head GEMM inputs (rows padded: gemm_fp16's tile overrun stays in a head's slab)
+    float* abs_c = nullptr;        // [nh][maxT][<= R] outputs
     uint32_t maxT = 0;
+    // IE_RAON_PROF=1: wait after each step and add its wall time (the waits cost a little; for finding where time goes)
+    const bool prof = [] { const char* v = std::getenv("IE_RAON_PROF"); return v && *v == '1'; }();
+    std::map<std::string, double> prof_ms;
+    uint32_t prof_dec_n = 0;
+    // IE_RAON_CHECK=1: wait after each step so an asynchronous device error names its step (off: launch errors are still
+    // thrown at submission; a wait per step costs ~75 host round trips a decode step)
+    const bool check_each = [] { const char* v = std::getenv("IE_RAON_CHECK"); return v && *v == '1'; }();
+    void check() { if (check_each) Q().wait_and_throw(); }
+    std::chrono::steady_clock::time_point prof_t;
+    void tick(const char* what) {
+        if (!prof) return;
+        Q().wait();
+        const auto now = std::chrono::steady_clock::now();
+        prof_ms[what] += std::chrono::duration<double, std::milli>(now - prof_t).count();
+        prof_t = now;
+    }
 
     ~Impl() { free_all(); }
     void free_all() {
@@ -106,14 +228,27 @@ struct Raon1Gpu::Impl {
         return static_cast<T*>(p);
     }
     sycl::queue& Q() { return alloc->queue(); }
+    // Every Raon kernel goes through these so KernelProfiler (IE_QUEUE_PROFILING=1 + g_profiler) sees it by name.
+    template <class R, class K> sycl::event pf(const char* name, R r, K k) {
+        sycl::event e = Q().parallel_for(r, k);
+        if (g_profiler) g_profiler->push(name, e, Q());
+        return e;
+    }
+    template <class C> sycl::event sb(const char* name, C cgf) {
+        sycl::event e = Q().submit(cgf);
+        if (g_profiler) g_profiler->push(name, e, Q());
+        return e;
+    }
+    template <class K> sycl::event st(const char* name, K k) {
+        sycl::event e = Q().single_task(k);
+        if (g_profiler) g_profiler->push(name, e, Q());
+        return e;
+    }
 
-    // A tensor as f32 on the device (dequantized on the host).
-    std::string up_f32(const std::string& name, float*& out) {
-        const GgufTensorInfo* t = g->find_tensor(name);
-        if (!t) return "raon1 gpu: missing " + name;
+    static std::string host_f32(const GgufTensorInfo* t, std::vector<float>& h) {
         uint64_t n = 1;
         for (uint32_t i = 0; i < t->n_dims; ++i) n *= t->shape[i];
-        std::vector<float> h(n);
+        h.resize(n);
         switch (t->dtype) {
             case DType::kF32: std::memcpy(h.data(), t->data, n * 4); break;
             case DType::kBF16: for (uint64_t i = 0; i < n; ++i) { uint16_t b; std::memcpy(&b, t->data + 2 * i, 2); const uint32_t u = uint32_t(b) << 16; std::memcpy(&h[i], &u, 4); } break;
@@ -122,15 +257,24 @@ struct Raon1Gpu::Impl {
             case DType::kQ6_K: ref::dequant_q6_K_buffer(t->data, n, h.data()); break;
             case DType::kQ4_K: ref::dequant_q4_K_buffer(t->data, n, h.data()); break;
             case DType::kQ5_0: ref::dequant_q5_0_buffer(t->data, n, h.data()); break;
-            default: return "raon1 gpu: " + name + " is " + std::string(type_name(t->dtype)) + " (no f32 upload)";
+            default: return "raon1 gpu: " + std::string(t->name) + " is " + std::string(type_name(t->dtype)) + " (no host decoder)";
         }
+        return {};
+    }
+    // A tensor as f32 on the device (dequantized on the host).
+    std::string up_f32(const std::string& name, float*& out) {
+        const GgufTensorInfo* t = g->find_tensor(name);
+        if (!t) return "raon1 gpu: missing " + name;
+        std::vector<float> h;
+        if (auto e = host_f32(t, h); !e.empty()) return e;
+        const uint64_t n = h.size();
         out = dev<float>(n);
         if (!out) return "raon1 gpu: out of device memory at " + name;
         alloc->h2d(out, h.data(), n * 4);
         return {};
     }
     // A matrix kept in its GGUF bytes.
-    std::string up_raw(const std::string& name, RawW& w) {
+    std::string up_raw(const std::string& name, RawW& w, uint8_t* into = nullptr) {
         const GgufTensorInfo* t = g->find_tensor(name);
         if (!t) return "raon1 gpu: missing " + name;
         uint64_t cols = 1;
@@ -139,10 +283,101 @@ struct Raon1Gpu::Impl {
         w.K = uint32_t(t->shape[0]);
         w.N = uint32_t(t->shape[1]);
         w.col_bytes = t->nbytes / cols;
-        uint8_t* d = dev<uint8_t>(t->nbytes);
+        w.name = name;
+        uint8_t* d = into ? into : dev<uint8_t>(t->nbytes);
         if (!d) return "raon1 gpu: out of device memory at " + name;
         alloc->h2d(d, t->data, t->nbytes);
         w.d = d;
+        return {};
+    }
+
+    // IE_RAON_F16_DENSE (default on; 0 = off): the dense matrices (not the experts, not the head) also as f16 [K, N] on the
+    // card (~3.4 GB for Raon-1 mini) for prompt pieces: one gemm_fp16 instead of 16-row XMX calls that re-decode the weight.
+    const bool dense_f16 = [] { const char* v = std::getenv("IE_RAON_F16_DENSE"); return !(v && *v == '0'); }();
+    // IE_RAON_C32 (default on; 0 = off): the dense Q6_K / Q4_K matrices and the head also as c32 streams for one-row
+    // steps: quantize_q8_1 + gemv_q6k_c32_q8 / gemv_q4k_c32_q8 (W6A8 / W4A8, the dense models' default) instead of the
+    // A16 gemv_q6_K / gemv_q4_K, which a profile put at 3-4x their weight read at one row.
+    const bool use_c32 = [] { const char* v = std::getenv("IE_RAON_C32"); return !(v && *v == '0'); }();
+    void* q8buf = nullptr;   // one row of quantize_q8_1 output, for the widest K
+    // one-token experts (IE_RAON_EXPERT_GEMV, default on): the step's activation as block_q8_1x for gemv_q4_K_q8_grouped_dual
+    void* eq8 = nullptr;
+    void* dq8 = nullptr;   // the picks' SiTU rows as block_q8_1x (raon1_down_q8_grouped)
+    const bool down_q8 = [] { const char* v = std::getenv("IE_RAON_DOWN_Q8"); return !(v && *v == '0'); }();
+    const bool expert_gemv = [] { const char* v = std::getenv("IE_RAON_EXPERT_GEMV"); return !(v && *v == '0'); }();
+    std::string make_c32_copies() {
+        std::vector<RawW*> ws;
+        for (auto& y : L)
+            for (RawW* w : {&y.wq, &y.wk, &y.wv, &y.wg, &y.wo, &y.q_a, &y.q_b, &y.kv_a, &y.gate, &y.gt, &y.up, &y.down, &y.gate_s, &y.up_s, &y.down_s})
+                if (w->d && (((w->dt == DType::kQ6_K || w->dt == DType::kQ4_K) && w->K % 256 == 0) || (w->dt == DType::kQ8_0 && w->K % 64 == 0)))
+                    ws.push_back(w);
+        if (output.d && output.dt == DType::kQ6_K) ws.push_back(&output);
+        uint32_t kmax = 0;
+        for (RawW* w : ws) {
+            const GgufTensorInfo* t = g->find_tensor(w->name);
+            if (!t) return "raon1 gpu: missing " + w->name;
+            const uint64_t K = w->K, N = w->N;
+            kmax = std::max(kmax, w->K);
+            if (w->dt == DType::kQ8_0) {   // SoA: qs [N][K] int8, d [N][K/32] fp16 (gemv_q8_0_soa_q8_v2's layout)
+                const uint64_t bpc = K / 32;
+                const auto* blocks = reinterpret_cast<const block_q8_0*>(t->data);
+                std::vector<int8_t> qs(N * K); std::vector<uint16_t> dd(N * bpc);
+                for (uint64_t n = 0; n < N; ++n)
+                    for (uint64_t b = 0; b < bpc; ++b) {
+                        const block_q8_0& blk = blocks[n * bpc + b];
+                        dd[n * bpc + b] = blk.d;
+                        for (int i = 0; i < 32; ++i) qs[n * K + b * 32 + i] = blk.qs[i];
+                    }
+                w->c_lo = reinterpret_cast<uint8_t*>(dev<int8_t>(qs.size())); w->c_d = dev<uint16_t>(dd.size());
+                if (!w->c_lo || !w->c_d) return "raon1 gpu: out of device memory (Q8_0 SoA; IE_RAON_C32=0 runs without)";
+                alloc->h2d(w->c_lo, qs.data(), qs.size()); alloc->h2d(w->c_d, dd.data(), dd.size() * 2);
+            } else if (w->dt == DType::kQ6_K) {
+                std::vector<uint8_t> lo(N * K / 2), hi(N * K / 4); std::vector<int8_t> sc(N * K / 16); std::vector<uint16_t> d(N * K / 256);
+                repack_q6_K_to_c32(t->data, w->K, w->N, lo.data(), hi.data(), sc.data(), d.data());
+                w->c_lo = dev<uint8_t>(lo.size()); w->c_hi = dev<uint8_t>(hi.size()); w->c_sc = dev<int8_t>(sc.size()); w->c_d = dev<uint16_t>(d.size());
+                if (!w->c_lo || !w->c_hi || !w->c_sc || !w->c_d) return "raon1 gpu: out of device memory (c32; IE_RAON_C32=0 runs without)";
+                alloc->h2d(w->c_lo, lo.data(), lo.size()); alloc->h2d(w->c_hi, hi.data(), hi.size());
+                alloc->h2d(w->c_sc, sc.data(), sc.size()); alloc->h2d(w->c_d, d.data(), d.size() * 2);
+            } else {
+                std::vector<uint8_t> lo(N * K / 2); std::vector<uint16_t> sm(N * K / 32); std::vector<uint32_t> dm(N * K / 256);
+                repack_q4_K_to_c32(t->data, w->K, w->N, lo.data(), sm.data(), dm.data());
+                w->c_lo = dev<uint8_t>(lo.size()); w->c_sc = dev<uint16_t>(sm.size()); w->c_d = dev<uint32_t>(dm.size());
+                if (!w->c_lo || !w->c_sc || !w->c_d) return "raon1 gpu: out of device memory (c32; IE_RAON_C32=0 runs without)";
+                alloc->h2d(w->c_lo, lo.data(), lo.size()); alloc->h2d(w->c_sc, sm.data(), sm.size() * 2); alloc->h2d(w->c_d, dm.data(), dm.size() * 4);
+            }
+        }
+        q8buf = dev<uint8_t>(size_t(kmax / 32) * sizeof(block_q8_1x));
+        if (kmax && !q8buf) return "raon1 gpu: out of device memory (q8 row)";
+        return {};
+    }
+    std::string make_f16_copies() {
+        std::vector<RawW*> ws;
+        for (auto& y : L)
+            for (RawW* w : {&y.wq, &y.wk, &y.wv, &y.wg, &y.wo, &y.q_a, &y.q_b, &y.kv_a, &y.gate, &y.gt, &y.up, &y.down, &y.gate_s, &y.up_s, &y.down_s})
+                if (w->d && w->N % 16 == 0) ws.push_back(w);
+        // host decode + transpose in parallel, uploads in order, 8 matrices at a time
+        for (size_t b0 = 0; b0 < ws.size(); b0 += 8) {
+            const size_t nb = std::min<size_t>(8, ws.size() - b0);
+            std::vector<std::vector<sycl::half>> out(nb);
+            std::vector<std::string> err(nb);
+            std::vector<std::thread> th;
+            for (size_t i = 0; i < nb; ++i)
+                th.emplace_back([&, i] {
+                    const RawW& w = *ws[b0 + i];
+                    std::vector<float> h;
+                    if (auto e = host_f32(g->find_tensor(w.name), h); !e.empty()) { err[i] = e; return; }
+                    out[i].resize(size_t(w.K) * w.N);
+                    for (uint32_t n = 0; n < w.N; ++n)
+                        for (uint32_t k = 0; k < w.K; ++k) out[i][size_t(k) * w.N + n] = sycl::half(h[size_t(n) * w.K + k]);
+                });
+            for (auto& t : th) t.join();
+            for (size_t i = 0; i < nb; ++i) {
+                if (!err[i].empty()) return err[i];
+                RawW& w = *ws[b0 + i];
+                w.w16 = dev<sycl::half>(out[i].size());
+                if (!w.w16) return "raon1 gpu: out of device memory (f16 copies; IE_RAON_F16_DENSE=0 runs without them)";
+                alloc->h2d(w.w16, out[i].data(), out[i].size() * 2);
+            }
+        }
         return {};
     }
 
@@ -183,8 +418,25 @@ struct Raon1Gpu::Impl {
                 W(b + "attn_gate.weight", y.gate); W(b + "attn_output.weight", y.wo);
                 F(b + "attn_q_a_norm.weight", y.q_a_norm); F(b + "attn_kv_a_norm.weight", y.kv_a_norm);
                 F(b + "attn_k_b.weight", y.k_b); F(b + "attn_v_b.weight", y.v_b);
+                if (e.empty()) {   // transposed f16 copies for the per-head GEMMs of prompt pieces
+                    const uint32_t nh = c.n_head, R = c.kv_rank, nn = c.key_mla - c.rope_dims, dv = c.value_mla;
+                    std::vector<float> kb, vb;
+                    e = host_f32(g->find_tensor(b + "attn_k_b.weight"), kb);
+                    if (e.empty()) e = host_f32(g->find_tensor(b + "attn_v_b.weight"), vb);
+                    if (e.empty()) {
+                        std::vector<sycl::half> kt(size_t(nh) * nn * R), vt(size_t(nh) * R * dv);
+                        for (uint32_t h2 = 0; h2 < nh; ++h2)
+                            for (uint32_t r = 0; r < R; ++r) {
+                                for (uint32_t i = 0; i < nn; ++i) kt[(size_t(h2) * nn + i) * R + r] = sycl::half(kb[(size_t(h2) * R + r) * nn + i]);
+                                for (uint32_t d = 0; d < dv; ++d) vt[(size_t(h2) * R + r) * dv + d] = sycl::half(vb[(size_t(h2) * dv + d) * R + r]);
+                            }
+                        y.kbT = dev<sycl::half>(kt.size()); y.vbT = dev<sycl::half>(vt.size());
+                        if (!y.kbT || !y.vbT) e = "raon1 gpu: out of device memory (k_b / v_b copies)";
+                        else { alloc->h2d(y.kbT, kt.data(), kt.size() * 2); alloc->h2d(y.vbT, vt.data(), vt.size() * 2); }
+                    }
+                }
                 if (e.empty()) {
-                    y.cache = dev<float>(size_t(max_ctx) * (c.kv_rank + c.rope_dims));
+                    y.cache = dev<sycl::half>(size_t(max_ctx) * (c.kv_rank + c.rope_dims));
                     if (!y.cache) e = "raon1 gpu: out of device memory (MLA cache)";
                 }
             }
@@ -192,12 +444,26 @@ struct Raon1Gpu::Impl {
                 W(b + "ffn_gate.weight", y.gt); W(b + "ffn_up.weight", y.up); W(b + "ffn_down.weight", y.down);
             } else {
                 F(b + "ffn_gate_inp.weight", y.gate_inp); F(b + "exp_probs_b.bias", y.probs_b);
-                W(b + "ffn_gate_exps.weight", y.gate_e); W(b + "ffn_up_exps.weight", y.up_e); W(b + "ffn_down_exps.weight", y.down_e);
+                if (e.empty()) {   // gate and up in one allocation: the grouped kernel reads up at a fixed offset from gate
+                    const GgufTensorInfo* tg = g->find_tensor(b + "ffn_gate_exps.weight");
+                    const GgufTensorInfo* tu = g->find_tensor(b + "ffn_up_exps.weight");
+                    uint8_t* gu = (tg && tu) ? dev<uint8_t>(tg->nbytes + tu->nbytes) : nullptr;
+                    if (!gu) e = "raon1 gpu: out of device memory (expert gate/up banks)";
+                    else if ((e = up_raw(b + "ffn_gate_exps.weight", y.gate_e, gu)).empty()) e = up_raw(b + "ffn_up_exps.weight", y.up_e, gu + tg->nbytes);
+                }
+                W(b + "ffn_down_exps.weight", y.down_e);
                 W(b + "ffn_gate_shexp.weight", y.gate_s); W(b + "ffn_up_shexp.weight", y.up_s); W(b + "ffn_down_shexp.weight", y.down_s);
                 if (c.steered(l)) F(b + "ffn_effort_steer.weight", y.steer);
             }
         }
         if (e.empty() && n_run == c.n_layer) { F("output_norm.weight", out_norm); W("output.weight", output); }
+        if (e.empty() && dense_f16) e = make_f16_copies();
+        if (e.empty() && use_c32) e = make_c32_copies();
+        if (e.empty() && expert_gemv) {
+            eq8 = dev<uint8_t>(size_t(c.hidden / 32) * sizeof(block_q8_1x));
+            dq8 = dev<uint8_t>(size_t(c.top_k) * (c.expert_ffn / 32) * sizeof(block_q8_1x));
+            if (!eq8 || !dq8) e = "raon1 gpu: out of device memory (expert q8 rows)";
+        }
         if (!e.empty()) { free_all(); return e; }
         reset();
         return {};
@@ -216,6 +482,7 @@ struct Raon1Gpu::Impl {
 
     std::string ensure_scratch(uint32_t T) {
         if (T <= maxT) return {};
+        T = (T + 15) / 16 * 16;   // gemm_fp16 may write whole 8-row tiles past the last row
         const uint32_t H = c.hidden, hc = c.hc, di = c.d_inner(), nh = c.n_head, R = c.kv_rank, nk = c.key_mla, dv = c.value_mla;
         const size_t wide = std::max<size_t>({size_t(di), size_t(nh) * nk, size_t(nh) * dv, size_t(c.ffn), size_t(c.kv_rank) + c.rope_dims, size_t(H)});
         maxT = T;
@@ -227,20 +494,39 @@ struct Raon1Gpu::Impl {
         g1 = dev<float>(size_t(T) * di); g2 = dev<float>(size_t(T) * di); o = dev<float>(size_t(T) * wide);
         tmp = dev<float>(size_t(T) * wide); tmp2 = dev<float>(size_t(T) * std::max<uint32_t>(c.f_rank, c.hc_mix()));
         bt = dev<float>(size_t(T) * nh); dl = dev<float>(size_t(T) * nh);
-        ql = dev<float>(size_t(T) * nh * R); ol = dev<float>(size_t(T) * nh * R); sc = dev<float>(size_t(T) * nh * max_ctx);
+        ql = dev<float>(size_t(T) * nh * R); ol = dev<float>(size_t(T) * nh * R);
+        if (!sc) sc = dev<float>(size_t(nh) * max_ctx);   // one-token attention only (prompt pieces use the GEMM path)
+        if (!fd_o) {
+            fd_m = dev<float>(size_t(kFdChunks) * 64); fd_l = dev<float>(size_t(kFdChunks) * 64);
+            fd_o = dev<float>(size_t(kFdChunks) * 64 * 512);
+        }
         rl = dev<float>(size_t(T) * c.n_expert); tw = dev<float>(size_t(T) * c.top_k); ti = dev<int32_t>(size_t(T) * c.top_k);
         ye = dev<float>(size_t(H));
-        if (!ye) return "raon1 gpu: out of device memory (scratch)";
+        hc_part = dev<float>(size_t(T) * (H / kHcChunk) * (kFusedHm + 1));
+        const size_t P = size_t(T) * c.top_k, F = c.expert_ffn;
+        amega = dev<sycl::half>(P * H); gg16 = dev<sycl::half>(P * F); uu16 = dev<sycl::half>(P * F); hh16 = dev<sycl::half>(P * F);
+        ed32 = dev<float>((P + 16) * H);   // the f16-down path's output (16 spare rows: gemm_fp16's tile overrun)
+        dd16 = dev<sycl::half>(P * H); jobs = dev<int32_t>((P + c.n_expert) * 4); prow = dev<int32_t>(P); ptok = dev<int32_t>(P); pw = dev<float>(P);
+        ctx_pad = (max_ctx + 15) / 16 * 16;
+        const uint32_t KV = c.kv_rank + c.rope_dims;
+        if (!att_kt) {
+            att_kt = dev<sycl::half>(size_t(KV) * ctx_pad); att_v = dev<sycl::half>(size_t(ctx_pad) * c.kv_rank);
+            att_rows = uint32_t(std::clamp<uint64_t>((uint64_t(64) << 20) / ctx_pad / 16 * 16, 16, 4096));
+            att_s = dev<float>(size_t(att_rows + 16) * ctx_pad); att_p = dev<sycl::half>(size_t(att_rows + 16) * ctx_pad);
+        }
+        att_q = dev<sycl::half>(size_t(T) * c.n_head * KV);
+        abs_a = dev<sycl::half>(size_t(c.n_head) * T * c.kv_rank); abs_c = dev<float>(size_t(c.n_head) * T * c.kv_rank);
+        if (!ye || !pw || !att_q || !att_p) return "raon1 gpu: out of device memory (scratch)";
         return {};
     }
 
     // ---- small kernels ----------------------------------------------------------------------------------------------
-    void to16(const float* a, sycl::half* b, size_t n) { Q().parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { b[i] = sycl::half(a[i]); }); }
-    void to32(const sycl::half* a, float* b, size_t n) { Q().parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { b[i] = float(a[i]); }); }
+    void to16(const float* a, sycl::half* b, size_t n) { pf("raon L404", sycl::range<1>(n), [=](sycl::id<1> i) { b[i] = sycl::half(a[i]); }); }
+    void to32(const sycl::half* a, float* b, size_t n) { pf("raon L405", sycl::range<1>(n), [=](sycl::id<1> i) { b[i] = float(a[i]); }); }
     // Y[t][n] = sum_k W[n][k] X[t][k] (W f32 [N][K]); one sub-group per output.
     void matvec(const float* W, const float* X, uint32_t ldx, float* Y, uint32_t ldy, uint32_t N, uint32_t K, uint32_t T) {
         constexpr int SG = 32;
-        Q().parallel_for(sycl::nd_range<1>(size_t(T) * N * SG, SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        pf("raon L409", sycl::nd_range<1>(size_t(T) * N * SG, SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const size_t gi = it.get_group(0);
             const uint32_t t = uint32_t(gi / N), n = uint32_t(gi % N), l = uint32_t(it.get_local_id(0));
             const float* w = W + size_t(n) * K;
@@ -253,17 +539,47 @@ struct Raon1Gpu::Impl {
     }
     // X16 rows -> raw GEMV per row -> f32 Y [T][N] (ldy). The slice at byte off (an expert).
     std::string mm(const RawW& w, const sycl::half* X16, uint32_t ldx, float* Y, uint32_t ldy, uint32_t T, uint64_t off = 0) {
-        for (uint32_t t = 0; t < T; ++t)
+        // several rows: the XMX GEMMs (16 rows a call; they do nothing on a shape they do not take, so it is checked here)
+        // or the bank's batched rows; else one GEMV a row
+        if (T > 1 && w.w16 && off == 0 && ldx == w.K && ldy == w.N) {
+            // gemm_fp16 stores whole 8x16 tiles: N is a multiple of 16 (checked at load) and the scratch rows are padded to 16
+            gemm_fp16(Q(), X16, w.w16, Y, T, w.N, w.K);
+            return {};
+        }
+        if (T == 1 && w.c_lo && off == 0) {   // one row: int8 activations + the c32 int-dot GEMV
+            quantize_q8_1(Q(), X16, q8buf, w.K);
+            if (w.dt == DType::kQ8_0)
+                gemv_q8_0_soa_q8_v2(Q(), q8buf, reinterpret_cast<const int8_t*>(w.c_lo), static_cast<const uint16_t*>(w.c_d), y16, w.K, w.N);
+            else if (w.dt == DType::kQ6_K)
+                gemv_q6k_c32_q8(Q(), q8buf, w.c_lo, static_cast<const uint8_t*>(w.c_hi), static_cast<const int8_t*>(w.c_sc),
+                                static_cast<const uint16_t*>(w.c_d), y16, w.K, w.N, 1);
+            else
+                gemv_q4k_c32_q8(Q(), q8buf, w.c_lo, static_cast<const uint16_t*>(w.c_sc), static_cast<const uint32_t*>(w.c_d), y16, w.K, w.N, 1);
+            const uint32_t N = w.N; sycl::half* ys = y16;
+            pf("raon c32 to f32", sycl::range<1>(N), [=](sycl::id<1> i) { Y[i] = float(ys[i]); });
+            return {};
+        }
+        const bool xmx_shape = w.N % 64 == 0 && w.K % 256 == 0;
+        BankQ kind;
+        if (T > 1 && ldx == w.K && xmx_shape && (w.dt == DType::kQ4_K || (w.dt == DType::kQ6_K && w.K <= 4096))) {
+            for (uint32_t m0 = 0; m0 < T; m0 += 16) {
+                const uint32_t m = std::min<uint32_t>(16, T - m0);
+                if (w.dt == DType::kQ4_K) gemm_q4_K_xmx(Q(), X16 + size_t(m0) * ldx, w.d + off, y16 + size_t(m0) * w.N, m, w.K, w.N);
+                else gemm_q6_K_xmx(Q(), X16 + size_t(m0) * ldx, w.d + off, y16 + size_t(m0) * w.N, m, w.K, w.N);
+            }
+        } else if (T > 1 && ldx == w.K && qwen4_bank_kind(w.dt, w.K, kind)) {
+            qwen4_bank_gemm(Q(), kind, X16, w.d + off, y16, T, w.K, w.N);
+        } else for (uint32_t t = 0; t < T; ++t)
             if (auto e = gemv_raw(Q(), X16 + size_t(t) * ldx, w, off, y16 + size_t(t) * w.N); !e.empty()) return e;
         const uint32_t N = w.N;
         sycl::half* ys = y16;
-        Q().parallel_for(sycl::range<2>(T, N), [=](sycl::id<2> i) { Y[i[0] * ldy + i[1]] = float(ys[i[0] * N + i[1]]); });
+        pf("raon L443", sycl::range<2>(T, N), [=](sycl::id<2> i) { Y[i[0] * ldy + i[1]] = float(ys[i[0] * N + i[1]]); });
         return {};
     }
     // Y = rmsnorm(X) * w row by row (n wide, eps), optionally also as f16.
     void rmsnorm(const float* X, uint32_t ldx, const float* w, float* Y, uint32_t ldy, sycl::half* Y16, uint32_t ld16, uint32_t n, uint32_t T, float eps) {
         constexpr int WG = 256;
-        Q().parallel_for(sycl::nd_range<1>(size_t(T) * WG, WG), [=](sycl::nd_item<1> it) {
+        pf("raon L449", sycl::nd_range<1>(size_t(T) * WG, WG), [=](sycl::nd_item<1> it) {
             const uint32_t t = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
             const float* xx = X + size_t(t) * ldx;
             float s = 0;
@@ -286,7 +602,7 @@ struct Raon1Gpu::Impl {
         float *I = inp, *X = x, *P = post, *CB = comb, *M = tmp2, *PRE = bt, *SS = dl;   // bt / dl: free outside the RDA step
         matvec(fn, I, hc * H, M, hm, hm, hc * H, T);   // mixes before the 1/rms
         constexpr int WG = 256;
-        Q().parallel_for(sycl::nd_range<1>(size_t(T) * WG, WG), [=](sycl::nd_item<1> it) {
+        pf("raon L472", sycl::nd_range<1>(size_t(T) * WG, WG), [=](sycl::nd_item<1> it) {
             const uint32_t t = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
             const float* f = I + size_t(t) * hc * H;
             float s = 0;
@@ -294,7 +610,7 @@ struct Raon1Gpu::Impl {
             s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
             if (l == 0) SS[t] = s;
         });
-        Q().parallel_for(sycl::range<1>(T), [=](sycl::id<1> id) {
+        pf("raon L480", sycl::range<1>(T), [=](sycl::id<1> id) {
             const uint32_t t = uint32_t(id[0]);
             const float r = 1.0f / sycl::sqrt(SS[t] / float(hc * H) + eps);
             const float* m = M + size_t(t) * hm;
@@ -321,18 +637,124 @@ struct Raon1Gpu::Impl {
                     }
             }
         });
-        Q().parallel_for(sycl::range<2>(T, H), [=](sycl::id<2> id) {
+        pf("raon L507", sycl::range<2>(T, H), [=](sycl::id<2> id) {
             const size_t t = id[0], hh = id[1];
             float a = 0;
             for (uint32_t i = 0; i < hc; ++i) a += I[(t * hc + i) * H + hh] * PRE[t * hc + i];
             X[t * H + hh] = a;
         });
     }
+    // hc_post, then hc_pre and the RMSNorm, in ONE kernel (a work-group per token): do_post = the previous branch's post-mix
+    // (with the post / comb the last hc_pre wrote); fn null = the post-mix only. Each thread owns columns h: it writes and
+    // re-reads only its own columns, and the sums meet in group reductions. Same maths and order as hc_post + hc_pre + rmsnorm.
+    static constexpr uint32_t kFusedHm = 17;   // 4 streams (2 * 4 + 3 * 3): the selector sums live in registers
+    bool hc_fusable() const { return c.hc_mix() == kFusedHm && c.hidden % kHcChunk == 0 && hc_part; }
+    // Two kernels (the one-work-group version ran 100 us a call at one token, reading the 17 selector rows on one core):
+    //  A: a work-group per (token, 64-column chunk): the post-mix of its columns (optional), then its partial sum of squares
+    //     and the HM partial selector dots -> hc_part[t][chunk][HM + 1];
+    //  B: a work-group per token: the chunks' sums, the hc x hc maths (one thread), the stream mix and the RMSNorm.
+    static constexpr uint32_t kHcChunk = 64;
+    float* hc_part = nullptr;   // [maxT][H / kHcChunk][kFusedHm + 1]
+    void hc_fused(bool do_post, const float* fn, const float* scale, const float* base, const float* norm_w, uint32_t T) {
+        const uint32_t H = c.hidden, hc = c.hc, nm = hc - 1, NC = H / kHcChunk;
+        const float eps = c.hc_eps, mag = c.hc_magnitude, neps = c.eps;
+        float *I = inp, *B = branch, *P = post, *CB = comb, *X = x, *PT = hc_part; sycl::half* X16 = x16;
+        constexpr uint32_t HM = kFusedHm, CH = kHcChunk;
+        const bool pre = fn != nullptr;
+        sb("raon hc A", [&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sp(sycl::range<1>(kMaxHc + kMaxHc * kMaxHc), h);
+            h.parallel_for(sycl::nd_range<1>(size_t(T) * NC * CH, CH), [=](sycl::nd_item<1> it) {
+                const uint32_t gidx = uint32_t(it.get_group(0)), t = gidx / NC, ck = gidx % NC, l = uint32_t(it.get_local_id(0));
+                const uint32_t hh = ck * CH + l;
+                float* f = I + size_t(t) * hc * H;
+                float v[kMaxHc];
+                for (uint32_t s2 = 0; s2 < hc; ++s2) v[s2] = f[size_t(s2) * H + hh];
+                if (do_post) {
+                    if (l < hc) sp[l] = P[size_t(t) * hc + l];
+                    if (l < hc * hc) sp[kMaxHc + l] = CB[size_t(t) * hc * hc + l];
+                    sycl::group_barrier(it.get_group());
+                    float nv[kMaxHc];
+                    for (uint32_t d = 0; d < hc; ++d) {
+                        float a = 0;
+                        for (uint32_t s2 = 0; s2 < hc; ++s2) a += v[s2] * sp[kMaxHc + d + hc * s2];
+                        nv[d] = a + B[size_t(t) * H + hh] * sp[d];
+                    }
+                    for (uint32_t d = 0; d < hc; ++d) { v[d] = nv[d]; f[size_t(d) * H + hh] = nv[d]; }
+                }
+                if (!pre) return;
+                float ss = 0;
+                for (uint32_t s2 = 0; s2 < hc; ++s2) ss += v[s2] * v[s2];
+                ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+                float* out = PT + (size_t(t) * NC + ck) * (HM + 1);
+                if (l == 0) out[HM] = ss;
+                for (uint32_t r = 0; r < HM; ++r) {
+                    float a = 0;
+                    for (uint32_t s2 = 0; s2 < hc; ++s2) a += fn[size_t(r) * hc * H + size_t(s2) * H + hh] * v[s2];
+                    a = sycl::reduce_over_group(it.get_group(), a, sycl::plus<float>());
+                    if (l == 0) out[r] = a;
+                }
+            });
+        });
+        if (!pre) return;
+        constexpr int WG = 256;
+        sb("raon hc B", [&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sp(sycl::range<1>(kMaxHc + HM + 1), h);   // pre, then the summed selectors
+            h.parallel_for(sycl::nd_range<1>(size_t(T) * WG, WG), [=](sycl::nd_item<1> it) {
+                const uint32_t t = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
+                const float* f = I + size_t(t) * hc * H;
+                if (l <= HM) {   // one thread per selector (and the sum of squares): add up the chunks
+                    float a = 0;
+                    for (uint32_t ck = 0; ck < NC; ++ck) a += PT[(size_t(t) * NC + ck) * (HM + 1) + l];
+                    sp[kMaxHc + l] = a;
+                }
+                sycl::group_barrier(it.get_group());
+                if (l == 0) {
+                    const float* acc = &sp[kMaxHc];
+                    const float rr = 1.0f / sycl::sqrt(acc[HM] / float(hc * H) + eps);
+                    for (uint32_t i = 0; i < hc; ++i) sp[i] = sigm(acc[i] * rr * scale[0] + base[i]);
+                    for (uint32_t i = 0; i < hc; ++i) P[size_t(t) * hc + i] = mag * sigm(acc[hc + i] * rr * scale[1] + base[hc + i]);
+                    auto hel = [=](uint32_t i, uint32_t j) { return (i <= j ? 1.0f : i == j + 1 ? -float(j + 1) : 0.0f) / sycl::sqrt(float((j + 1) * (j + 2))); };
+                    float mx = -INFINITY;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        const float rho = sycl::fmax(mx, 0.0f) + 1.0f, gam = sigm(scale[3]);
+                        for (uint32_t i = 0; i < hc; ++i)
+                            for (uint32_t i2 = 0; i2 < hc; ++i2) {
+                                float a = 0;
+                                for (uint32_t bb = 0; bb < nm; ++bb) {
+                                    float e1 = 0;
+                                    for (uint32_t j = 0; j < nm; ++j) e1 += hel(i, j) * (acc[2 * hc + j + nm * bb] * rr * scale[2] + base[2 * hc + j + nm * bb]);
+                                    a += hel(i2, bb) * e1;
+                                }
+                                const float id2 = (i == i2) ? 1.0f : 0.0f, chart = id2 * 0.5f + 0.5f / float(hc);
+                                if (pass == 0) mx = sycl::fmax(mx, -a / chart);
+                                else CB[size_t(t) * hc * hc + i2 + hc * i] = (a / rho + chart - id2) * gam + id2;
+                            }
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                float xs = 0;
+                for (uint32_t hh = l; hh < H; hh += WG) {
+                    float a = 0;
+                    for (uint32_t s2 = 0; s2 < hc; ++s2) a += f[size_t(s2) * H + hh] * sp[s2];
+                    X[size_t(t) * H + hh] = a;
+                    xs += a * a;
+                }
+                xs = sycl::reduce_over_group(it.get_group(), xs, sycl::plus<float>());
+                const float rn = 1.0f / sycl::sqrt(xs / float(H) + neps);
+                for (uint32_t hh = l; hh < H; hh += WG) {
+                    const float v2 = X[size_t(t) * H + hh] * rn * norm_w[hh];
+                    X[size_t(t) * H + hh] = v2;
+                    X16[size_t(t) * H + hh] = sycl::half(v2);
+                }
+            });
+        });
+    }
+
     // build_hc_post: stream_dst = sum_src stream_src * comb[dst + hc * src] + branch * post[dst]
     void hc_post(uint32_t T) {
         const uint32_t H = c.hidden, hc = c.hc;
         float *I = inp, *B = branch, *P = post, *CB = comb;
-        Q().parallel_for(sycl::range<2>(T, H), [=](sycl::id<2> id) {
+        pf("raon L603", sycl::range<2>(T, H), [=](sycl::id<2> id) {
             const size_t t = id[0], hh = id[1];
             float old[kMaxHc];
             for (uint32_t s = 0; s < hc; ++s) old[s] = I[(t * hc + s) * H + hh];
@@ -354,7 +776,7 @@ struct Raon1Gpu::Impl {
             e = mm(*w3[z], x16, H, tmp, di, T);
             // causal conv (width 4, the tail of earlier calls in conv_state) + silu
             float *raw = tmp, *cw = y.conv[z], *st = y.conv_state + size_t(z) * K1 * di, *outp = out3[z];
-            Q().parallel_for(sycl::range<1>(di), [=](sycl::id<1> id) {
+            pf("raon L625", sycl::range<1>(di), [=](sycl::id<1> id) {
                 const uint32_t ch = uint32_t(id[0]);
                 float win[8];
                 for (uint32_t j = 0; j < K1; ++j) win[j] = st[size_t(j) * di + ch];
@@ -369,6 +791,7 @@ struct Raon1Gpu::Impl {
             });
         }
         if (!e.empty()) return e;
+        tick("rda q/k/v + conv");
         // decay gate: f_b(f_a(x)) -> kda_gate (lower bound) or -softplus
         matvec(y.f_a, x, H, tmp2, c.f_rank, c.f_rank, H, T);
         matvec(y.f_b, tmp2, c.f_rank, tmp, di, di, c.f_rank, T);
@@ -376,7 +799,7 @@ struct Raon1Gpu::Impl {
             kda_gate(Q(), tmp, y.dtb, y.A, g1, T, nh, hd, c.kda_lower_bound);
         } else {
             float *pre = tmp, *G = g1, *dtb = y.dtb, *A = y.A;
-            Q().parallel_for(sycl::range<1>(size_t(T) * di), [=](sycl::id<1> id) {
+            pf("raon L648", sycl::range<1>(size_t(T) * di), [=](sycl::id<1> id) {
                 const size_t i = id[0]; const uint32_t ch = uint32_t(i % di);
                 const float xa = (pre[i] + dtb[ch]) * A[ch / hd];
                 const float nx = -xa;
@@ -388,7 +811,7 @@ struct Raon1Gpu::Impl {
         matvec(y.rda, x, H, dl, nh, nh, H, T);
         {
             float *B = bt, *D = dl, *V = v;
-            Q().parallel_for(sycl::range<2>(T, nh), [=](sycl::id<2> id) {
+            pf("raon L660", sycl::range<2>(T, nh), [=](sycl::id<2> id) {
                 const size_t t = id[0], hh = id[1];
                 const float b = B[t * nh + hh];
                 const float wr = sigm(b + D[t * nh + hh]), er = sigm(sycl::fmax(b, -60.0f));
@@ -399,11 +822,13 @@ struct Raon1Gpu::Impl {
         kda_l2norm(Q(), q, q, T * nh, hd, 1.0f / std::sqrt(float(hd)), 1e-6f);
         kda_l2norm(Q(), k, k, T * nh, hd, 1.0f, 1e-6f);
         if (auto e2 = mm(y.wg, x16, H, g2, di, T); !e2.empty()) return e2;
+        tick("rda gates, beta, l2, g2");
         kda_recurrence(Q(), q, k, v, g1, bt, y.S, o, 1, T, nh, hd, hd);
+        tick("rda scan");
         // RMSNorm per head * ssm_norm, * sigmoid(g2), to f16, the output projection
         {
             float *O = o, *G2 = g2, *w = y.onorm; sycl::half* O16 = h16; const float eps = c.eps;
-            Q().parallel_for(sycl::nd_range<1>(size_t(T) * nh * hd, hd), [=](sycl::nd_item<1> it) {
+            pf("raon L677", sycl::nd_range<1>(size_t(T) * nh * hd, hd), [=](sycl::nd_item<1> it) {
                 const size_t row = it.get_group(0); const uint32_t i = uint32_t(it.get_local_id(0));
                 const float ov = O[row * hd + i];
                 const float s = sycl::reduce_over_group(it.get_group(), ov * ov, sycl::plus<float>());
@@ -411,7 +836,9 @@ struct Raon1Gpu::Impl {
                 O16[row * hd + i] = sycl::half(ov * r * w[i] * sigm(G2[row * hd + i]));
             });
         }
-        return mm(y.wo, h16, di, branch, H, T);
+        auto eo = mm(y.wo, h16, di, branch, H, T);
+        tick("rda o-norm + out");
+        return eo;
     }
 
     // ---- MLA (absorbed, no RoPE) -------------------------------------------------------------------------------------
@@ -426,13 +853,28 @@ struct Raon1Gpu::Impl {
         if (!(e = mm(y.kv_a, x16, H, tmp, KV, T)).empty()) return e;                  // [T][R + nr]
         rmsnorm(tmp, KV, y.kv_a_norm, tmp, KV, nullptr, 0, R, T, c.latent_eps);      // the latent normed in place
         {
-            float *src = tmp, *cache = y.cache;
-            Q().parallel_for(sycl::range<2>(T, KV), [=](sycl::id<2> id) { cache[(size_t(p0) + id[0]) * KV + id[1]] = src[id[0] * KV + id[1]]; });
+            float* src = tmp; sycl::half* cache = y.cache;
+            pf("raon mla cache store", sycl::range<2>(T, KV), [=](sycl::id<2> id) { cache[(size_t(p0) + id[0]) * KV + id[1]] = sycl::half(src[id[0] * KV + id[1]]); });
         }
         if (!(e = mm(y.gate, x16, H, k, nh * dv, T)).empty()) return e;               // gate pre-sigmoid [T][nh*dv]
-        {   // q_nope -> latent space: ql[t][h][r] = sum_i k_b[h][r][i] q[t][h][i]
+        tick("mla projections");
+        if (T > 1) {   // per head: ql_h [T][R] = q_nope_h [T][nn] @ k_b_h^T [nn][R]
+            const uint32_t S = maxT;
+            float* Qf = q; sycl::half* A = abs_a;
+            pf("raon L710", sycl::range<3>(nh, T, nn), [=](sycl::id<3> id) {
+                const size_t hh = id[0], t = id[1], i = id[2];
+                A[(hh * S + t) * nn + i] = sycl::half(Qf[(t * nh + hh) * nk + i]);
+            });
+            for (uint32_t hh = 0; hh < nh; ++hh)
+                gemm_fp16(Q(), abs_a + size_t(hh) * S * nn, y.kbT + size_t(hh) * nn * R, abs_c + size_t(hh) * S * R, T, R, nn);
+            float *C = abs_c, *QL = ql;
+            pf("raon L717", sycl::range<3>(T, nh, R), [=](sycl::id<3> id) {
+                const size_t t = id[0], hh = id[1], r = id[2];
+                QL[(t * nh + hh) * R + r] = C[(hh * S + t) * R + r];
+            });
+        } else {   // q_nope -> latent space: ql[t][h][r] = sum_i k_b[h][r][i] q[t][h][i]
             float *Qf = q, *KB = y.k_b, *QL = ql;
-            Q().parallel_for(sycl::range<3>(T, nh, R), [=](sycl::id<3> id) {
+            pf("raon L723", sycl::range<3>(T, nh, R), [=](sycl::id<3> id) {
                 const size_t t = id[0], hh = id[1], r = id[2];
                 const float* kb = KB + (hh * R + r) * nn;
                 const float* qq = Qf + (t * nh + hh) * nk;
@@ -441,11 +883,137 @@ struct Raon1Gpu::Impl {
                 QL[(t * nh + hh) * R + r] = a;
             });
         }
-        {   // scores over positions 0 .. p0 + t, softmax, mix of the latents
-            float *Qf = q, *QL = ql, *cache = y.cache, *S = sc, *OL = ol;
+        tick("mla absorb");
+        if (T > 1) {   // as GEMMs: S = Q K^T, causal softmax, O = P V (the latent of position j is its key's first R dims and its value)
+            const uint32_t n = p0 + T, np = (n + 15) / 16 * 16, M = T * nh, cp = ctx_pad;
+            {
+                sycl::half *cache = y.cache, *KT = att_kt, *V = att_v;
+                pf("raon L737", sycl::range<2>(np, KV), [=](sycl::id<2> id) {
+                    const uint32_t j = uint32_t(id[0]), d = uint32_t(id[1]);
+                    const float val = j < n ? float(cache[size_t(j) * KV + d]) : 0.0f;
+                    KT[size_t(d) * np + j] = sycl::half(val);
+                    if (d < R) V[size_t(j) * R + d] = sycl::half(val);
+                });
+                float *QL = ql, *Qf = q; sycl::half* QA = att_q;
+                pf("raon L744", sycl::range<2>(M, KV), [=](sycl::id<2> id) {
+                    const size_t m = id[0]; const uint32_t d = uint32_t(id[1]);
+                    QA[m * KV + d] = sycl::half(d < R ? QL[m * R + d] : Qf[m * nk + nn + (d - R)]);
+                });
+            }
+            const float scale = 1.0f / std::sqrt(float(nk));
+            for (uint32_t m0 = 0; m0 < M; m0 += att_rows) {
+                const uint32_t mc = std::min(att_rows, M - m0);
+                gemm_fp16(Q(), att_q + size_t(m0) * KV, att_kt, att_s, mc, np, KV);
+                float* S = att_s; sycl::half* P = att_p;
+                constexpr int WG = 256;
+                pf("raon L755", sycl::nd_range<1>(size_t(mc) * WG, WG), [=](sycl::nd_item<1> it) {
+                    const size_t r = it.get_group(0); const uint32_t l = uint32_t(it.get_local_id(0));
+                    const uint32_t t = uint32_t((m0 + r) / nh), valid = p0 + t + 1;
+                    const float* sr = S + r * np;
+                    float mx = -INFINITY;
+                    for (uint32_t j = l; j < valid; j += WG) mx = sycl::fmax(mx, sr[j] * scale);
+                    mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+                    float den = 0;
+                    for (uint32_t j = l; j < valid; j += WG) den += sycl::exp(sr[j] * scale - mx);
+                    den = sycl::reduce_over_group(it.get_group(), den, sycl::plus<float>());
+                    const float inv = 1.0f / den;
+                    for (uint32_t j = l; j < np; j += WG) P[r * np + j] = sycl::half(j < valid ? sycl::exp(sr[j] * scale - mx) * inv : 0.0f);
+                });
+                gemm_fp16(Q(), att_p, att_v, ol + size_t(m0) * R, mc, R, np);
+            }
+            (void)cp;
+        } else if (flash_dec && R == 512 && nr == 64 && nh == kFdHeads) {   // one token, flash decoding (see the members)
+            static bool said = false;
+            if (!said) { said = true; std::fprintf(stderr, "[raon1] one-token MLA attention: flash decoding (IE_RAON_FLASH_DEC=0: the old kernel)\n"); }
+            const uint32_t n = p0 + 1;
+            uint32_t chn = ((n + kFdChunks - 1) / kFdChunks + 31) / 32 * 32;   // positions per chunk: whole 32-sub-chunks
+            const uint32_t nck = (n + chn - 1) / chn;
+            float *Qf = q, *QL = ql, *FM = fd_m, *FL = fd_l, *FO = fd_o, *OL = ol; sycl::half* cache = y.cache;
+            const float scale = 1.0f / std::sqrt(float(nk));
+            constexpr int WG = 256, SUB = 32, KVc = 576, Rc = 512;
+            const uint32_t NH = nh;
+            sb("raon mla flash A", [&](sycl::handler& h) {
+                sycl::local_accessor<sycl::half, 1> ks(sycl::range<1>(SUB * KVc), h);
+                sycl::local_accessor<float, 1> ps(sycl::range<1>(64 * SUB), h);
+                sycl::local_accessor<float, 1> st(sycl::range<1>(3 * 64), h);   // running max, sum, rescale factor per head
+                h.parallel_for(sycl::nd_range<1>(size_t(nck) * WG, WG), [=](sycl::nd_item<1> it) {
+                    const uint32_t ck = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
+                    const uint32_t j0 = ck * chn, j1 = sycl::min(n, j0 + chn);
+                    if (l < NH) { st[l] = -INFINITY; st[64 + l] = 0.0f; }
+                    float acc[kFdHeads][2];   // 80 floats a thread: kept small (a big private array failed to launch here before)
+                    for (uint32_t hh = 0; hh < NH; ++hh) { acc[hh][0] = 0; acc[hh][1] = 0; }
+                    for (uint32_t s0 = j0; s0 < j1; s0 += SUB) {
+                        const uint32_t cnt = sycl::min(uint32_t(SUB), j1 - s0);
+                        sycl::group_barrier(it.get_group());
+                        for (uint32_t i = l; i < cnt * KVc; i += WG) ks[i] = cache[size_t(s0) * KVc + i];
+                        sycl::group_barrier(it.get_group());
+                        for (uint32_t i = l; i < NH * SUB; i += WG) {   // scores: head i / SUB, position i % SUB
+                            const uint32_t hh = i / SUB, jj = i % SUB;
+                            float a = -INFINITY;
+                            if (jj < cnt) {
+                                const float* qlat = QL + size_t(hh) * Rc;
+                                const float* qex = Qf + size_t(hh) * nk + nn;
+                                a = 0;
+                                for (uint32_t r = 0; r < Rc; ++r) a += qlat[r] * float(ks[jj * KVc + r]);
+                                for (uint32_t r = 0; r < 64; ++r) a += qex[r] * float(ks[jj * KVc + Rc + r]);
+                                a *= scale;
+                            }
+                            ps[hh * SUB + jj] = a;
+                        }
+                        sycl::group_barrier(it.get_group());
+                        if (l < NH) {   // online softmax for head l over this sub-chunk
+                            float mx = st[l];
+                            for (uint32_t jj = 0; jj < cnt; ++jj) mx = sycl::fmax(mx, ps[l * SUB + jj]);
+                            const float fac = sycl::exp(st[l] - mx);
+                            float sum = st[64 + l] * fac;
+                            for (uint32_t jj = 0; jj < SUB; ++jj) {
+                                const float e = jj < cnt ? sycl::exp(ps[l * SUB + jj] - mx) : 0.0f;
+                                ps[l * SUB + jj] = e;
+                                sum += e;
+                            }
+                            st[l] = mx; st[64 + l] = sum; st[128 + l] = fac;
+                        }
+                        sycl::group_barrier(it.get_group());
+                        for (uint32_t hh = 0; hh < NH; ++hh) {   // this thread's 2 latent dims for every head
+                            const float fac = st[128 + hh];
+                            float a0 = acc[hh][0] * fac, a1 = acc[hh][1] * fac;
+                            for (uint32_t jj = 0; jj < cnt; ++jj) {
+                                const float pv = ps[hh * SUB + jj];
+                                a0 += pv * float(ks[jj * KVc + l]);
+                                a1 += pv * float(ks[jj * KVc + l + WG]);
+                            }
+                            acc[hh][0] = a0; acc[hh][1] = a1;
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (l < NH) { FM[size_t(ck) * 64 + l] = st[l]; FL[size_t(ck) * 64 + l] = st[64 + l]; }
+                    for (uint32_t hh = 0; hh < NH; ++hh) {
+                        FO[(size_t(ck) * 64 + hh) * Rc + l] = acc[hh][0];
+                        FO[(size_t(ck) * 64 + hh) * Rc + l + WG] = acc[hh][1];
+                    }
+                });
+            });
+            pf("raon mla flash B", sycl::nd_range<1>(size_t(NH) * WG, WG), [=](sycl::nd_item<1> it) {
+                const uint32_t hh = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
+                float M = -INFINITY;
+                for (uint32_t ck = 0; ck < nck; ++ck) M = sycl::fmax(M, FM[size_t(ck) * 64 + hh]);
+                float L2 = 0, o0 = 0, o1 = 0;
+                for (uint32_t ck = 0; ck < nck; ++ck) {
+                    const float w = sycl::exp(FM[size_t(ck) * 64 + hh] - M);
+                    L2 += FL[size_t(ck) * 64 + hh] * w;
+                    o0 += FO[(size_t(ck) * 64 + hh) * Rc + l] * w;
+                    o1 += FO[(size_t(ck) * 64 + hh) * Rc + l + WG] * w;
+                }
+                OL[size_t(hh) * Rc + l] = o0 / L2;
+                OL[size_t(hh) * Rc + l + WG] = o1 / L2;
+            });
+        } else {   // one token: scores over positions 0 .. p0, softmax, mix of the latents
+            static bool said_old = false;
+            if (!said_old) { said_old = true; std::fprintf(stderr, "[raon1] one-token MLA attention: the per-head kernel\n"); }
+            float *Qf = q, *QL = ql, *S = sc, *OL = ol; sycl::half* cache = y.cache;
             const uint32_t mc = max_ctx; const float scale = 1.0f / std::sqrt(float(nk));
             constexpr int WG = 256;
-            Q().parallel_for(sycl::nd_range<1>(size_t(T) * nh * WG, WG), [=](sycl::nd_item<1> it) {
+            pf("raon L775", sycl::nd_range<1>(size_t(T) * nh * WG, WG), [=](sycl::nd_item<1> it) {
                 const size_t th = it.get_group(0); const uint32_t l = uint32_t(it.get_local_id(0));
                 const size_t t = th / nh, hh = th % nh;
                 const uint32_t np = p0 + uint32_t(t) + 1;
@@ -454,10 +1022,10 @@ struct Raon1Gpu::Impl {
                 float* s = S + th * mc;
                 float mx = -INFINITY;
                 for (uint32_t u = l; u < np; u += WG) {
-                    const float* kk = cache + size_t(u) * KV;
+                    const sycl::half* kk = cache + size_t(u) * KV;
                     float a = 0;
-                    for (uint32_t r = 0; r < R; ++r) a += qlat[r] * kk[r];
-                    for (uint32_t r = 0; r < nr; ++r) a += qex[r] * kk[R + r];
+                    for (uint32_t r = 0; r < R; ++r) a += qlat[r] * float(kk[r]);
+                    for (uint32_t r = 0; r < nr; ++r) a += qex[r] * float(kk[R + r]);
                     a *= scale;
                     s[u] = a;
                     mx = sycl::fmax(mx, a);
@@ -469,15 +1037,31 @@ struct Raon1Gpu::Impl {
                 sycl::group_barrier(it.get_group());
                 for (uint32_t r = l; r < R; r += WG) {
                     float a = 0;
-                    for (uint32_t u = 0; u < np; ++u) a += s[u] * cache[size_t(u) * KV + r];
+                    for (uint32_t u = 0; u < np; ++u) a += s[u] * float(cache[size_t(u) * KV + r]);
                     OL[th * R + r] = a / den;
                 }
                 (void)hh;
             });
         }
-        {   // latent -> value per head (v_b), * sigmoid(gate), to f16
+        tick("mla attend");
+        if (T > 1) {   // per head: v_h [T][dv] = ol_h [T][R] @ v_b_h^T [R][dv], then * sigmoid(gate), to f16
+            const uint32_t S = maxT;
+            float* OL = ol; sycl::half* A = abs_a;
+            pf("raon L809", sycl::range<3>(nh, T, R), [=](sycl::id<3> id) {
+                const size_t hh = id[0], t = id[1], r = id[2];
+                A[(hh * S + t) * R + r] = sycl::half(OL[(t * nh + hh) * R + r]);
+            });
+            for (uint32_t hh = 0; hh < nh; ++hh)
+                gemm_fp16(Q(), abs_a + size_t(hh) * S * R, y.vbT + size_t(hh) * R * dv, abs_c + size_t(hh) * S * dv, T, dv, R);
+            float *C = abs_c, *G = k; sycl::half* O16 = h16;
+            pf("raon L816", sycl::range<3>(T, nh, dv), [=](sycl::id<3> id) {
+                const size_t t = id[0], hh = id[1], d = id[2];
+                const size_t oi = (t * nh + hh) * dv + d;
+                O16[oi] = sycl::half(C[(hh * S + t) * dv + d] * sigm(G[oi]));
+            });
+        } else {   // latent -> value per head (v_b), * sigmoid(gate), to f16
             float *OL = ol, *VB = y.v_b, *G = k; sycl::half* O16 = h16;
-            Q().parallel_for(sycl::range<3>(T, nh, dv), [=](sycl::id<3> id) {
+            pf("raon L823", sycl::range<3>(T, nh, dv), [=](sycl::id<3> id) {
                 const size_t t = id[0], hh = id[1], d = id[2];
                 const float* vb = VB + (hh * dv + d) * R;
                 const float* ll = OL + (t * nh + hh) * R;
@@ -487,7 +1071,86 @@ struct Raon1Gpu::Impl {
                 O16[oi] = sycl::half(a * sigm(G[oi]));
             });
         }
-        return mm(y.wo, h16, nh * dv, branch, H, T);
+        auto eo = mm(y.wo, h16, nh * dv, branch, H, T);
+        tick("mla v + out");
+        return eo;
+    }
+
+    // The routed experts of T tokens grouped by expert: the picks' rows gathered expert-major, gate+up in one grouped XMX
+    // launch (Q4_K), SiTU, down in one grouped bank launch, then each token's picks summed with their router weights.
+    std::string moe_grouped(Layer& y, uint32_t T, const std::vector<int32_t>& hid, const std::vector<float>& hw, BankQ dk) {
+        const uint32_t H = c.hidden, F = c.expert_ffn, K = c.top_k, P = T * K;
+        std::vector<std::vector<uint32_t>> by(c.n_expert);   // picks per expert (pick = t * K + k)
+        for (uint32_t p = 0; p < P; ++p) by[uint32_t(hid[p])].push_back(p);
+        std::vector<int32_t> rowof(P), tok(P), job;
+        std::vector<float> w(P);
+        uint32_t row = 0;
+        for (uint32_t ex = 0; ex < c.n_expert; ++ex) {
+            const auto& v = by[ex];
+            for (uint32_t i = 0; i < v.size(); i += 16) {
+                const uint32_t n = std::min<uint32_t>(16, uint32_t(v.size()) - i);
+                job.insert(job.end(), {int32_t(row + i), int32_t(n), int32_t(ex), int32_t(row + i)});
+            }
+            for (uint32_t i = 0; i < v.size(); ++i) { tok[row + i] = int32_t(v[i] / K); rowof[v[i]] = int32_t(row + i); }
+            row += uint32_t(v.size());
+        }
+        for (uint32_t p = 0; p < P; ++p) w[p] = hw[p];
+        const uint32_t J = uint32_t(job.size() / 4);
+        Q().memcpy(jobs, job.data(), job.size() * 4);
+        Q().memcpy(ptok, tok.data(), P * 4);
+        Q().memcpy(prow, rowof.data(), P * 4);
+        Q().memcpy(pw, w.data(), P * 4);
+        {
+            sycl::half *A = amega, *X = x16; int32_t* tk = ptok;
+            pf("raon L864", sycl::range<2>(P, H), [=](sycl::id<2> i) { A[i[0] * H + i[1]] = X[size_t(tk[i[0]]) * H + i[1]]; });
+        }
+        const uint64_t gslot = uint64_t(y.gate_e.N) * y.gate_e.col_bytes, uoff = uint64_t(y.up_e.d - y.gate_e.d);
+        gemm_q4_K_xmx_grouped(Q(), amega, y.gate_e.d, gslot, 0, uoff, jobs, gg16, uu16, H, F, J);
+        {
+            sycl::half *G = gg16, *U = uu16, *Hh = hh16; const float be = c.situ_beta, lb = c.situ_linear_beta;
+            pf("raon L870", sycl::range<1>(size_t(P) * F), [=](sycl::id<1> i) {
+                const float gv = float(G[i]), uv = float(U[i]);
+                const float act = be * sycl::tanh(gv / be) * sigm(gv);
+                Hh[i] = sycl::half(act * (lb > 0 ? lb * sycl::tanh(uv / lb) : uv));
+            });
+        }
+        const uint64_t dslot = uint64_t(y.down_e.N) * y.down_e.col_bytes;
+        if (down_f16 && T >= kDownF16MinT && (y.down_e.dt == DType::kQ8_0 || y.down_e.dt == DType::kQ5_0)) {
+            if (!edn16) {
+                edn16 = dev<sycl::half>(size_t(c.n_expert) * F * H);
+                if (!edn16) return "raon1 gpu: out of device memory (f16 down slots; IE_RAON_DOWN_F16=0 runs without them)";
+            }
+            uint32_t r0 = 0;
+            for (uint32_t ex = 0; ex < c.n_expert; ++ex) {   // the rows are expert-major (by[] above)
+                const uint32_t m = uint32_t(by[ex].size());
+                if (m) {
+                    sycl::half* dn = edn16 + size_t(ex) * F * H;
+                    if (!dequant_q8q5_to_kn(Q(), y.down_e.dt, y.down_e.d + ex * dslot, dn, F, H)) return "raon1 gpu: f16 down decode";
+                    // rows r0 .. r0 + m; the tile overrun (< 8 rows) lands in the next expert's rows, written after it
+                    gemm_fp16(Q(), hh16 + size_t(r0) * F, dn, ed32 + size_t(r0) * H, m, H, F);
+                }
+                r0 += m;
+            }
+            float* B = branch; float* D = ed32; int32_t* ro = prow; float* pwv = pw;
+            pf("raon L894", sycl::range<2>(T, H), [=](sycl::id<2> i) {
+                const size_t t = i[0], hh = i[1];
+                float a = 0;
+                for (uint32_t k = 0; k < K; ++k) a += pwv[t * K + k] * D[size_t(ro[t * K + k]) * H + hh];
+                B[t * H + hh] += a;
+            });
+            return {};
+        }
+        qwen4_bank_gemv_grouped_tiles(Q(), dk, hh16, y.down_e.d, dslot, 0, 0, jobs, dd16, nullptr, F, H, J, 1);
+        {
+            float* B = branch; sycl::half* D = dd16; int32_t* ro = prow; float* pwv = pw;
+            pf("raon L905", sycl::range<2>(T, H), [=](sycl::id<2> i) {
+                const size_t t = i[0], hh = i[1];
+                float a = 0;
+                for (uint32_t k = 0; k < K; ++k) a += pwv[t * K + k] * float(D[size_t(ro[t * K + k]) * H + hh]);
+                B[t * H + hh] += a;
+            });
+        }
+        return {};
     }
 
     // SiTU FFN of T rows of x16: gate / up -> situ -> down, into Y (f32 [T][H]); the matrices' slices at the offsets.
@@ -498,7 +1161,7 @@ struct Raon1Gpu::Impl {
         if (e.empty()) e = mm(uw, X16, H, k, F, T, uo);
         if (!e.empty()) return e;
         float *G = q, *U = k; sycl::half* A16 = h16; const float be = c.situ_beta, lb = c.situ_linear_beta;
-        Q().parallel_for(sycl::range<1>(size_t(T) * F), [=](sycl::id<1> i) {
+        pf("raon L923", sycl::range<1>(size_t(T) * F), [=](sycl::id<1> i) {
             const float gv = G[i], uv = U[i];
             const float act = be * sycl::tanh(gv / be) * sigm(gv);
             A16[i] = sycl::half(act * (lb > 0 ? lb * sycl::tanh(uv / lb) : uv));
@@ -529,24 +1192,103 @@ struct Raon1Gpu::Impl {
         if (experts) experts->assign(size_t(n_run) * T * c.top_k, -1);
         std::vector<int32_t> hid(size_t(T) * c.top_k);
         std::vector<float> hw(size_t(T) * c.top_k);
+        if (prof) { Q().wait(); prof_t = std::chrono::steady_clock::now(); }
         for (uint32_t l = 0; l < n_run; ++l) {
             Layer& y = L[l];
             std::string e;
             const std::string at = " (layer " + std::to_string(l) + ")";
-            try { hc_pre(y.hc_fn[0], y.hc_scale[0], y.hc_base[0], T); rmsnorm(x, H, y.attn_norm, x, H, x16, H, H, T, c.eps); Q().wait_and_throw(); }
+            const bool fuse = hc_fusable() && !lout;   // a per-layer dump needs each layer's post-mix done at its end
+            try {
+                if (fuse) hc_fused(l > 0, y.hc_fn[0], y.hc_scale[0], y.hc_base[0], y.attn_norm, T);   // the previous layer's FFN post-mix first
+                else { hc_pre(y.hc_fn[0], y.hc_scale[0], y.hc_base[0], T); rmsnorm(x, H, y.attn_norm, x, H, x16, H, H, T, c.eps); }
+                check();
+            }
             catch (const sycl::exception& ex) { return std::string("raon1 gpu: hc_pre / attn_norm") + at + ": " + ex.what(); }
-            try { e = c.is_mla[l] ? mla(y, T) : rda(y, T); Q().wait_and_throw(); }
+            tick("mhc + norms");
+            try { e = c.is_mla[l] ? mla(y, T) : rda(y, T); check(); }
             catch (const sycl::exception& ex) { return std::string(c.is_mla[l] ? "raon1 gpu: mla" : "raon1 gpu: rda") + at + ": " + ex.what(); }
             if (!e.empty()) return e;
-            try { hc_post(T); hc_pre(y.hc_fn[1], y.hc_scale[1], y.hc_base[1], T); rmsnorm(x, H, y.ffn_norm, x, H, x16, H, H, T, c.eps); Q().wait_and_throw(); }
+            try {
+                if (fuse) hc_fused(true, y.hc_fn[1], y.hc_scale[1], y.hc_base[1], y.ffn_norm, T);
+                else { hc_post(T); hc_pre(y.hc_fn[1], y.hc_scale[1], y.hc_base[1], T); rmsnorm(x, H, y.ffn_norm, x, H, x16, H, H, T, c.eps); }
+                check();
+            }
             catch (const sycl::exception& ex) { return std::string("raon1 gpu: hc_post / hc_pre / ffn_norm") + at + ": " + ex.what(); }
+            tick("mhc + norms");
             try {
             if (!c.is_moe(l)) {
                 if (!(e = situ_ffn(y.gt, y.up, y.down, x16, T, branch)).empty()) return e;
+                tick("dense ffn");
             } else {
                 glm5_router_logits(Q(), x, y.gate_inp, rl, T, H, c.n_expert);
                 glm5_router_topk(Q(), rl, y.probs_b, ti, tw, c.n_expert, c.top_k, c.expert_scale, T);
                 if (!(e = situ_ffn(y.gate_s, y.up_s, y.down_s, x16, T, branch)).empty()) return e;
+                tick("moe router + shared");
+                BankQ dk1;
+                if (T == 1 && y.gate_e.dt == DType::kQ4_K && y.up_e.dt == DType::kQ4_K && y.gate_e.N % 64 == 0 && H % 256 == 0 &&
+                    qwen4_bank_kind(y.down_e.dt, y.down_e.K, dk1)) {
+                    // one token: the expert ids stay on the card. A one-item kernel writes the job lists (gate+up: every job
+                    // reads the step's activation row 0; down: job k reads SiTU row k), then one grouped launch each.
+                    const uint32_t K = c.top_k, F = c.expert_ffn;
+                    int32_t *I = ti, *Jg = jobs, *Jd = jobs + 4 * K, *J3 = jobs + 8 * K;
+                    if (eq8) {   // single-row kernels: jobs {row, slot, out row}; gate+up W4A8 in one launch, down A16 grouped GEMV
+                        st("raon expert jobs", [=] { for (uint32_t k = 0; k < K; ++k) { J3[3 * k] = 0; J3[3 * k + 1] = I[k]; J3[3 * k + 2] = int32_t(k); } });
+                        quantize_q8_1(Q(), x16, eq8, H);
+                        const uint64_t gslot = uint64_t(y.gate_e.N) * y.gate_e.col_bytes, uoff = uint64_t(y.up_e.d - y.gate_e.d);
+                        gemv_q4_K_q8_grouped_dual(Q(), eq8, y.gate_e.d, gslot, 0, uoff, J3, gg16, uu16, H, F, K);
+                        {
+                            sycl::half *G = gg16, *U = uu16, *Hh = hh16; const float be = c.situ_beta, lb = c.situ_linear_beta;
+                            pf("raon expert situ", sycl::range<1>(size_t(K) * F), [=](sycl::id<1> i) {
+                                const float gv = float(G[i]), uv = float(U[i]);
+                                Hh[i] = sycl::half(be * sycl::tanh(gv / be) * sigm(gv) * (lb > 0 ? lb * sycl::tanh(uv / lb) : uv));
+                            });
+                        }
+                        const uint64_t dslot = uint64_t(y.down_e.N) * y.down_e.col_bytes;
+                        quantize_q8_1(Q(), hh16, dq8, K * F);   // the K picks' SiTU rows, F % 32 == 0: row p = blocks p*F/32 ..
+                        if (!down_q8 || !raon1_down_q8_grouped(Q(), y.down_e.dt, dq8, y.down_e.d, dslot, J3, dd16, H, F, H, K))
+                            qwen4_bank_gemv_grouped(Q(), dk1, hh16, y.down_e.d, dslot, 0, J3, dd16, H, F, H, K);
+                    } else {
+                    st("raon L993", [=] {
+                        for (uint32_t k = 0; k < K; ++k) {
+                            Jg[4 * k] = 0; Jg[4 * k + 1] = 1; Jg[4 * k + 2] = I[k]; Jg[4 * k + 3] = int32_t(k);
+                            Jd[4 * k] = int32_t(k); Jd[4 * k + 1] = 1; Jd[4 * k + 2] = I[k]; Jd[4 * k + 3] = int32_t(k);
+                        }
+                    });
+                    const uint64_t gslot = uint64_t(y.gate_e.N) * y.gate_e.col_bytes, uoff = uint64_t(y.up_e.d - y.gate_e.d);
+                    gemm_q4_K_xmx_grouped(Q(), x16, y.gate_e.d, gslot, 0, uoff, Jg, gg16, uu16, H, F, K);
+                    {
+                        sycl::half *G = gg16, *U = uu16, *Hh = hh16; const float be = c.situ_beta, lb = c.situ_linear_beta;
+                        pf("raon L1003", sycl::range<1>(size_t(K) * F), [=](sycl::id<1> i) {
+                            const float gv = float(G[i]), uv = float(U[i]);
+                            Hh[i] = sycl::half(be * sycl::tanh(gv / be) * sigm(gv) * (lb > 0 ? lb * sycl::tanh(uv / lb) : uv));
+                        });
+                    }
+                    const uint64_t dslot = uint64_t(y.down_e.N) * y.down_e.col_bytes;
+                    qwen4_bank_gemv_grouped_tiles(Q(), dk1, hh16, y.down_e.d, dslot, 0, 0, Jd, dd16, nullptr, F, H, K, 1);
+                    }
+                    {
+                        float *B = branch, *W = tw; sycl::half* D = dd16;
+                        pf("raon L1012", sycl::range<1>(H), [=](sycl::id<1> i) {
+                            float a = 0;
+                            for (uint32_t k = 0; k < K; ++k) a += W[k] * float(D[size_t(k) * H + i[0]]);
+                            B[i] += a;
+                        });
+                    }
+                    if (experts) {   // a debug dump only: the ids to the host
+                        std::vector<int32_t> h1(K);
+                        Q().memcpy(h1.data(), ti, K * 4).wait();
+                        for (uint32_t k = 0; k < K; ++k) (*experts)[size_t(l) * c.top_k + k] = h1[k];
+                    }
+                    tick("moe experts");
+                    if (y.steer && alpha != 0.0f) {
+                        float *B = branch, *S = y.steer;
+                        pf("raon L1026", sycl::range<1>(H), [=](sycl::id<1> i) { B[i] += S[i] * alpha; });
+                    }
+                    if (!fuse) hc_post(T);   // fused: the next fused kernel (or the one after the last layer) does it
+                    check();
+                    if (lout) Q().memcpy(lout->data() + size_t(l) * T * hc * H, inp, size_t(T) * hc * H * 4);
+                    continue;
+                }
                 Q().memcpy(hid.data(), ti, hid.size() * 4);
                 Q().memcpy(hw.data(), tw, hw.size() * 4);
                 Q().wait();
@@ -555,34 +1297,63 @@ struct Raon1Gpu::Impl {
                         const uint32_t ex = uint32_t(hid[size_t(t) * c.top_k + kk]);
                         if (ex >= c.n_expert) return "raon1 gpu: router picked an expert out of range";
                         if (experts) (*experts)[(size_t(l) * T + t) * c.top_k + kk] = int32_t(ex);
+                    }
+                BankQ dk;
+                const bool grouped = T > 1 && y.gate_e.dt == DType::kQ4_K && y.up_e.dt == DType::kQ4_K && y.gate_e.N % 64 == 0 &&
+                                     H % 256 == 0 && qwen4_bank_kind(y.down_e.dt, y.down_e.K, dk);
+                if (grouped) { if (!(e = moe_grouped(y, T, hid, hw, dk)).empty()) return e; }
+                else for (uint32_t t = 0; t < T; ++t)
+                    for (uint32_t kk = 0; kk < c.top_k; ++kk) {
+                        const uint32_t ex = uint32_t(hid[size_t(t) * c.top_k + kk]);
                         const uint64_t go = uint64_t(ex) * y.gate_e.N * y.gate_e.col_bytes;
                         const uint64_t uo = uint64_t(ex) * y.up_e.N * y.up_e.col_bytes;
                         const uint64_t dof = uint64_t(ex) * y.down_e.N * y.down_e.col_bytes;
                         if (!(e = situ_ffn(y.gate_e, y.up_e, y.down_e, x16 + size_t(t) * H, 1, ye, go, uo, dof)).empty()) return e;
                         float *B = branch + size_t(t) * H, *Yv = ye; const float wv = hw[size_t(t) * c.top_k + kk];
-                        Q().parallel_for(sycl::range<1>(H), [=](sycl::id<1> i) { B[i] += wv * Yv[i]; });
+                        pf("raon L1054", sycl::range<1>(H), [=](sycl::id<1> i) { B[i] += wv * Yv[i]; });
                     }
+                tick("moe experts");
                 if (y.steer && alpha != 0.0f) {
                     float *B = branch, *S = y.steer;
-                    Q().parallel_for(sycl::range<2>(T, H), [=](sycl::id<2> i) { B[i[0] * H + i[1]] += S[i[1]] * alpha; });
+                    pf("raon L1059", sycl::range<2>(T, H), [=](sycl::id<2> i) { B[i[0] * H + i[1]] += S[i[1]] * alpha; });
                 }
             }
-            hc_post(T);
-            Q().wait_and_throw();
+            if (!fuse) hc_post(T);
+            check();
             } catch (const sycl::exception& ex) { return std::string("raon1 gpu: ffn / hc_post") + at + ": " + ex.what(); }
             if (lout) Q().memcpy(lout->data() + size_t(l) * T * hc * H, inp, size_t(T) * hc * H * 4);
+        }
+        if (hc_fusable() && !lout) hc_fused(true, nullptr, nullptr, nullptr, nullptr, T);   // the last layer's FFN post-mix
+        tick("mhc + norms");
+        if (prof && T > 1) {
+            double tot = 0;
+            for (const auto& [k2, v2] : prof_ms) tot += v2;
+            std::fprintf(stderr, "[raon1 prof] %u tokens, %.1f ms in the layers:\n", T, tot);
+            for (const auto& [k2, v2] : prof_ms) std::fprintf(stderr, "  %-26s %9.1f ms %5.1f %%\n", k2.c_str(), v2, 100.0 * v2 / tot);
+            prof_ms.clear();
+        } else if (prof && ++prof_dec_n == 32) {   // one-token calls: the sums of 32 steps
+            double tot = 0;
+            for (const auto& [k2, v2] : prof_ms) tot += v2;
+            std::fprintf(stderr, "[raon1 prof] 32 decode steps, %.2f ms a step in the layers:\n", tot / 32);
+            for (const auto& [k2, v2] : prof_ms) std::fprintf(stderr, "  %-26s %8.3f ms %5.1f %%\n", k2.c_str(), v2 / 32, 100.0 * v2 / tot);
+            prof_ms.clear();
+            prof_dec_n = 0;
         }
         if (logits && n_run == c.n_layer) {
             // the mean of the streams (last token), the final norm, the head
             float *I = inp + size_t(T - 1) * hc * H, *X = x;
-            Q().parallel_for(sycl::range<1>(H), [=](sycl::id<1> i) {
+            pf("raon L1086", sycl::range<1>(H), [=](sycl::id<1> i) {
                 float a = 0;
                 for (uint32_t s = 0; s < hc; ++s) a += I[s * H + i[0]];
                 X[i] = a * (1.0f / float(hc));
             });
             rmsnorm(x, H, out_norm, nullptr, 0, x16, H, H, 1, c.eps);
             logits->assign(c.vocab, 0.0f);
-            if (auto e = gemv_raw(Q(), x16, output, 0, y16); !e.empty()) return e;
+            if (output.c_lo) {   // the head on the c32 int-dot GEMV
+                quantize_q8_1(Q(), x16, q8buf, output.K);
+                gemv_q6k_c32_q8(Q(), q8buf, output.c_lo, static_cast<const uint8_t*>(output.c_hi), static_cast<const int8_t*>(output.c_sc),
+                                static_cast<const uint16_t*>(output.c_d), y16, output.K, output.N, 1);
+            } else if (auto e = gemv_raw(Q(), x16, output, 0, y16); !e.empty()) return e;
             float* lg = tmp;   // [T][wide] f32 scratch: the vocab goes through it in hidden-sized chunks
             for (uint32_t b0 = 0; b0 < c.vocab; b0 += H) {
                 const uint32_t n = std::min<uint32_t>(H, c.vocab - b0);

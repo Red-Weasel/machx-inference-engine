@@ -789,6 +789,12 @@ set_tests_properties(raon1_config_test PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(raon1_template_test unit/raon1_template_test.cpp)
 target_link_libraries(raon1_template_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME raon1_template_test COMMAND raon1_template_test)
+# Raon-1 mini's W8A8 / W5A8 grouped expert-down kernel against a host reference (any SYCL device; the CPU device with the
+# GPUs hidden and the portable dot build).
+add_executable(raon1_down_q8_test unit/raon1_down_q8_test.cpp)
+target_link_libraries(raon1_down_q8_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME raon1_down_q8_test COMMAND raon1_down_q8_test)
+set_tests_properties(raon1_down_q8_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(glm5_config_test unit/glm5_config_test.cpp)
 target_link_libraries(glm5_config_test PRIVATE ie_core ie_sycl_flags)

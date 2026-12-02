@@ -11,6 +11,7 @@
 // Every token of a call runs one kernel per step (no batching across experts yet): slow, simple, exact enough to compare.
 #pragma once
 
+#include "ie/dtype.hpp"
 #include "ie/raon1.hpp"
 
 #include <sycl/sycl.hpp>
@@ -24,6 +25,14 @@ namespace ie {
 
 class DeviceAllocator;
 class GgufReader;
+
+// The routed experts' down projection at one token, W8A8 (Q8_0) / W5A8 (Q5_0) over the GGUF blocks as they are: pick p of
+// jobs [P][3] {row (unused), slot, ycell} reads activation row p of x_q8 (block_q8_1x, quantize_q8_1 over [P][K], K % 32 == 0,
+// the same rule as qwen4_bank_gemv_grouped)
+// and expert `slot`'s [K, N] slice at bank + slot * slot_bytes (column n = K/32 consecutive blocks); writes
+// y[ycell * y_stride + n] (f16). Integer dots per 32-block, fp32 across blocks. False for any other type.
+bool raon1_down_q8_grouped(sycl::queue& q, DType dt, const void* x_q8, const uint8_t* bank, uint64_t slot_bytes,
+                           const int32_t* jobs, sycl::half* y, uint32_t y_stride, uint32_t K, uint32_t N, uint32_t P);
 
 class Raon1Gpu {
 public:

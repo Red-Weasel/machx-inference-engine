@@ -1,6 +1,6 @@
 // tools/raon1_run.cpp -- ie-raon1-run: Raon-1 mini on one device (include/ie/raon1_gpu.hpp), v0.
 //
-// usage: ie-raon1-run MODEL.gguf (--prompt TEXT | --ids 1,2,3) [--gen N] [--effort ALPHA] [--ctx N] [--layers N]
+// usage: ie-raon1-run MODEL.gguf (--prompt TEXT | --prompt-file F | --ids 1,2,3) [--gen N] [--effort ALPHA] [--ctx N] [--layers N]
 //                     [--out DIR] [--cpu-device]
 //   The prompt runs in one call; --gen N greedy tokens follow, one call each. --out DIR writes the prompt call's
 //   l_out.f32 [layers][T][hc][hidden], experts.i32 and (all layers) logits.f32: the files ie-raon1-ref writes.
@@ -8,6 +8,7 @@
 //   check of the kernels' results, with the GPUs hidden; needs the layers' weights in host memory as "device" memory).
 #include "ie/allocator.hpp"
 #include "ie/gguf.hpp"
+#include "ie/kernel_profiler.hpp"
 #include "ie/raon1.hpp"
 #include "ie/raon1_gpu.hpp"
 #include "ie/tokenizer.hpp"
@@ -31,17 +32,26 @@ double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock:
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: ie-raon1-run MODEL.gguf (--prompt TEXT | --ids 1,2,3) [--gen N] [--effort A] [--ctx N] [--layers N] [--out DIR] [--cpu-device]\n");
+        std::fprintf(stderr, "usage: ie-raon1-run MODEL.gguf (--prompt TEXT | --prompt-file F | --ids 1,2,3) [--gen N] [--effort A] [--ctx N] [--layers N] [--out DIR] [--cpu-device] [--warmup] [--ignore-eos] [--stepwise] [--logits-only] [--kprof N] [--piece N]\n");
         return 2;
     }
     std::string prompt, ids_s, out_dir;
-    bool have_prompt = false, cpu = false;
+    bool have_prompt = false, cpu = false, warm = false, no_eos = false, stepwise = false, logits_only = false;
     float effort = 0.0f;
-    uint32_t gen = 0, ctx = 4096, layers = 0;
+    uint32_t gen = 0, ctx = 4096, layers = 0, kprof = 0, piece = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
         if (a == "--prompt") { prompt = next(); have_prompt = true; }
+        else if (a == "--prompt-file") {   // a long prompt: the file's bytes as they are
+            FILE* f = std::fopen(next().c_str(), "rb");
+            if (!f) { std::fprintf(stderr, "cannot open the prompt file\n"); return 2; }
+            prompt.clear();
+            char buf[65536];
+            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) prompt.append(buf, n);
+            std::fclose(f);
+            have_prompt = true;
+        }
         else if (a == "--ids") ids_s = next();
         else if (a == "--gen") gen = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else if (a == "--effort") effort = std::strtof(next().c_str(), nullptr);
@@ -49,6 +59,12 @@ int main(int argc, char** argv) {
         else if (a == "--layers") layers = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else if (a == "--out") out_dir = next();
         else if (a == "--cpu-device") cpu = true;
+        else if (a == "--warmup") warm = true;
+        else if (a == "--ignore-eos") no_eos = true;
+        else if (a == "--stepwise") stepwise = true;
+        else if (a == "--logits-only") logits_only = true;
+        else if (a == "--piece") piece = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
+        else if (a == "--kprof") kprof = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     ie::GgufReader g;
@@ -85,14 +101,41 @@ int main(int argc, char** argv) {
     std::printf("\n");
     std::fflush(stdout);
 
+    const bool dumps = !out_dir.empty() && !logits_only;   // per-layer dumps (they turn the mHC fusion off)
     std::vector<float> logits, lout;
     std::vector<int32_t> ex;
+    if (warm) {   // the kernels' first launch compiles them: a short forward first, then back to position 0
+        const std::vector<int32_t> w(ids.begin(), ids.begin() + std::min<size_t>(ids.size(), 16));
+        if (auto e = m.forward(w.data(), uint32_t(w.size()), effort, nullptr); !e.empty()) { std::fprintf(stderr, "warmup: %s\n", e.c_str()); return 1; }
+        if (auto e = m.forward(w.data(), 1, effort, nullptr); !e.empty()) { std::fprintf(stderr, "warmup: %s\n", e.c_str()); return 1; }
+        m.reset();
+    }
     t0 = now_s();
-    if (auto e = m.forward(ids.data(), uint32_t(ids.size()), effort, &logits, out_dir.empty() ? nullptr : &lout, out_dir.empty() ? nullptr : &ex);
+    if (stepwise) {   // the prompt one token per call (the decode path), the dumps assembled as one call's
+        const size_t T = ids.size(), per = size_t(c.hc) * c.hidden;
+        const uint32_t L = layers ? std::min(layers, c.n_layer) : c.n_layer;
+        if (dumps) { lout.assign(size_t(L) * T * per, 0.0f); ex.assign(size_t(L) * T * c.top_k, -1); }
+        std::vector<float> lo1;
+        std::vector<int32_t> ex1;
+        for (size_t t = 0; t < T; ++t) {
+            if (auto e = m.forward(&ids[t], 1, effort, t + 1 == T ? &logits : nullptr, dumps ? &lo1 : nullptr, dumps ? &ex1 : nullptr);
+                !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+            if (dumps)
+                for (uint32_t l = 0; l < L; ++l) {
+                    std::copy_n(lo1.begin() + l * per, per, lout.begin() + (size_t(l) * T + t) * per);
+                    std::copy_n(ex1.begin() + size_t(l) * c.top_k, c.top_k, ex.begin() + (size_t(l) * T + t) * c.top_k);
+                }
+        }
+    } else if (piece && piece < ids.size()) {   // the prompt in pieces of `piece` tokens (as the server reads it); no dumps
+        for (size_t at = 0; at < ids.size(); at += piece) {
+            const uint32_t m2 = uint32_t(std::min<size_t>(piece, ids.size() - at));
+            if (auto e = m.forward(ids.data() + at, m2, effort, at + m2 == ids.size() ? &logits : nullptr); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+        }
+    } else if (auto e = m.forward(ids.data(), uint32_t(ids.size()), effort, &logits, dumps ? &lout : nullptr, dumps ? &ex : nullptr);
         !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
-    std::printf("prompt: %.2f s\n", now_s() - t0);
+    { const double s = now_s() - t0; std::printf("prompt: %.2f s (%.1f tok/s)\n", s, double(ids.size()) / s); }
     if (!out_dir.empty()) {
-        bool ok = write_file(out_dir + "/l_out.f32", lout.data(), lout.size() * 4) && write_file(out_dir + "/experts.i32", ex.data(), ex.size() * 4);
+        bool ok = !dumps || (write_file(out_dir + "/l_out.f32", lout.data(), lout.size() * 4) && write_file(out_dir + "/experts.i32", ex.data(), ex.size() * 4));
         if (!logits.empty()) ok = ok && write_file(out_dir + "/logits.f32", logits.data(), logits.size() * 4);
         if (!ok) { std::fprintf(stderr, "cannot write to %s\n", out_dir.c_str()); return 1; }
     }
@@ -106,12 +149,36 @@ int main(int argc, char** argv) {
     std::string text;
     int32_t next = int32_t(top[0]);
     t0 = now_s();
+    uint32_t made = 0;
     for (uint32_t i = 0; i < gen; ++i) {
         text += tok.decode(std::vector<int32_t>{next});
-        if (next == int32_t(tok.eos_token_id())) break;
+        ++made;
+        if (!no_eos && next == int32_t(tok.eos_token_id())) break;
         if (auto e = m.forward(&next, 1, effort, &logits); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
         next = int32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
     }
-    if (gen) std::printf("generated (%.2f tok/s): %s\n", double(gen) / (now_s() - t0), text.c_str());
+    if (kprof) {   // device time per kernel over kprof decode steps (needs IE_QUEUE_PROFILING=1)
+        ie::KernelProfiler prof;
+        ie::g_profiler = &prof;
+        prof.begin_step();
+        int32_t tk = next;
+        const double k0 = now_s();
+        for (uint32_t i = 0; i < kprof; ++i) {
+            if (auto e = m.forward(&tk, 1, effort, &logits); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+            tk = int32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        }
+        const double wall = (now_s() - k0) * 1e3 / kprof;
+        auto st = prof.harvest();
+        ie::g_profiler = nullptr;
+        std::sort(st.begin(), st.end(), [](const auto& a, const auto& b) { return a.total_ns > b.total_ns; });
+        double dev = 0;
+        uint32_t calls = 0;
+        for (const auto& x : st) { dev += x.total_ms(); calls += x.calls; }
+        std::printf("kprof: %u decode steps, wall %.2f ms a step, device busy %.2f ms a step, %.0f kernels a step\n", kprof, wall, dev / kprof, double(calls) / kprof);
+        std::printf("  %-28s %8s %10s %10s %8s\n", "kernel", "calls/st", "ms/step", "us/call", "%");
+        for (const auto& x : st)
+            std::printf("  %-28s %8.1f %10.3f %10.1f %7.1f%%\n", x.name.c_str(), double(x.calls) / kprof, x.total_ms() / kprof, x.avg_ms() * 1e3, 100.0 * x.total_ms() / dev);
+    }
+    if (gen) std::printf("generated %u tokens (%.2f tok/s): %s\n", made, double(made) / (now_s() - t0), text.c_str());
     return 0;
 }
