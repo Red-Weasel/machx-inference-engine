@@ -89,6 +89,56 @@ bool dequant_q8q5_to_kn(sycl::queue& q, DType dt, const uint8_t* W, sycl::half* 
     return false;
 }
 
+// raon1_down_q8_grouped with NC neighbouring columns a sub-group (IE_RAON_DOWN_NC): per block, each lane takes two elements
+// of each of the NC columns (NC independent loads in flight, the activation read once for all of them). Integer dots per
+// lane per block, fp32 across blocks, one sub-group sum per column (the lanes' split differs from the one-column kernel's).
+template <int NC>
+sycl::event down_q8_cols(sycl::queue& q, bool q5, const block_q8_1x* X, const uint8_t* bank, uint64_t slot_bytes,
+                         const int32_t* jobs, sycl::half* y, uint32_t y_stride, uint32_t K, uint32_t N, uint32_t P) {
+    constexpr int SG = 16;
+    const uint32_t nb = K / 32, bb = q5 ? 22u : 34u, NG = N / NC;
+    return q.parallel_for(sycl::nd_range<1>(size_t(P) * NG * SG, SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const size_t gi = it.get_group(0);
+        const uint32_t p = uint32_t(gi / NG), n0 = uint32_t(gi % NG) * NC, l = uint32_t(it.get_local_id(0));
+        const int32_t slot = jobs[3 * p + 1], cell = jobs[3 * p + 2];
+        const uint8_t* col0 = bank + uint64_t(slot) * slot_bytes + (uint64_t(n0) * nb) * bb;
+        const uint64_t cstride = uint64_t(nb) * bb;
+        const block_q8_1x* xr = X + size_t(p) * nb;
+        float acc[NC];
+        for (int c = 0; c < NC; ++c) acc[c] = 0;
+        // 2-byte loads (blocks start on even bytes: 34 / 22 bytes, slots and columns even): Q8_0 lane l takes elements 2l
+        // and 2l + 1 (one load), Q5_0 elements l and l + 16 (qs[l]) with qh as two 2-byte loads; the scale is one load.
+        for (uint32_t b = 0; b < nb; ++b) {
+            const block_q8_1x& xb = xr[b];
+            const float xd = xb.d;
+            int32_t x0, x1;
+            if (!q5) { x0 = int32_t(xb.qs[2 * l]); x1 = int32_t(xb.qs[2 * l + 1]); }
+            else { x0 = int32_t(xb.qs[l]); x1 = int32_t(xb.qs[l + 16]); }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const uint8_t* wb = col0 + uint64_t(c) * cstride + uint64_t(b) * bb;
+                const uint16_t* w16 = reinterpret_cast<const uint16_t*>(wb);
+                int32_t w0, w1;
+                if (!q5) {
+                    const uint16_t pr = w16[1 + l];   // bytes 2 + 2l, 2 + 2l + 1
+                    w0 = int32_t(int8_t(uint8_t(pr & 0xFF))); w1 = int32_t(int8_t(uint8_t(pr >> 8)));
+                } else {
+                    const uint32_t qh = uint32_t(w16[1]) | uint32_t(w16[2]) << 16;   // bytes 2..5
+                    const uint8_t qv = wb[6 + l];
+                    w0 = int32_t((qv & 0x0F) | (((qh >> l) << 4) & 0x10)) - 16;
+                    w1 = int32_t((qv >> 4) | ((qh >> (l + 12)) & 0x10)) - 16;
+                }
+                acc[c] += fp16_to_fp32(w16[0]) * xd * float(w0 * x0 + w1 * x1);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float a = sycl::reduce_over_group(it.get_sub_group(), acc[c], sycl::plus<float>());
+            if (l == 0) y[size_t(cell) * y_stride + n0 + c] = sycl::half(a);
+        }
+    });
+}
+
 }  // namespace
 
 bool raon1_down_q8_grouped(sycl::queue& q, DType dt, const void* x_q8, const uint8_t* bank, uint64_t slot_bytes,
@@ -101,6 +151,14 @@ bool raon1_down_q8_grouped(sycl::queue& q, DType dt, const void* x_q8, const uin
     const uint32_t nb = K / 32, bb = dt == DType::kQ8_0 ? 34u : 22u;
     const bool q5 = dt == DType::kQ5_0;
     const auto* X = static_cast<const block_q8_1x*>(x_q8);
+    static const int nc = [] { const char* v = std::getenv("IE_RAON_DOWN_NC"); return v ? std::atoi(v) : 4; }();   // 4 columns: 1.96 -> 1.74 ms a step; 1 = one column
+    if ((nc == 2 || nc == 4 || nc == 8) && N % uint32_t(nc) == 0) {
+        sycl::event e2 = nc == 2 ? down_q8_cols<2>(q, q5, X, bank, slot_bytes, jobs, y, y_stride, K, N, P)
+                       : nc == 4 ? down_q8_cols<4>(q, q5, X, bank, slot_bytes, jobs, y, y_stride, K, N, P)
+                                 : down_q8_cols<8>(q, q5, X, bank, slot_bytes, jobs, y, y_stride, K, N, P);
+        if (g_profiler) g_profiler->push("raon down q8 grouped", e2, q);
+        return true;
+    }
     auto e = q.parallel_for(sycl::nd_range<1>(size_t(P) * N * SG, SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const size_t gi = it.get_group(0);
         const uint32_t p = uint32_t(gi / N), n = uint32_t(gi % N), l = uint32_t(it.get_local_id(0));
