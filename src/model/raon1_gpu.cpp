@@ -472,6 +472,12 @@ struct Raon1Gpu::Impl {
     static constexpr uint32_t kFdMinPos = 256;   // up to this many positions the per-head kernel is cheaper (measured ~3 % at 12)   // Raon-1 mini's 40 heads; other counts use the old kernel
     float *fd_m = nullptr, *fd_l = nullptr, *fd_o = nullptr;   // [chunk][64]; [chunk][64][512]
     const bool flash_dec = [] { const char* v = std::getenv("IE_RAON_FLASH_DEC"); return !(v && *v == '0'); }();
+    // Flash decoding's kernel A on the XMX units (IE_RAON_FD_XMX=0: the vector kernel) -- a work-group per chunk of whole 64-key
+    // blocks (at most kFdxChunks chunks), all 40 heads padded to 48: per block S^T = Kblk . Q^T over 576 dims, the online
+    // softmax, O += P . Vblk over the 512 latent dims (the prompt flash pass's tile body, with "key < the chunk's end" as the
+    // mask); the partials go to kernel B as before. The chunk rule is computed on the card (graphs).
+    const bool fd_xmx = [] { const char* v = std::getenv("IE_RAON_FD_XMX"); return !(v && *v == '0'); }();   // 32K decode 37.7 -> 62.0 tok/s
+    static constexpr uint32_t kFdxChunks = 256;
     sycl::half* abs_a = nullptr;   // [nh][maxT][<= R] per-head GEMM inputs (rows padded: gemm_fp16's tile overrun stays in a head's slab)
     float* abs_c = nullptr;        // [nh][maxT][<= R] outputs
     uint32_t maxT = 0;
@@ -776,8 +782,12 @@ struct Raon1Gpu::Impl {
                     }
                 }
                 if (e.empty()) {
-                    y.cache = dev<sycl::half>(size_t(max_ctx) * (c.kv_rank + c.rope_dims));
+                    // + 64 rows, all zero: the XMX flash decoding reads whole 64-key blocks (rows past the chunk are masked, so
+                    // they only need to be finite)
+                    const size_t cn = size_t(max_ctx + 64) * (c.kv_rank + c.rope_dims);
+                    y.cache = dev<sycl::half>(cn);
                     if (!y.cache) e = "raon1 gpu: out of device memory (MLA cache)";
+                    else Q().memset(y.cache, 0, cn * 2).wait();
                 }
             }
             if (!c.is_moe(l)) {
@@ -1395,6 +1405,152 @@ struct Raon1Gpu::Impl {
     }
 
     // ---- MLA (absorbed, no RoPE) -------------------------------------------------------------------------------------
+    static constexpr size_t kFdxSlm = size_t(576) * 48 * 2 + size_t(64) * 48 * 4 + size_t(48) * 64 * 2 + 256 * 4 + 4 * 48 * 4;
+    bool mla_fdx_slm_ok() {
+        static const bool ok = Q().get_device().get_info<sycl::info::device::local_mem_size>() >= kFdxSlm + 1024;
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "[raon1] flash decoding kernel A: %s\n", ok ? "XMX (IE_RAON_FD_XMX)" : "vector (not enough local memory for XMX)"); }
+        return ok;
+    }
+    // Flash decoding's kernel A on the XMX units (see fd_xmx). Chunk ck of chx keys (chx = max(64, 64 * ceil(n / (64 * FDX)))):
+    // keys j0 .. j1 - 1, j1 = min(n, j0 + chx), in 64-key blocks; writes the chunk's running max / sum per head to fd_m / fd_l and
+    // its unnormalized O [40][512] to fd_o, the layout kernel B merges.
+    void mla_fdx_a(const sycl::half* cache, const float* Qf, const float* QL, uint32_t nn, uint32_t nk, float scaling, uint32_t ngrp) {
+        namespace mat = sycl::ext::oneapi::experimental::matrix;
+        namespace imat = sycl::ext::intel::experimental::matrix;
+        constexpr int SG = 16, TM = 8, TN = 16, TK = 16;
+        constexpr uint32_t HT = 48, KB = 64, DK = 576, DV = 512, WG = 256, NH = 40, FDX = kFdxChunks;
+        constexpr int CT = HT / TN, MR = HT / TM, NC = 2, DC = DV / 16, LPH = 4, KPL = KB / LPH;
+        constexpr float kNegInf = -INFINITY;
+        float *FM = fd_m, *FL = fd_l, *FO = fd_o;
+        const int32_t* DP = d_pos;
+        sb("raon mla flash A xmx", [&](sycl::handler& h) {
+            sycl::local_accessor<sycl::half, 1> Qt(sycl::range<1>(size_t(DK) * HT), h);
+            sycl::local_accessor<float, 1> St(sycl::range<1>(size_t(KB) * HT), h);
+            sycl::local_accessor<sycl::half, 1> Pm(sycl::range<1>(size_t(HT) * KB), h);
+            sycl::local_accessor<float, 1> red(sycl::range<1>(WG), h);
+            sycl::local_accessor<float, 1> mrun(sycl::range<1>(HT), h), lrun(sycl::range<1>(HT), h), alpha(sycl::range<1>(HT), h),
+                mnew(sycl::range<1>(HT), h);
+            h.parallel_for(sycl::nd_range<1>(size_t(ngrp) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                const uint32_t ck = uint32_t(it.get_group(0)), lid = uint32_t(it.get_local_id(0));
+                const uint32_t n = uint32_t(DP[0]) + 1, chx = sycl::max(64u, (n + 64 * FDX - 1) / (64 * FDX) * 64), nck = (n + chx - 1) / chx;
+                if (ck >= nck) return;   // the whole group
+                const uint32_t j0 = ck * chx, j1 = sycl::min(n, j0 + chx);
+                auto sg = it.get_sub_group();
+                const uint32_t s = uint32_t(sg.get_group_linear_id());
+                auto grp = it.get_group();
+                for (uint32_t i = lid; i < HT * DK; i += WG) {   // Q^T [DK][HT]: latent query (512) | the 64 extra dims; pad heads 0
+                    const uint32_t hh = i / DK, k = i % DK;
+                    float v = 0.0f;
+                    if (hh < NH) v = k < 512 ? QL[size_t(hh) * 512 + k] : Qf[size_t(hh) * nk + nn + (k - 512)];
+                    Qt[k * HT + hh] = sycl::half(v);
+                }
+                if (lid < HT) { mrun[lid] = kNegInf; lrun[lid] = 0.f; }
+                mat::joint_matrix<sycl::sub_group, float, mat::use::accumulator, TM, TN> acc[MR][NC];
+#pragma unroll
+                for (int mr = 0; mr < MR; ++mr)
+#pragma unroll
+                    for (int nc = 0; nc < NC; ++nc) mat::joint_matrix_fill(sg, acc[mr][nc], 0.0f);
+                const uint32_t hh = lid % HT, jj = lid / HT;
+                sycl::group_barrier(grp);
+                for (uint32_t n0 = j0; n0 < j1; n0 += KB) {
+                    const sycl::half* kblk = cache + size_t(n0) * DK;
+                    for (uint32_t tile = s; tile < 8u * CT; tile += 16) {
+                        const uint32_t rt = tile / CT, ct = tile % CT;
+                        mat::joint_matrix<sycl::sub_group, float, mat::use::accumulator, TM, TN> sacc;
+                        mat::joint_matrix_fill(sg, sacc, 0.0f);
+                        const sycl::half* kbase = kblk + size_t(rt * TM) * DK;
+#pragma unroll 4
+                        for (uint32_t kk = 0; kk < DK; kk += TK) {
+                            mat::joint_matrix<sycl::sub_group, sycl::half, mat::use::a, TM, TK, mat::layout::row_major> a_tile;
+                            mat::joint_matrix_load(sg, a_tile,
+                                sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                                    const_cast<sycl::half*>(kbase + kk)), DK);
+                            mat::joint_matrix<sycl::sub_group, sycl::half, mat::use::b, TK, TN, mat::layout::row_major> b_tile;
+                            mat::joint_matrix_load(sg, b_tile, Qt.template get_multi_ptr<sycl::access::decorated::no>() + kk * HT + ct * TN, HT);
+                            mat::joint_matrix_mad(sg, sacc, a_tile, b_tile, sacc);
+                        }
+                        imat::joint_matrix_apply(sg, sacc, [&](float& v, size_t r, size_t cc) { St[(rt * TM + r) * HT + ct * TN + cc] = v; });
+                    }
+                    sycl::group_barrier(grp);
+                    float sc[KPL];
+                    float bm = kNegInf;
+                    if (jj < uint32_t(LPH)) {
+#pragma unroll
+                        for (int r = 0; r < KPL; ++r) {
+                            const uint32_t row = jj * KPL + uint32_t(r);
+                            sc[r] = (n0 + row < j1) ? St[row * HT + hh] * scaling : kNegInf;
+                            bm = sycl::fmax(bm, sc[r]);
+                        }
+                    }
+                    red[lid] = bm;
+                    sycl::group_barrier(grp);
+                    if (lid < HT) {
+                        float m8 = kNegInf;
+#pragma unroll
+                        for (int j = 0; j < LPH; ++j) m8 = sycl::fmax(m8, red[j * HT + lid]);
+                        const float m_old = mrun[lid], m_n = sycl::fmax(m_old, m8);
+                        mnew[lid] = m_n;
+                        alpha[lid] = (m_old == kNegInf) ? 0.f : sycl::exp(m_old - m_n);
+                    }
+                    sycl::group_barrier(grp);
+                    {
+                        float ps = 0.f;
+                        if (jj < uint32_t(LPH)) {
+                            const float m_n = mnew[hh];
+#pragma unroll
+                            for (int r = 0; r < KPL; ++r) {
+                                const uint32_t row = jj * KPL + uint32_t(r);
+                                const float e = (sc[r] > kNegInf) ? sycl::exp(sc[r] - m_n) : 0.f;
+                                Pm[hh * KB + row] = sycl::half(e);
+                                ps += e;
+                            }
+                        }
+                        red[lid] = ps;
+                    }
+                    sycl::group_barrier(grp);
+                    if (lid < HT) {
+                        float l8 = 0.f;
+#pragma unroll
+                        for (int j = 0; j < LPH; ++j) l8 += red[j * HT + lid];
+                        lrun[lid] = lrun[lid] * alpha[lid] + l8;
+                        mrun[lid] = mnew[lid];
+                    }
+#pragma unroll
+                    for (int mr = 0; mr < MR; ++mr)
+#pragma unroll
+                        for (int nc = 0; nc < NC; ++nc)
+                            imat::joint_matrix_apply(sg, acc[mr][nc], [&](float& v, size_t r, size_t) { v *= alpha[mr * TM + r]; });
+#pragma unroll
+                    for (uint32_t kk = 0; kk < KB; kk += TK) {
+                        mat::joint_matrix<sycl::sub_group, sycl::half, mat::use::b, TK, TN, mat::layout::row_major> b_tile[NC];
+#pragma unroll
+                        for (int nc = 0; nc < NC; ++nc)
+                            mat::joint_matrix_load(sg, b_tile[nc],
+                                sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                                    const_cast<sycl::half*>(kblk + size_t(kk) * DK + s * DC + nc * TN)), DK);
+#pragma unroll
+                        for (int mr = 0; mr < MR; ++mr) {
+                            mat::joint_matrix<sycl::sub_group, sycl::half, mat::use::a, TM, TK, mat::layout::row_major> a_tile;
+                            mat::joint_matrix_load(sg, a_tile, Pm.template get_multi_ptr<sycl::access::decorated::no>() + (mr * TM) * KB + kk, KB);
+#pragma unroll
+                            for (int nc = 0; nc < NC; ++nc) mat::joint_matrix_mad(sg, acc[mr][nc], a_tile, b_tile[nc], acc[mr][nc]);
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                }
+                if (lid < NH) { FM[size_t(ck) * 64 + lid] = mrun[lid]; FL[size_t(ck) * 64 + lid] = lrun[lid]; }
+#pragma unroll
+                for (int mr = 0; mr < MR; ++mr)
+#pragma unroll
+                    for (int nc = 0; nc < NC; ++nc)
+                        imat::joint_matrix_apply(sg, acc[mr][nc], [&](float& v, size_t r, size_t cc) {
+                            const uint32_t head = uint32_t(mr * TM) + uint32_t(r);
+                            if (head < NH) FO[(size_t(ck) * 64 + head) * DV + s * DC + nc * TN + cc] = v;
+                        });
+            });
+        });
+    }
     std::string mla(Layer& y, uint32_t T) {
         const uint32_t H = c.hidden, nh = c.n_head, R = c.kv_rank, nr = c.rope_dims, nk = c.key_mla, nn = nk - nr, dv = c.value_mla;
         const uint32_t KV = R + nr, QR = c.q_rank, p0 = pos;
@@ -1489,6 +1645,12 @@ struct Raon1Gpu::Impl {
             const uint32_t NH = nh;
             const int32_t* DP = d_pos;   // the kernels size the chunks from the card's position (the same rule as above)
             const uint32_t ngrp = recording ? FDC : nck;   // a recorded graph launches every chunk; the unused ones return
+            const bool xr = fd_xmx && mla_fdx_slm_ok();
+            constexpr uint32_t FDX = kFdxChunks;
+            if (xr) {
+                const uint32_t chx = std::max<uint32_t>(64, (n + 64 * FDX - 1) / (64 * FDX) * 64), nckx = (n + chx - 1) / chx;
+                mla_fdx_a(cache, Qf, QL, nn, nk, scale, recording ? FDX : nckx);
+            } else
             sb("raon mla flash A", [&](sycl::handler& h) {
                 sycl::local_accessor<sycl::half, 1> ks(sycl::range<1>(SUB * KVc), h);
                 sycl::local_accessor<float, 1> ps(sycl::range<1>(64 * SUB), h);
@@ -1554,7 +1716,9 @@ struct Raon1Gpu::Impl {
             });
             pf("raon mla flash B", sycl::nd_range<1>(size_t(NH) * WG, WG), [=](sycl::nd_item<1> it) {
                 const uint32_t hh = uint32_t(it.get_group(0)), l = uint32_t(it.get_local_id(0));
-                const uint32_t n = uint32_t(DP[0]) + 1, chn = ((n + FDC - 1) / FDC + 31) / 32 * 32, nck = (n + chn - 1) / chn;
+                const uint32_t n = uint32_t(DP[0]) + 1;
+                const uint32_t chn = xr ? sycl::max(64u, (n + 64 * FDX - 1) / (64 * FDX) * 64) : ((n + FDC - 1) / FDC + 31) / 32 * 32;
+                const uint32_t nck = (n + chn - 1) / chn;
                 float M = -INFINITY;
                 for (uint32_t ck = 0; ck < nck; ++ck) M = sycl::fmax(M, FM[size_t(ck) * 64 + hh]);
                 float L2 = 0, o0 = 0, o1 = 0;

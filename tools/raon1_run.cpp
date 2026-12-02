@@ -18,6 +18,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 namespace {
@@ -54,6 +56,11 @@ int main(int argc, char** argv) {
             have_prompt = true;
         }
         else if (a == "--ids") ids_s = next();
+        else if (a == "--ids-file") {   // the same comma-separated list, from a file (long prompts exceed one argument's limit)
+            std::ifstream f(next());
+            std::stringstream ss; ss << f.rdbuf(); ids_s = ss.str();
+            while (!ids_s.empty() && (ids_s.back() == '\n' || ids_s.back() == ' ')) ids_s.pop_back();
+        }
         else if (a == "--gen") gen = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else if (a == "--effort") effort = std::strtof(next().c_str(), nullptr);
         else if (a == "--ctx") ctx = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
