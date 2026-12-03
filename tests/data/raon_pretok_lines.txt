@@ -1,0 +1,132 @@
+Hello world
+Hello  world
+Hello world.
+ Hello world
+hello world how are you today
+It's a dog's life, isn't it? I'd say we'll see.
+The quick brown fox jumps over the lazy dog!
+e-mail: someone@example.com; URL https://example.org/a/b?c=1&d=2#frag
+C:\\Users\\name\\file.txt
+a/b/c//d
+end/\n
+x!!\r\n
+(nested [brackets] {braces})
+"quoted" 'single' `back`
+~tilde~ ^caret^ |pipe| $dollar$ %percent% +plus+ <angle> =eq=
+1
+12
+123
+1234
+12345
+123456
+1234567
+1234567890
+a1234b
+3.14159
+1,000,000
+v2.0.1
+year 2026 and 10000 items
+007 agent
+１２３４５
+٣٤٥٦
+x² + y³ = z⁴
+½ ¼ ¾ Ⅻ ⑳
+\t
+  
+a  b
+a   b
+a \n b
+line1\nline2\n\nline3
+\n\n\n
+  \n  
+a\r\nb
+trailing   
+tab\tseparated\tvalues
+nbsp here
+ideo　space
+em space
+line sep
+next
+def foo(x):\n    return x / 2\n
+for (int i = 0; i < n; ++i) { sum += a[i]; }
+#include <vector>\nint main() {}
+if x == 1 and y != 2:\n\tpass
+SELECT * FROM t WHERE id = 42;
+const f = (a, b) => a ?? b;
+  // comment\n
+안녕하세요
+안녕하세요 세계
+안녕하세요, 세계!
+한국어 텍스트와 English 단어
+가격은 12345원입니다.
+크래프톤 라온 모델
+ㄱㄴㄷ ㅏㅑㅓ
+中文测试
+你好，世界！
+我爱北京天安门。
+日本語のテキスト
+ひらがな カタカナ 漢字
+東京タワーは333メートル
+中文and English混合
+English 中文
+abc中def
+word ひらがな
+한국 中国
+カタカナ and ひらがな
+Ünïcode 漢字
+x中
+中x
+the 東京 tower
+x中国AI
+中国AI
+ 中文
+ｶﾀｶﾅ半角
+㐀 extension A
+𠀀𠀁 extension B
+龦 龥 龧
+「引用」と『二重』
+Привет, мир!
+Γειά σου Κόσμε
+مرحبا بالعالم
+שָׁלוֹם עוֹלָם
+नमस्ते दुनिया
+สวัสดีชาวโลก
+Xin chào thế giới
+Ελληνικά ἀρχαῖα
+ქართული
+Հայերեն
+école
+Café
+ñ
+ō
+ǟ
+q̣̇
+q̣̇
+Å
+Å ngstrom
+Ωhm
+각
+가 나
+क़
+क़
+̈́
+ṩ
+ẛ̣
+x́́
+1́
+ ́
+!́
+́start
+à̖̀
+Ą̊
+Ǻ
+Việt Nam
+emoji 😀👍🏽
+family 👨‍👩‍👧‍👦
+flag 🇰🇷🇯🇵
+heart ❤️
+zero​width
+soft­hyphen
+rtl ‮abc‬
+<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n
+<think>\nreasoning\n</think>\n\nanswer

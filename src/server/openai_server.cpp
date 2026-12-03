@@ -352,7 +352,7 @@ int run_openai_server(Engine& eng, const std::string& model_id,
             // (P4 B35: and a Qwen thinking template's, whose text now shows the tag)
             const bool separate_thinking_ns =
                 (eng.arch() == ModelArch::kDeepSeek4 || eng.arch() == ModelArch::kGlm5Next || eng.arch() == ModelArch::kDeepSeek41 || eng.arch() == ModelArch::kMimo26 ||
-                 eng.arch() == ModelArch::kLaguna || eng.arch() == ModelArch::kLing32 || eng.arch() == ModelArch::kInkling || eng.arch() == ModelArch::kHy4Flash ||
+                 eng.arch() == ModelArch::kLaguna || eng.arch() == ModelArch::kLing32 || eng.arch() == ModelArch::kRaon1 || eng.arch() == ModelArch::kInkling || eng.arch() == ModelArch::kHy4Flash ||
                  eng.arch() == ModelArch::kXing4 || eng.arch() == ModelArch::kInkling2 ||
                  eng.chatml_thinking())
                 && cr.enable_thinking;
@@ -514,6 +514,7 @@ int run_openai_server(Engine& eng, const std::string& model_id,
                 const bool mimo = (eng.arch() == ModelArch::kMimo26);   // the engine parses MiMo's XML tool calls (docs/mimo26 P3b)
                 const bool structured = ds4 || eng.arch() == ModelArch::kGlm5Next || eng.arch() == ModelArch::kDeepSeek41 || mimo ||
                                         eng.arch() == ModelArch::kLaguna || eng.arch() == ModelArch::kLing32 ||   // GLM's tool-call format, parsed by the engine
+                                        eng.arch() == ModelArch::kRaon1 ||     // Qwen's XML tool calls, parsed by the engine
                                         eng.arch() == ModelArch::kInkling ||  // its stream translated to </think> / <tool_call>
                                         eng.arch() == ModelArch::kHy4Flash ||  // its tags streamed in GLM's spelling, parsed by the engine
                                         eng.arch() == ModelArch::kXing4 ||     // the same

@@ -34,7 +34,7 @@ bool server_supports_arch(ModelArch arch) noexcept {
         case ModelArch::kGemma4: case ModelArch::kGptOss:
         case ModelArch::kDeepSeek4: case ModelArch::kQwen4Exp:
         case ModelArch::kGlm5Next: case ModelArch::kDeepSeek41: case ModelArch::kMimo26:
-        case ModelArch::kLaguna: case ModelArch::kLing32: case ModelArch::kInkling: case ModelArch::kHy4Flash: case ModelArch::kXing4: case ModelArch::kInkling2: return true;
+        case ModelArch::kLaguna: case ModelArch::kLing32: case ModelArch::kInkling: case ModelArch::kHy4Flash: case ModelArch::kXing4: case ModelArch::kInkling2: case ModelArch::kRaon1: return true;
         default: return false;
     }
 }
@@ -202,7 +202,7 @@ std::string server_capabilities_json(const std::string& model_path) {
         arch == ModelArch::kQwen35Dense || arch == ModelArch::kQwen3Next ||
         arch == ModelArch::kGemma4 || arch == ModelArch::kQwen4Exp ||
         arch == ModelArch::kDeepSeek4 || arch == ModelArch::kDeepSeek41 || arch == ModelArch::kMimo26 ||
-        arch == ModelArch::kLaguna || arch == ModelArch::kLing32 || arch == ModelArch::kInkling || arch == ModelArch::kGlm5Next || arch == ModelArch::kHy4Flash ||
+        arch == ModelArch::kLaguna || arch == ModelArch::kLing32 || arch == ModelArch::kRaon1 || arch == ModelArch::kInkling || arch == ModelArch::kGlm5Next || arch == ModelArch::kHy4Flash ||
         arch == ModelArch::kXing4 || arch == ModelArch::kInkling2;
     // v0.2.21: the 35B-A3B class (lookup drafts on the request lanes, P4 B55) and Flash-Next (lookup drafts at one lane, B56; its
     // MTP head only with a --spec-head path, B63) take --spec too, so a client's load screen can offer it.

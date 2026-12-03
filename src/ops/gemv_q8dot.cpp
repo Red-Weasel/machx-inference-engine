@@ -895,6 +895,67 @@ sycl::event gemv_q4_K_q8_grouped_tiles(sycl::queue& q,
 // lane lattice, same block loop, same subgroup reduce) -> every output is
 // bit-identical to the solo call the decode body would have made. Exists to
 // kill the verify launch storm (54 gemv + 27 gather launches/layer -> 1).
+// gemv_q4_K_q8_grouped_dual with the column's block count NBC fixed at compile time (Raon-1 mini: K = 2560 -> 10) and the
+// weights addressed as bytes: the same lattice, loads and sums in the same order (bit-identical outputs), ~14 % less
+// device time on a B70 in raon1_gateup_bench (GB5). On by default; IE_RAON_GATEUP_FIXED=0 turns it off.
+template <uint32_t NBC>
+static sycl::event gemv_q4_K_q8_grouped_dual_fixed(sycl::queue& q, const void* x_q8, const uint8_t* slot_base,
+                                                   uint64_t slot_bytes, uint64_t gate_off, uint64_t up_off,
+                                                   const int32_t* jobs, sycl::half* g_out, sycl::half* u_out,
+                                                   uint32_t N, uint32_t P, const std::vector<sycl::event>& deps) {
+    constexpr int SG_SIZE = 16, N_PER_WG = 32, WG_ITEMS = N_PER_WG * SG_SIZE;
+    constexpr uint32_t q8_blocks = NBC * 8, BB = sizeof(block_q4_K);
+    static_assert(BB == 144, "block_q4_K is 144 bytes");
+    const auto* X8 = static_cast<const block_q8_1x*>(x_q8);
+    const uint32_t n_wgs = (N + N_PER_WG - 1) / N_PER_WG;
+    return ie::ps(q, "gemv_q4k_q8_grp", [&](sycl::handler& h) {
+        h.depends_on(deps);
+        sycl::local_accessor<uint32_t, 1> q8s(q8_blocks * 8, h);
+        sycl::local_accessor<float, 1>    q8d(q8_blocks, h);
+        h.parallel_for(sycl::nd_range<1>(uint64_t(P) * 2 * n_wgs * WG_ITEMS, WG_ITEMS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const uint32_t lid = uint32_t(it.get_local_id(0)), gid = uint32_t(it.get_group(0));
+            const uint32_t p = gid / (2 * n_wgs), rem = gid % (2 * n_wgs);
+            const bool is_up = rem >= n_wgs;
+            const uint32_t wgid = is_up ? rem - n_wgs : rem, sg_id = lid / SG_SIZE, lane = lid % SG_SIZE;
+            const uint32_t vt = uint32_t(jobs[p * 3 + 0]), slot = uint32_t(jobs[p * 3 + 1]);
+            const block_q8_1x* xrow = X8 + uint64_t(vt) * q8_blocks;
+            for (uint32_t i = lid; i < q8_blocks * 8; i += WG_ITEMS) q8s[i] = reinterpret_cast<const uint32_t*>(xrow[i / 8].qs)[i % 8];
+            for (uint32_t i = lid; i < q8_blocks; i += WG_ITEMS) q8d[i] = xrow[i].d;
+            sycl::group_barrier(it.get_group());
+            const uint32_t n = wgid * N_PER_WG + sg_id;
+            if (n >= N) return;
+            const int sub = int(lane) >> 1, half = int(lane) & 1, g = sub >> 1, hi_nib = sub & 1;
+            const int qs_off = g * 32 + half * 16, out_off = g * 64 + hi_nib * 32 + half * 16, q4_shift = hi_nib ? 4 : 0;
+            const uint8_t* col = slot_base + uint64_t(slot) * slot_bytes + (is_up ? up_off : gate_off) + uint64_t(n) * NBC * BB;
+            float acc = 0.f;
+            for (uint32_t b = 0; b < NBC; ++b) {
+                const auto hdr = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(col + b * BB);
+                const auto qv  = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(col + b * BB + 16 + qs_off);
+                const auto hsc = [&](int j) { return uint8_t(hdr[1 + (j >> 2)] >> ((j & 3) * 8)); };
+                uint8_t s_raw, m_raw;
+                if (sub < 4) { s_raw = hsc(sub) & 0x3F; m_raw = hsc(sub + 4) & 0x3F; }
+                else { s_raw = (hsc(sub + 4) & 0x0F) | ((hsc(sub - 4) >> 6) << 4); m_raw = (hsc(sub + 4) >> 4) | ((hsc(sub) >> 6) << 4); }
+                const float d4  = dev_fp16_to_fp32(uint16_t(hdr[0] & 0xFFFFu)) * float(s_raw);
+                const float dm4 = dev_fp16_to_fp32(uint16_t(hdr[0] >> 16))     * float(m_raw);
+                const uint32_t q8_base = b * 256 + uint32_t(out_off), q8_blk = q8_base / 32, q8_word = (q8_base % 32) / 4;
+                int32_t idot = 0, isum = 0;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const uint32_t nib = (qv[w] >> q4_shift) & 0x0F0F0F0Fu;
+                    const int32_t  q8w = int32_t(q8s[q8_blk * 8 + q8_word + w]);
+                    idot = ie::dp4a_us(nib, q8w, idot);
+                    isum = ie::dp4a_us(0x01010101u, q8w, isum);
+                }
+                const float d8 = q8d[q8_blk];
+                acc += d4 * d8 * float(idot) - dm4 * d8 * float(isum);
+            }
+            acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
+            if (lane == 0) (is_up ? u_out : g_out)[uint64_t(p) * N + n] = sycl::half(acc);
+        });
+    });
+}
+
 sycl::event gemv_q4_K_q8_grouped_dual(sycl::queue& q,
                          const void* x_q8,
                          const uint8_t* slot_base, uint64_t slot_bytes,
@@ -902,7 +963,10 @@ sycl::event gemv_q4_K_q8_grouped_dual(sycl::queue& q,
                          const int32_t* jobs,
                          sycl::half* g_out, sycl::half* u_out,
                          uint32_t K, uint32_t N, uint32_t P,
-                         const std::vector<sycl::event>& deps) {
+                         const std::vector<sycl::event>& deps, int fixed) {
+    static const bool fixed_env = [] { const char* v = std::getenv("IE_RAON_GATEUP_FIXED"); return !(v && *v == '0'); }();
+    if ((fixed < 0 ? fixed_env : fixed > 0) && K == 2560)
+        return gemv_q4_K_q8_grouped_dual_fixed<10>(q, x_q8, slot_base, slot_bytes, gate_off, up_off, jobs, g_out, u_out, N, P, deps);
     constexpr int SG_SIZE  = 16;
     constexpr int N_PER_WG = 32;
     constexpr int WG_ITEMS = N_PER_WG * SG_SIZE;        // 512
