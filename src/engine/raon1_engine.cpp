@@ -328,8 +328,7 @@ GenerateResult raon1_run_lanes(Raon1Bundle& b, const std::vector<int32_t>& ids, 
         } else { b.model.reset(); live.clear(); r.cache_source = "none"; }
     }
     auto release = [&] {
-        { std::lock_guard<std::mutex> lk(S.mu); S.slots[lane] = Raon1Sched::Slot{}; }
-        S.cv.notify_all();
+        { Raon1Sched::Turn turn(S); S.slots[lane] = Raon1Sched::Slot{}; }   // a turn too: a plain lock waited for the other lanes to finish
     };
     r.cached_tokens = start;
     const auto t_pf = std::chrono::steady_clock::now();
