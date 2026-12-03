@@ -11,6 +11,7 @@
 #include "ie/ops.hpp"
 #include "ie/quant_blocks.hpp"
 #include "ie/dp4a_native.hpp"
+#include "ie/gemv_q8_soa_v2.hpp"
 
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include "ie/qwen4_bank.hpp"
@@ -675,6 +676,7 @@ struct Raon1Gpu::Impl {
             }
         }
         q8buf = dev<uint8_t>(size_t(kmax / 32) * sizeof(block_q8_1x));
+        q8rows = dev<uint8_t>(size_t(kMaxLaneRows) * (kmax / 32) * sizeof(block_q8_1x));
         if (kmax && !q8buf) return "raon1 gpu: out of device memory (q8 row)";
         return {};
     }
@@ -810,8 +812,8 @@ struct Raon1Gpu::Impl {
         if (e.empty() && dense_f16) e = make_f16_copies();
         if (e.empty() && use_c32) e = make_c32_copies();
         if (e.empty() && expert_gemv) {
-            eq8 = dev<uint8_t>(size_t(c.hidden / 32) * sizeof(block_q8_1x));
-            dq8 = dev<uint8_t>(size_t(c.top_k) * (c.expert_ffn / 32) * sizeof(block_q8_1x));
+            eq8 = dev<uint8_t>(size_t(kMaxLaneRows) * (c.hidden / 32) * sizeof(block_q8_1x));                   // (lanes: up to 16 rows)
+            dq8 = dev<uint8_t>(size_t(kMaxLaneRows) * c.top_k * (c.expert_ffn / 32) * sizeof(block_q8_1x));
             if (!eq8 || !dq8) e = "raon1 gpu: out of device memory (expert q8 rows)";
         }
         if (e.empty() && down_soa_on && expert_gemv && down_q8 && eq8) {
@@ -843,6 +845,15 @@ struct Raon1Gpu::Impl {
     };
     std::vector<LaneState> lanes;
     uint32_t cur_lane = 0;
+    // Lanes mode (forward_lanes): row r of the call is one token of lane row_lane[r] at position row_pos[r]; the layers' state
+    // parts (conv tails, recurrence, MLA cache store and attention) run per row on that lane's buffers, the rest on all rows.
+    static constexpr uint32_t kMaxLaneRows = 16;
+    std::vector<uint32_t> row_lane, row_pos;
+    int32_t* d_posv = nullptr;          // [kMaxLaneRows] the rows' positions on the card
+    void* q8rows = nullptr;             // [kMaxLaneRows] rows of quantize_q8_1 output (the batched GEMVs)
+    sycl::half* ylog16 = nullptr;       // [kMaxLaneRows][vocab] the rows' head outputs
+    float* lg_rows = nullptr;           // [kMaxLaneRows][vocab] as f32
+    bool lanes_on() const { return !row_lane.empty(); }
     void lanes_init() {   // lane 0 = the buffers the load allocated
         LaneState z;
         for (auto& y : L) { z.conv.push_back(y.conv_state); z.S.push_back(y.S); z.cache.push_back(y.cache); }
@@ -993,9 +1004,23 @@ struct Raon1Gpu::Impl {
         if (!q8_reuse) q8_from = nullptr;
         // several rows: the XMX GEMMs (16 rows a call; they do nothing on a shape they do not take, so it is checked here)
         // or the bank's batched rows; else one GEMV a row
-        if (T > 1 && w.w16 && off == 0 && ldx == w.K && ldy == w.N) {
+        if (T > 1 && !lanes_on() && w.w16 && off == 0 && ldx == w.K && ldy == w.N) {   // (lanes: one-row GEMVs per row below)
             // gemm_fp16 stores whole 8x16 tiles: N is a multiple of 16 (checked at load) and the scratch rows are padded to 16
             gemm_fp16(Q(), X16, w.w16, Y, T, w.N, w.K);
+            return {};
+        }
+        if (T > 1 && lanes_on() && w.c_lo && off == 0 && ldx == w.K && T <= kMaxLaneRows && q8rows) {
+            // lanes: the rows' int8 GEMV, each weight read once for all rows (Q6_K / Q4_K: a row equals its one-row call bit for bit)
+            quantize_q8_1(Q(), X16, q8rows, uint64_t(T) * w.K);
+            if (w.dt == DType::kQ8_0)
+                gemv_q8_0_soa_q8_batched_sel(Q(), q8rows, reinterpret_cast<const int8_t*>(w.c_lo), static_cast<const uint16_t*>(w.c_d), y16, w.K, w.N, T);
+            else if (w.dt == DType::kQ6_K)
+                gemv_q6k_c32_q8(Q(), q8rows, w.c_lo, static_cast<const uint8_t*>(w.c_hi), static_cast<const int8_t*>(w.c_sc),
+                                static_cast<const uint16_t*>(w.c_d), y16, w.K, w.N, T);
+            else
+                gemv_q4k_c32_q8(Q(), q8rows, w.c_lo, static_cast<const uint16_t*>(w.c_sc), static_cast<const uint32_t*>(w.c_d), y16, w.K, w.N, T);
+            const uint32_t N = w.N; sycl::half* ys = y16;
+            pf("raon c32 rows to f32", sycl::range<2>(T, N), [=](sycl::id<2> i) { Y[i[0] * ldy + i[1]] = float(ys[i[0] * N + i[1]]); });
             return {};
         }
         if (T == 1 && w.c_lo && off == 0) {   // one row: int8 activations + the c32 int-dot GEMV
@@ -1013,13 +1038,13 @@ struct Raon1Gpu::Impl {
         }
         const bool xmx_shape = w.N % 64 == 0 && w.K % 256 == 0;
         BankQ kind;
-        if (T > 1 && ldx == w.K && xmx_shape && (w.dt == DType::kQ4_K || (w.dt == DType::kQ6_K && w.K <= 4096))) {
+        if (T > 1 && !lanes_on() && ldx == w.K && xmx_shape && (w.dt == DType::kQ4_K || (w.dt == DType::kQ6_K && w.K <= 4096))) {
             for (uint32_t m0 = 0; m0 < T; m0 += 16) {
                 const uint32_t m = std::min<uint32_t>(16, T - m0);
                 if (w.dt == DType::kQ4_K) gemm_q4_K_xmx(Q(), X16 + size_t(m0) * ldx, w.d + off, y16 + size_t(m0) * w.N, m, w.K, w.N);
                 else gemm_q6_K_xmx(Q(), X16 + size_t(m0) * ldx, w.d + off, y16 + size_t(m0) * w.N, m, w.K, w.N);
             }
-        } else if (T > 1 && ldx == w.K && qwen4_bank_kind(w.dt, w.K, kind)) {
+        } else if (T > 1 && !lanes_on() && ldx == w.K && qwen4_bank_kind(w.dt, w.K, kind)) {
             qwen4_bank_gemm(Q(), kind, X16, w.d + off, y16, T, w.K, w.N);
         } else for (uint32_t t = 0; t < T; ++t)
             if (auto e = gemv_raw(Q(), X16 + size_t(t) * ldx, w, off, y16 + size_t(t) * w.N); !e.empty()) return e;
@@ -1389,13 +1414,18 @@ struct Raon1Gpu::Impl {
         RawW* w3[3] = {&y.wq, &y.wk, &y.wv};
         for (int z = 0; z < 3 && e.empty(); ++z) {
             e = mm(*w3[z], x16, H, tmp, di, T, 0, z > 0);   // one int8 copy of x16 for q, k, v and the gate
-            // causal conv (width 4, the tail of earlier calls in conv_state) + silu
-            float *raw = tmp, *cw = y.conv[z], *st = y.conv_state + size_t(z) * K1 * di, *outp = out3[z];
+            // causal conv (width 4, the tail of earlier calls in conv_state) + silu; lanes: each row on its lane's tail
+            const size_t li = size_t(&y - L.data());
+            const uint32_t nrun = lanes_on() ? T : 1u;
+            for (uint32_t rr = 0; rr < nrun; ++rr) {
+            const uint32_t Tc = lanes_on() ? 1u : T;
+            float *raw = tmp + size_t(rr) * di, *cw = y.conv[z], *outp = out3[z] + size_t(rr) * di;
+            float* st = (lanes_on() ? lanes[row_lane[rr]].conv[li] : y.conv_state) + size_t(z) * K1 * di;
             pf("raon L625", sycl::range<1>(di), [=](sycl::id<1> id) {
                 const uint32_t ch = uint32_t(id[0]);
                 float win[8];
                 for (uint32_t j = 0; j < K1; ++j) win[j] = st[size_t(j) * di + ch];
-                for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t t = 0; t < Tc; ++t) {
                     win[K1] = raw[size_t(t) * di + ch];
                     float s = 0;
                     for (uint32_t j = 0; j < Kc; ++j) s += win[j] * cw[size_t(ch) * Kc + j];
@@ -1404,6 +1434,7 @@ struct Raon1Gpu::Impl {
                 }
                 for (uint32_t j = 0; j < K1; ++j) st[size_t(j) * di + ch] = win[j];
             });
+            }
         }
         if (!e.empty()) return e;
         tick("rda q/k/v + conv");
@@ -1437,7 +1468,14 @@ struct Raon1Gpu::Impl {
         kda_l2norm(Q(), k, k, T * nh, hd, 1.0f, 1e-6f);
         if (auto e2 = mm(y.wg, x16, H, g2, di, T, 0, true); !e2.empty()) return e2;   // (nothing above rewrote x16 or q8buf)
         tick("rda gates, beta, l2, g2");
-        kda_recurrence(Q(), q, k, v, g1, bt, y.S, o, 1, T, nh, hd, hd);
+        if (!lanes_on()) kda_recurrence(Q(), q, k, v, g1, bt, y.S, o, 1, T, nh, hd, hd);
+        else {   // lanes: each row's recurrence on its lane's state
+            const size_t li = size_t(&y - L.data());
+            for (uint32_t rr = 0; rr < T; ++rr) {
+                const size_t ro = size_t(rr) * nh * hd;
+                kda_recurrence(Q(), q + ro, k + ro, v + ro, g1 + size_t(rr) * di, bt + size_t(rr) * nh, lanes[row_lane[rr]].S[li], o + ro, 1, 1, nh, hd, hd);
+            }
+        }
         tick("rda scan");
         // RMSNorm per head * ssm_norm, * sigmoid(g2), to f16, the output projection
         {
@@ -1602,49 +1640,11 @@ struct Raon1Gpu::Impl {
             });
         });
     }
-    std::string mla(Layer& y, uint32_t T) {
-        const uint32_t H = c.hidden, nh = c.n_head, R = c.kv_rank, nr = c.rope_dims, nk = c.key_mla, nn = nk - nr, dv = c.value_mla;
-        const uint32_t KV = R + nr, QR = c.q_rank, p0 = pos;
-        if (p0 + T > max_ctx) return "raon1 gpu: past the context";
-        std::string e = mm(y.q_a, x16, H, tmp, QR, T);
-        if (!e.empty()) return e;
-        rmsnorm(tmp, QR, y.q_a_norm, nullptr, 0, h16, QR, QR, T, c.latent_eps);
-        // kv_a and the gate read x16 too: before q_b, so they share q_a's int8 copy of x16 (q_b quantizes h16 over it)
-        if (!(e = mm(y.kv_a, x16, H, tmp, KV, T, 0, true)).empty()) return e;        // [T][R + nr]
-        rmsnorm(tmp, KV, y.kv_a_norm, tmp, KV, nullptr, 0, R, T, c.latent_eps);      // the latent normed in place
-        {
-            float* src = tmp; sycl::half* cache = y.cache; const int32_t* DP = d_pos;   // the position from the card (graphs)
-            pf("raon mla cache store", sycl::range<2>(T, KV), [=](sycl::id<2> id) { cache[(size_t(DP[0]) + id[0]) * KV + id[1]] = sycl::half(src[id[0] * KV + id[1]]); });
-        }
-        if (!(e = mm(y.gate, x16, H, k, nh * dv, T, 0, true)).empty()) return e;     // gate pre-sigmoid [T][nh*dv]
-        if (!(e = mm(y.q_b, h16, QR, q, nh * nk, T)).empty()) return e;               // q [T][nh][nk] (h16: q_a normed)
-        tick("mla projections");
-        if (T > 1) {   // per head: ql_h [T][R] = q_nope_h [T][nn] @ k_b_h^T [nn][R]
-            const uint32_t S = maxT;
-            float* Qf = q; sycl::half* A = abs_a;
-            pf("raon L710", sycl::range<3>(nh, T, nn), [=](sycl::id<3> id) {
-                const size_t hh = id[0], t = id[1], i = id[2];
-                A[(hh * S + t) * nn + i] = sycl::half(Qf[(t * nh + hh) * nk + i]);
-            });
-            for (uint32_t hh = 0; hh < nh; ++hh)
-                gemm_fp16(Q(), abs_a + size_t(hh) * S * nn, y.kbT + size_t(hh) * nn * R, abs_c + size_t(hh) * S * R, T, R, nn);
-            float *C = abs_c, *QL = ql;
-            pf("raon L717", sycl::range<3>(T, nh, R), [=](sycl::id<3> id) {
-                const size_t t = id[0], hh = id[1], r = id[2];
-                QL[(t * nh + hh) * R + r] = C[(hh * S + t) * R + r];
-            });
-        } else {   // q_nope -> latent space: ql[t][h][r] = sum_i k_b[h][r][i] q[t][h][i]
-            float *Qf = q, *KB = y.k_b, *QL = ql;
-            pf("raon L723", sycl::range<3>(T, nh, R), [=](sycl::id<3> id) {
-                const size_t t = id[0], hh = id[1], r = id[2];
-                const float* kb = KB + (hh * R + r) * nn;
-                const float* qq = Qf + (t * nh + hh) * nk;
-                float a = 0;
-                for (uint32_t i = 0; i < nn; ++i) a += kb[i] * qq[i];
-                QL[(t * nh + hh) * R + r] = a;
-            });
-        }
-        tick("mla absorb");
+    // The attention of T rows of one sequence at positions p0 .. p0 + T - 1 (the latent queries in ql / q, the output in ol):
+    // the GEMM path for T > 1, flash decoding or the per-head kernel for one row.
+    void attend(Layer& y, uint32_t T, uint32_t p0) {
+        const uint32_t nh = c.n_head, R = c.kv_rank, nr = c.rope_dims, nk = c.key_mla, nn = nk - nr;
+        const uint32_t KV = R + nr;
         if (T > 1) {   // as GEMMs: S = Q K^T, causal softmax, O = P V (the latent of position j is its key's first R dims and its value)
             const uint32_t n = p0 + T, np = (n + 15) / 16 * 16, M = T * nh, cp = ctx_pad;
             {
@@ -1818,8 +1818,68 @@ struct Raon1Gpu::Impl {
                 (void)hh;
             });
         }
+    }
+    std::string mla(Layer& y, uint32_t T) {
+        const uint32_t H = c.hidden, nh = c.n_head, R = c.kv_rank, nr = c.rope_dims, nk = c.key_mla, nn = nk - nr, dv = c.value_mla;
+        const uint32_t KV = R + nr, QR = c.q_rank, p0 = pos;
+        if (!lanes_on() && p0 + T > max_ctx) return "raon1 gpu: past the context";
+        const size_t li = size_t(&y - L.data());
+        std::string e = mm(y.q_a, x16, H, tmp, QR, T);
+        if (!e.empty()) return e;
+        rmsnorm(tmp, QR, y.q_a_norm, nullptr, 0, h16, QR, QR, T, c.latent_eps);
+        // kv_a and the gate read x16 too: before q_b, so they share q_a's int8 copy of x16 (q_b quantizes h16 over it)
+        if (!(e = mm(y.kv_a, x16, H, tmp, KV, T, 0, true)).empty()) return e;        // [T][R + nr]
+        rmsnorm(tmp, KV, y.kv_a_norm, tmp, KV, nullptr, 0, R, T, c.latent_eps);      // the latent normed in place
+        {
+            float* src = tmp; sycl::half* cache = y.cache; const int32_t* DP = d_pos;   // the position from the card (graphs)
+            if (!lanes_on())
+                pf("raon mla cache store", sycl::range<2>(T, KV), [=](sycl::id<2> id) { cache[(size_t(DP[0]) + id[0]) * KV + id[1]] = sycl::half(src[id[0] * KV + id[1]]); });
+            else for (uint32_t rr = 0; rr < T; ++rr) {   // lanes: each row into its lane's cache at its position
+                sycl::half* lc = lanes[row_lane[rr]].cache[li]; const int32_t* DPr = d_posv + rr; const float* sr = src + size_t(rr) * KV;
+                pf("raon mla cache store", sycl::range<1>(KV), [=](sycl::id<1> d) { lc[size_t(DPr[0]) * KV + d[0]] = sycl::half(sr[d[0]]); });
+            }
+        }
+        if (!(e = mm(y.gate, x16, H, k, nh * dv, T, 0, true)).empty()) return e;     // gate pre-sigmoid [T][nh*dv]
+        if (!(e = mm(y.q_b, h16, QR, q, nh * nk, T)).empty()) return e;               // q [T][nh][nk] (h16: q_a normed)
+        tick("mla projections");
+        if (T > 1 && !lanes_on()) {   // per head: ql_h [T][R] = q_nope_h [T][nn] @ k_b_h^T [nn][R] (lanes: the row kernel below)
+            const uint32_t S = maxT;
+            float* Qf = q; sycl::half* A = abs_a;
+            pf("raon L710", sycl::range<3>(nh, T, nn), [=](sycl::id<3> id) {
+                const size_t hh = id[0], t = id[1], i = id[2];
+                A[(hh * S + t) * nn + i] = sycl::half(Qf[(t * nh + hh) * nk + i]);
+            });
+            for (uint32_t hh = 0; hh < nh; ++hh)
+                gemm_fp16(Q(), abs_a + size_t(hh) * S * nn, y.kbT + size_t(hh) * nn * R, abs_c + size_t(hh) * S * R, T, R, nn);
+            float *C = abs_c, *QL = ql;
+            pf("raon L717", sycl::range<3>(T, nh, R), [=](sycl::id<3> id) {
+                const size_t t = id[0], hh = id[1], r = id[2];
+                QL[(t * nh + hh) * R + r] = C[(hh * S + t) * R + r];
+            });
+        } else {   // q_nope -> latent space: ql[t][h][r] = sum_i k_b[h][r][i] q[t][h][i]
+            float *Qf = q, *KB = y.k_b, *QL = ql;
+            pf("raon L723", sycl::range<3>(T, nh, R), [=](sycl::id<3> id) {
+                const size_t t = id[0], hh = id[1], r = id[2];
+                const float* kb = KB + (hh * R + r) * nn;
+                const float* qq = Qf + (t * nh + hh) * nk;
+                float a = 0;
+                for (uint32_t i = 0; i < nn; ++i) a += kb[i] * qq[i];
+                QL[(t * nh + hh) * R + r] = a;
+            });
+        }
+        tick("mla absorb");
+        if (!lanes_on()) attend(y, T, p0);
+        else {   // lanes: each row's one-token attention on its lane's cache and position
+            float *q0 = q, *ql0 = ql, *ol0 = ol; int32_t* dp0 = d_pos; sycl::half* c0 = y.cache;
+            for (uint32_t rr = 0; rr < T; ++rr) {
+                q = q0 + size_t(rr) * nh * nk; ql = ql0 + size_t(rr) * nh * R; ol = ol0 + size_t(rr) * nh * R;
+                d_pos = d_posv + rr; y.cache = lanes[row_lane[rr]].cache[li];
+                attend(y, 1, row_pos[rr]);
+            }
+            q = q0; ql = ql0; ol = ol0; d_pos = dp0; y.cache = c0;
+        }
         tick("mla attend");
-        if (T > 1) {   // per head: v_h [T][dv] = ol_h [T][R] @ v_b_h^T [R][dv], then * sigmoid(gate), to f16
+        if (T > 1 && !lanes_on()) {   // per head: v_h [T][dv] = ol_h [T][R] @ v_b_h^T [R][dv], then * sigmoid(gate), to f16
             const uint32_t S = maxT;
             float* OL = ol; sycl::half* A = abs_a;
             pf("raon L809", sycl::range<3>(nh, T, R), [=](sycl::id<3> id) {
@@ -1969,6 +2029,34 @@ struct Raon1Gpu::Impl {
         return mm(dw, h16, F, Y, H, T, dof);
     }
 
+    // One token for each of B distinct lanes (B <= kMaxLaneRows) in one step: weights read once for all rows, the state parts per
+    // row on each lane's buffers. logits: [B][vocab]; l_out as forward's (B rows). Each lane's position advances by one.
+    std::string forward_lanes(const int32_t* ids, const uint32_t* ln, uint32_t B, float alpha, std::vector<float>* logits,
+                              std::vector<float>* l_out) {
+        if (B == 0 || B > kMaxLaneRows) return "raon1 gpu: 1 .. 16 lanes a step";
+        lanes[cur_lane].pos = pos;
+        std::vector<int32_t> hp(B);
+        for (uint32_t r = 0; r < B; ++r) {
+            if (ln[r] >= lanes.size()) return "raon1 gpu: no lane " + std::to_string(ln[r]);
+            for (uint32_t r2 = 0; r2 < r; ++r2) if (ln[r2] == ln[r]) return "raon1 gpu: a lane twice in one step";
+            if (lanes[ln[r]].pos + 1 > max_ctx) return "raon1 gpu: lane " + std::to_string(ln[r]) + " past the context";
+            hp[r] = int32_t(lanes[ln[r]].pos);
+        }
+        if (!d_posv) { d_posv = dev<int32_t>(kMaxLaneRows); if (!d_posv) return "raon1 gpu: out of device memory (lane positions)"; }
+        if (logits && n_run == c.n_layer && !ylog16) {
+            ylog16 = dev<sycl::half>(size_t(kMaxLaneRows) * c.vocab); lg_rows = dev<float>(size_t(kMaxLaneRows) * c.vocab);
+            if (!ylog16 || !lg_rows) return "raon1 gpu: out of device memory (lane logits)";
+        }
+        Q().memcpy(d_posv, hp.data(), B * 4).wait();
+        row_lane.assign(ln, ln + B);
+        row_pos.assign(hp.begin(), hp.end());
+        const std::string e = forward(ids, B, alpha, logits, l_out, nullptr);
+        row_lane.clear(); row_pos.clear();
+        if (!e.empty()) return e;
+        for (uint32_t r = 0; r < B; ++r) lanes[ln[r]].pos += 1;
+        pos = lanes[cur_lane].pos;
+        return {};
+    }
     // Every MoE layer takes the one-token path that keeps the expert ids on the card (no host wait inside a step).
     bool all_moe_on_card() const {
         BankQ dk;
@@ -1983,7 +2071,7 @@ struct Raon1Gpu::Impl {
     std::string forward(const int32_t* ids, uint32_t T, float alpha, std::vector<float>* logits, std::vector<float>* lout,
                         std::vector<int32_t>* experts) {
         if (T == 0) return "raon1 gpu: no tokens";
-        if (pos + T > max_ctx) return "raon1 gpu: past the context";
+        if (!lanes_on() && pos + T > max_ctx) return "raon1 gpu: past the context";
         if (auto e = ensure_scratch(T); !e.empty()) return e;
         const uint32_t H = c.hidden, hc = c.hc;
         // embedding rows from the mmapped file, every stream = the row
@@ -2010,10 +2098,10 @@ struct Raon1Gpu::Impl {
         if (prof) { Q().wait(); prof_t = std::chrono::steady_clock::now(); }
         Q().fill(d_pos, int32_t(pos), 1);
         const bool head = logits && n_run == c.n_layer;
-        if (head) logits->assign(c.vocab, 0.0f);
+        if (head) logits->assign(size_t(lanes_on() ? T : 1) * c.vocab, 0.0f);
         // the layers, the last post-mix and the head (to lg_all): run now, or recorded once and replayed (IE_RAON_GRAPH)
         // (IE_RAON_FUSED_DUMP=1, a check: the graph runs and the expert dump stays -1, its read-back would wait inside the step)
-        const bool graph = graph_on && T == 1 && (!experts || fused_dump) && (!lout || fuse_ok) && !prof && !check_each &&
+        const bool graph = graph_on && T == 1 && !lanes_on() && (!experts || fused_dump) && (!lout || fuse_ok) && !prof && !check_each &&
                            !g_profiler && all_moe_on_card();
         if (graph) experts = nullptr;
         auto body = [&]() -> std::string {
@@ -2049,29 +2137,29 @@ struct Raon1Gpu::Impl {
                 if (!(e = situ_ffn(y.gate_s, y.up_s, y.down_s, x16, T, branch)).empty()) return e;
                 tick("moe router + shared");
                 BankQ dk1;
-                if (T == 1 && y.gate_e.dt == DType::kQ4_K && y.up_e.dt == DType::kQ4_K && y.gate_e.N % 64 == 0 && H % 256 == 0 &&
+                if ((T == 1 || (lanes_on() && eq8)) && y.gate_e.dt == DType::kQ4_K && y.up_e.dt == DType::kQ4_K && y.gate_e.N % 64 == 0 && H % 256 == 0 &&
                     qwen4_bank_kind(y.down_e.dt, y.down_e.K, dk1)) {
                     // one token: the expert ids stay on the card. A one-item kernel writes the job lists (gate+up: every job
                     // reads the step's activation row 0; down: job k reads SiTU row k), then one grouped launch each.
-                    const uint32_t K = c.top_k, F = c.expert_ffn;
+                    const uint32_t K = c.top_k, F = c.expert_ffn, PK = T * K;   // PK picks (lanes: T rows of K)
                     int32_t *I = ti, *Jg = jobs, *Jd = jobs + 4 * K, *J3 = jobs + 8 * K;
                     if (eq8) {   // single-row kernels: jobs {row, slot, out row}; gate+up W4A8 in one launch, down A16 grouped GEMV
-                        st("raon expert jobs", [=] { for (uint32_t k = 0; k < K; ++k) { J3[3 * k] = 0; J3[3 * k + 1] = I[k]; J3[3 * k + 2] = int32_t(k); } });
-                        quantize_q8_1(Q(), x16, eq8, H);
+                        st("raon expert jobs", [=] { for (uint32_t k = 0; k < PK; ++k) { J3[3 * k] = int32_t(k / K); J3[3 * k + 1] = I[k]; J3[3 * k + 2] = int32_t(k); } });
+                        quantize_q8_1(Q(), x16, eq8, uint64_t(T) * H);
                         const uint64_t gslot = uint64_t(y.gate_e.N) * y.gate_e.col_bytes, uoff = uint64_t(y.up_e.d - y.gate_e.d);
-                        gemv_q4_K_q8_grouped_dual(Q(), eq8, y.gate_e.d, gslot, 0, uoff, J3, gg16, uu16, H, F, K);
+                        gemv_q4_K_q8_grouped_dual(Q(), eq8, y.gate_e.d, gslot, 0, uoff, J3, gg16, uu16, H, F, PK);
                         {
                             sycl::half *G = gg16, *U = uu16, *Hh = hh16; const float be = c.situ_beta, lb = c.situ_linear_beta;
-                            pf("raon expert situ", sycl::range<1>(size_t(K) * F), [=](sycl::id<1> i) {
+                            pf("raon expert situ", sycl::range<1>(size_t(PK) * F), [=](sycl::id<1> i) {
                                 const float gv = float(G[i]), uv = float(U[i]);
                                 Hh[i] = sycl::half(be * sycl::tanh(gv / be) * sigm(gv) * (lb > 0 ? lb * sycl::tanh(uv / lb) : uv));
                             });
                         }
                         const uint64_t dslot = uint64_t(y.down_e.N) * y.down_e.col_bytes;
-                        quantize_q8_1(Q(), hh16, dq8, K * F);   // the K picks' SiTU rows, F % 32 == 0: row p = blocks p*F/32 ..
-                        if (y.down_soa) { if (!raon1_down_soa_grouped(Q(), y.down_e.dt, dq8, y.down_e.d, dslot, J3, dd16, H, F, H, K)) return "raon1 gpu: soa down"; }
-                        else if (!down_q8 || !raon1_down_q8_grouped(Q(), y.down_e.dt, dq8, y.down_e.d, dslot, J3, dd16, H, F, H, K))
-                            qwen4_bank_gemv_grouped(Q(), dk1, hh16, y.down_e.d, dslot, 0, J3, dd16, H, F, H, K);
+                        quantize_q8_1(Q(), hh16, dq8, PK * F);   // the picks' SiTU rows, F % 32 == 0: row p = blocks p*F/32 ..
+                        if (y.down_soa) { if (!raon1_down_soa_grouped(Q(), y.down_e.dt, dq8, y.down_e.d, dslot, J3, dd16, H, F, H, PK)) return "raon1 gpu: soa down"; }
+                        else if (!down_q8 || !raon1_down_q8_grouped(Q(), y.down_e.dt, dq8, y.down_e.d, dslot, J3, dd16, H, F, H, PK))
+                            qwen4_bank_gemv_grouped(Q(), dk1, hh16, y.down_e.d, dslot, 0, J3, dd16, H, F, H, PK);
                     } else {
                     st("raon L993", [=] {
                         for (uint32_t k = 0; k < K; ++k) {
@@ -2094,10 +2182,11 @@ struct Raon1Gpu::Impl {
                     }
                     {
                         float *B = branch, *W = tw; sycl::half* D = dd16;
-                        pf("raon L1012", sycl::range<1>(H), [=](sycl::id<1> i) {
+                        pf("raon L1012", sycl::range<2>(T, H), [=](sycl::id<2> i) {   // (lanes: per row)
+                            const size_t t = i[0];
                             float a = 0;
-                            for (uint32_t k = 0; k < K; ++k) a += W[k] * float(D[size_t(k) * H + i[0]]);
-                            B[i] += a;
+                            for (uint32_t k = 0; k < K; ++k) a += W[t * K + k] * float(D[(t * K + k) * H + i[1]]);
+                            B[t * H + i[1]] += a;
                         });
                     }
                     if (experts) {   // a debug dump only: the ids to the host
@@ -2152,7 +2241,20 @@ struct Raon1Gpu::Impl {
         }
         if (fuse_ok) hc_fused(true, nullptr, nullptr, nullptr, nullptr, T);   // the last layer's FFN post-mix
         tick("mhc + norms");
-        if (head) {
+        if (head && lanes_on()) {   // lanes: every row's logits
+            if (!output.c_lo || !ylog16) return "raon1 gpu: lanes need the c32 head";
+            float *I = inp, *X = x;
+            pf("raon head rows mean", sycl::range<2>(T, H), [=](sycl::id<2> i) {
+                float a = 0;
+                for (uint32_t s = 0; s < hc; ++s) a += I[(i[0] * hc + s) * H + i[1]];
+                X[i[0] * H + i[1]] = a * (1.0f / float(hc));
+            });
+            rmsnorm(x, H, out_norm, nullptr, 0, x16, H, H, T, c.eps);
+            quantize_q8_1(Q(), x16, q8rows, uint64_t(T) * output.K); q8_from = nullptr;
+            gemv_q6k_c32_q8(Q(), q8rows, output.c_lo, static_cast<const uint8_t*>(output.c_hi), static_cast<const int8_t*>(output.c_sc),
+                            static_cast<const uint16_t*>(output.c_d), ylog16, output.K, output.N, T);
+            to32(ylog16, lg_rows, size_t(T) * c.vocab);
+        } else if (head) {
             // the mean of the streams (last token), the final norm, the head
             float *I = inp + size_t(T - 1) * hc * H, *X = x;
             pf("raon L1086", sycl::range<1>(H), [=](sycl::id<1> i) {
@@ -2208,9 +2310,9 @@ struct Raon1Gpu::Impl {
             prof_ms.clear();
             prof_dec_n = 0;
         }
-        if (head) Q().memcpy(logits->data(), lg_all, size_t(c.vocab) * 4).wait();
+        if (head) Q().memcpy(logits->data(), lanes_on() ? lg_rows : lg_all, size_t(lanes_on() ? T : 1) * c.vocab * 4).wait();
         Q().wait();
-        pos += T;
+        if (!lanes_on()) pos += T;
         return {};
     }
 };
@@ -2225,6 +2327,8 @@ uint32_t Raon1Gpu::add_lanes(uint32_t n) { return p_->add_lanes(n); }
 void Raon1Gpu::select_lane(uint32_t i) { p_->select_lane(i); }
 uint32_t Raon1Gpu::lane() const noexcept { return p_->cur_lane; }
 uint32_t Raon1Gpu::lane_count() const noexcept { return uint32_t(p_->lanes.size()); }
+std::string Raon1Gpu::forward_lanes(const int32_t* ids, const uint32_t* lanes, uint32_t B, float alpha, std::vector<float>* logits,
+                                    std::vector<float>* l_out) { return p_->forward_lanes(ids, lanes, B, alpha, logits, l_out); }
 uint32_t Raon1Gpu::pos() const noexcept { return p_->pos; }
 uint64_t Raon1Gpu::device_bytes() const noexcept { return p_->bytes; }
 std::string Raon1Gpu::forward(const int32_t* ids, uint32_t T, float alpha, std::vector<float>* logits, std::vector<float>* l_out,

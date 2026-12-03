@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -43,7 +44,9 @@ int main(int argc, char** argv) {
     float effort = 0.0f;
     uint32_t gen = 0, ctx = 4096, layers = 0, kprof = 0, piece = 0;
     bool kprof_prompt = false;
-    bool lane_check = false;     // two request lanes interleaved vs one lane straight: the final call's streams bit for bit   // device time per kernel over the prompt (needs IE_QUEUE_PROFILING=1; the prompt's wall time is slower)
+    bool lane_check = false;
+    bool lanes_batch_check = false;   // two lanes stepped together (forward_lanes) vs each alone
+    uint32_t lanes_bench = 0;         // B lanes read the prompt, then 3 warm-up + 64 timed batched greedy steps     // two request lanes interleaved vs one lane straight: the final call's streams bit for bit   // device time per kernel over the prompt (needs IE_QUEUE_PROFILING=1; the prompt's wall time is slower)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
@@ -77,6 +80,8 @@ int main(int argc, char** argv) {
         else if (a == "--kprof") kprof = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else if (a == "--kprof-prompt") kprof_prompt = true;
         else if (a == "--lane-check") lane_check = true;
+        else if (a == "--lanes-batch-check") lanes_batch_check = true;
+        else if (a == "--lanes-bench") lanes_bench = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     ie::GgufReader g;
@@ -113,6 +118,95 @@ int main(int argc, char** argv) {
     std::printf("\n");
     std::fflush(stdout);
 
+    if (lanes_bench) {
+        const uint32_t Bn = lanes_bench;
+        if (m.add_lanes(Bn) < Bn) { std::fprintf(stderr, "lanes-bench: only %u lanes fit\n", m.lane_count()); return 1; }
+        std::vector<int32_t> next(Bn);
+        std::vector<uint32_t> ln(Bn);
+        std::vector<float> lg;
+        for (uint32_t b = 0; b < Bn; ++b) {   // every lane reads the prompt (in pieces of 256)
+            m.select_lane(b); m.reset(); ln[b] = b;
+            for (size_t at = 0; at < ids.size(); at += 256) {
+                const uint32_t m2 = uint32_t(std::min<size_t>(256, ids.size() - at));
+                if (auto e = m.forward(ids.data() + at, m2, effort, at + m2 == ids.size() ? &lg : nullptr); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+            }
+            next[b] = int32_t(std::max_element(lg.begin(), lg.end()) - lg.begin()) ;
+            if (b > 0) next[b] = int32_t((uint32_t(next[b]) + b * 7919u) % c.vocab);   // different continuations per lane
+        }
+        m.select_lane(0);
+        double t0b = 0;
+        std::string first;
+        for (int s2 = 0; s2 < 3 + 64; ++s2) {
+            if (s2 == 3) t0b = now_s();
+            if (auto e = m.forward_lanes(next.data(), ln.data(), Bn, effort, &lg); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+            for (uint32_t b = 0; b < Bn; ++b) {
+                const float* row = lg.data() + size_t(b) * c.vocab;
+                next[b] = int32_t(std::max_element(row, row + c.vocab) - row);
+                if (b == 0) first += tok.decode(std::vector<int32_t>{next[0]});
+            }
+        }
+        const double sec = now_s() - t0b;
+        std::printf("lanes-bench: %u lanes x 64 steps at ~%zu tokens: %.1f tok/s in all, %.1f tok/s a lane (%.2f ms a step)\n",
+                    Bn, ids.size(), 64.0 * Bn / sec, 64.0 / sec, sec / 64 * 1e3);
+        std::printf("lanes-bench: lane 0 continues: %s\n", first.substr(0, 160).c_str());
+        return 0;
+    }
+    if (lanes_batch_check) {
+        // A = the prompt, B = it reversed, h = half. Alone: lane 0 reads A[0..h] one at a time (outputs of A[h]), then A[h+1];
+        // the same for B. Together: lane 0 reads A[0..h-1], lane 1 B[0..h-1], then two batched steps {A[h], B[h]} and
+        // {A[h+1], B[h+1]}. Compares each row's outputs (logits with the head, else the last layer's streams: IE_RAON_FUSED_DUMP=1).
+        const size_t T = ids.size(), h = T / 2;
+        if (T < 4) { std::fprintf(stderr, "lanes-batch-check: need 4+ tokens\n"); return 1; }
+        const std::vector<int32_t> B(ids.rbegin(), ids.rend());
+        auto run1 = [&](const std::vector<int32_t>& v, size_t from, size_t to, bool out, std::vector<float>& lg, std::vector<float>& lo) -> std::string {
+            for (size_t t = from; t < to; ++t) {
+                const bool fin = out && t + 1 == to;
+                if (auto e = m.forward(&v[t], 1, effort, fin ? &lg : nullptr, fin ? &lo : nullptr); !e.empty()) return e;
+            }
+            return {};
+        };
+        std::vector<float> rA[2][2], rB[2][2], tg, to, bg[2], bo[2];   // [step][logits | streams]
+        auto die = [](const std::string& e) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; };
+        if (auto e = run1(ids, 0, h + 1, true, rA[0][0], rA[0][1]); !e.empty()) return die(e);
+        if (auto e = run1(ids, h + 1, h + 2, true, rA[1][0], rA[1][1]); !e.empty()) return die(e);
+        m.reset();
+        if (auto e = run1(B, 0, h + 1, true, rB[0][0], rB[0][1]); !e.empty()) return die(e);
+        if (auto e = run1(B, h + 1, h + 2, true, rB[1][0], rB[1][1]); !e.empty()) return die(e);
+        m.reset();
+        if (m.add_lanes(2) < 2) { std::fprintf(stderr, "lanes-batch-check: only one lane fits\n"); return 1; }
+        if (auto e = run1(ids, 0, h, false, tg, to); !e.empty()) return die(e);
+        m.select_lane(1); m.reset();
+        if (auto e = run1(B, 0, h, false, tg, to); !e.empty()) return die(e);
+        m.select_lane(0);
+        const uint32_t ln[2] = {0, 1};
+        bool ok = true;
+        for (int st = 0; st < 2; ++st) {
+            const int32_t two[2] = {ids[h + st], B[h + st]};
+            if (auto e = m.forward_lanes(two, ln, 2, effort, &bg[st], &bo[st]); !e.empty()) return die(e);
+            for (int row = 0; row < 2; ++row) {
+                const auto& ref = row == 0 ? rA[st] : rB[st];
+                // logits: [2][vocab]; streams: [n_run][2][hc][H] vs [n_run][1][hc][H] -- the last layer's slot
+                const size_t V = ref[0].size(), per = ref[1].size() / std::max<size_t>(1, (ref[1].empty() ? 1 : 1));
+                double num = 0, den = 0; size_t diff = 0, nval = 0;
+                if (V) {
+                    for (size_t i = 0; i < V; ++i) { const double d = double(bg[st][row * V + i]) - ref[0][i]; num += d * d; den += double(ref[0][i]) * ref[0][i]; diff += bg[st][row * V + i] != ref[0][i]; }
+                    nval = V;
+                } else {
+                    const size_t L = layers ? layers : c.n_layer, unit = ref[1].size() / L;   // one row's [hc][H]
+                    const float* rr = ref[1].data() + (L - 1) * unit;
+                    const float* gg = bo[st].data() + ((L - 1) * 2 + row) * unit;
+                    for (size_t i = 0; i < unit; ++i) { const double d = double(gg[i]) - rr[i]; num += d * d; den += double(rr[i]) * rr[i]; diff += gg[i] != rr[i]; }
+                    nval = unit;
+                }
+                (void)per;
+                const double rel = den > 0 ? std::sqrt(num / den) : 0;
+                std::printf("lanes-batch-check: step %d row %d (%s): %zu of %zu differ, rel %.2e\n", st, row, row ? "B" : "A", diff, nval, rel);
+                ok = ok && rel < 5e-2 && std::isfinite(rel);
+            }
+        }
+        std::printf("lanes-batch-check: %s\n", ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
+    }
     if (lane_check) {
         // A = the prompt, B = the prompt reversed. Straight: A one token at a time on lane 0. Interleaved: lane 0 reads A's first
         // half, lane 1 reads B's first half, lane 0 reads the rest of A. The last call's outputs (logits with the head, else the

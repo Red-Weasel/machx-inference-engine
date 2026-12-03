@@ -65,6 +65,10 @@ public:
     void select_lane(uint32_t i);
     uint32_t lane() const noexcept;
     uint32_t lane_count() const noexcept;
+    // One token each for B distinct lanes (B <= 16) in one step (the batched decode): logits [B][vocab], l_out as forward's for
+    // B rows. Each lane's position advances by one; the current lane stays selected.
+    std::string forward_lanes(const int32_t* ids, const uint32_t* lanes, uint32_t B, float alpha, std::vector<float>* logits,
+                              std::vector<float>* l_out = nullptr);
     uint32_t pos() const noexcept;
     uint64_t device_bytes() const noexcept;
 
