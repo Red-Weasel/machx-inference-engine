@@ -1990,6 +1990,16 @@ sycl::event kda_recurrence(sycl::queue& q,
                            uint32_t B, uint32_t T,
                            uint32_t n_heads, uint32_t k_head_dim, uint32_t v_head_dim,
                            const std::vector<sycl::event>& deps = {});
+// kda_recurrence_rows: B rows of one token each, 128 / 128 heads; row b's state is state_tab[b] (a DEVICE array of B pointers,
+// each [n_heads][128][128]); q / k / v / g / out [B][n_heads][128], beta [B][n_heads]. Row b gives exactly kda_recurrence's
+// result for that row alone (B = 1, T = 1) on its state.
+sycl::event kda_recurrence_rows(sycl::queue& q,
+                                const float* q_in, const float* k_in, const float* v_in,
+                                const float* g_in, const float* beta_in,
+                                float* const* state_tab,
+                                float* out,
+                                uint32_t B, uint32_t n_heads,
+                                const std::vector<sycl::event>& deps = {});
 
 // Depthwise causal conv1d (kernel=4 in Qwen3.6 DeltaNet).
 //

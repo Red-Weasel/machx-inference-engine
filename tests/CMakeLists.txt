@@ -1001,6 +1001,9 @@ add_executable(kda_recurrence_test unit/kda_recurrence_test.cpp)
 target_link_libraries(kda_recurrence_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME kda_recurrence_test COMMAND kda_recurrence_test)
 set_tests_properties(kda_recurrence_test PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(kda_recurrence_rows_test unit/kda_recurrence_rows_test.cpp)
+target_link_libraries(kda_recurrence_rows_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME kda_recurrence_rows_test COMMAND kda_recurrence_rows_test)
 
 # Shape-specialized indexer sort: exact causal/padding/tie behavior on both B70s.
 add_executable(indexer_topk_test unit/indexer_topk_test.cpp)

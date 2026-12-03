@@ -853,6 +853,10 @@ struct Raon1Gpu::Impl {
     void* q8rows = nullptr;             // [kMaxLaneRows] rows of quantize_q8_1 output (the batched GEMVs)
     sycl::half* ylog16 = nullptr;       // [kMaxLaneRows][vocab] the rows' head outputs
     float* lg_rows = nullptr;           // [kMaxLaneRows][vocab] as f32
+    // RDA over all rows at once: [layer][0 = S, 1 = conv tails][kMaxLaneRows] the rows' lane state pointers, uploaded each
+    // batched step (IE_RAON_RDA_LANES=0: one conv / recurrence launch per row, as before)
+    float** rda_tab = nullptr;
+    bool rda_rows_on = [] { const char* v = std::getenv("IE_RAON_RDA_LANES"); return !(v && *v == '0'); }();
     bool lanes_on() const { return !row_lane.empty(); }
     void lanes_init() {   // lane 0 = the buffers the load allocated
         LaneState z;
@@ -1416,6 +1420,24 @@ struct Raon1Gpu::Impl {
             e = mm(*w3[z], x16, H, tmp, di, T, 0, z > 0);   // one int8 copy of x16 for q, k, v and the gate
             // causal conv (width 4, the tail of earlier calls in conv_state) + silu; lanes: each row on its lane's tail
             const size_t li = size_t(&y - L.data());
+            if (lanes_on() && rda_rows_on && rda_tab) {   // every row in one launch, each on its lane's tail (the same sums as below)
+                float *raw = tmp, *cw = y.conv[z], *outp = out3[z];
+                float* const* CT = rda_tab + (li * 2 + 1) * kMaxLaneRows;
+                const size_t zo = size_t(z) * K1 * di;
+                pf("raon L625 rows", sycl::range<2>(T, di), [=](sycl::id<2> id) {
+                    const uint32_t rr = uint32_t(id[0]), ch = uint32_t(id[1]);
+                    float* st = CT[rr] + zo;
+                    float win[8];
+                    for (uint32_t j = 0; j < K1; ++j) win[j] = st[size_t(j) * di + ch];
+                    win[K1] = raw[size_t(rr) * di + ch];
+                    float s = 0;
+                    for (uint32_t j = 0; j < Kc; ++j) s += win[j] * cw[size_t(ch) * Kc + j];
+                    outp[size_t(rr) * di + ch] = s / (1.0f + sycl::exp(-s));
+                    for (uint32_t j = 0; j < K1; ++j) win[j] = win[j + 1];
+                    for (uint32_t j = 0; j < K1; ++j) st[size_t(j) * di + ch] = win[j];
+                });
+                continue;
+            }
             const uint32_t nrun = lanes_on() ? T : 1u;
             for (uint32_t rr = 0; rr < nrun; ++rr) {
             const uint32_t Tc = lanes_on() ? 1u : T;
@@ -1469,7 +1491,10 @@ struct Raon1Gpu::Impl {
         if (auto e2 = mm(y.wg, x16, H, g2, di, T, 0, true); !e2.empty()) return e2;   // (nothing above rewrote x16 or q8buf)
         tick("rda gates, beta, l2, g2");
         if (!lanes_on()) kda_recurrence(Q(), q, k, v, g1, bt, y.S, o, 1, T, nh, hd, hd);
-        else {   // lanes: each row's recurrence on its lane's state
+        else if (rda_rows_on && rda_tab) {   // lanes: every row in one launch, each on its lane's state
+            const size_t li = size_t(&y - L.data());
+            kda_recurrence_rows(Q(), q, k, v, g1, bt, rda_tab + (li * 2 + 0) * kMaxLaneRows, o, T, nh);
+        } else {   // lanes: each row's recurrence on its lane's state
             const size_t li = size_t(&y - L.data());
             for (uint32_t rr = 0; rr < T; ++rr) {
                 const size_t ro = size_t(rr) * nh * hd;
@@ -2083,6 +2108,17 @@ struct Raon1Gpu::Impl {
             if (!ylog16 || !lg_rows) return "raon1 gpu: out of device memory (lane logits)";
         }
         Q().memcpy(d_posv, hp.data(), B * 4).wait();
+        if (rda_rows_on) {
+            const size_t nt = L.size() * 2 * kMaxLaneRows;
+            if (!rda_tab) { rda_tab = dev<float*>(nt); if (!rda_tab) return "raon1 gpu: out of device memory (lane state table)"; }
+            std::vector<float*> ht(nt, nullptr);
+            for (size_t l = 0; l < L.size(); ++l)
+                for (uint32_t r = 0; r < B; ++r) {
+                    ht[(l * 2 + 0) * kMaxLaneRows + r] = lanes[ln[r]].S[l];
+                    ht[(l * 2 + 1) * kMaxLaneRows + r] = lanes[ln[r]].conv[l];
+                }
+            Q().memcpy(rda_tab, ht.data(), nt * sizeof(float*)).wait();
+        }
         row_lane.assign(ln, ln + B);
         row_pos.assign(hp.begin(), hp.end());
         const std::string e = forward(ids, B, alpha, logits, l_out, nullptr);
