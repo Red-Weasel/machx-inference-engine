@@ -57,7 +57,14 @@ public:
 
     // n_layers: run only the first n layers (0 = all; fewer skips the head: for checks on a small device).
     std::string load(DeviceAllocator& alloc, const GgufReader& g, const Raon1Config& c, uint32_t max_ctx, uint32_t n_layers = 0);
-    void reset();                         // empty state, position 0
+    void reset();                         // empty state, position 0 (the current lane)
+    // Request lanes: each conversation's recurrent state, MLA caches and position in its own buffers (~50 MB + 8.1 KB a token
+    // of max_ctx a lane). add_lanes grows to n lanes (new ones empty) and stops early when the card is full: returns the count.
+    // select_lane makes lane i the one forward / reset / pos act on. Lane 0 exists after load.
+    uint32_t add_lanes(uint32_t n);
+    void select_lane(uint32_t i);
+    uint32_t lane() const noexcept;
+    uint32_t lane_count() const noexcept;
     uint32_t pos() const noexcept;
     uint64_t device_bytes() const noexcept;
 

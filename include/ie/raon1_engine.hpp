@@ -23,7 +23,11 @@ struct Raon1Bundle {
     Raon1Config          cfg;
     Raon1Gpu             model;          // reads the Engine's GgufReader (the embedding rows): it lives as long as the Engine
     Tokenizer            tok;
-    std::vector<int32_t> live;           // the tokens the model has read (prefix reuse: the model can only continue or restart)
+    // per request lane (Raon1Gpu::add_lanes): the tokens that lane has read (prefix reuse: a lane can only continue or restart)
+    // and when it was last used (a request without a matching lane takes the least recently used one)
+    std::vector<std::vector<int32_t>> lives = std::vector<std::vector<int32_t>>(1);
+    std::vector<uint64_t> used = std::vector<uint64_t>(1, 0);
+    uint64_t clock = 0;
     std::vector<int32_t> eos;            // <|im_end|>
     uint32_t             ctx = 0;
     bool                 reuse = true;   // --no-prompt-cache: every request reads its whole prompt

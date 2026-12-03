@@ -498,9 +498,9 @@ struct Raon1Gpu::Impl {
     int32_t* d_pos = nullptr;      // [1] the step's first position
     float* lg_all = nullptr;       // [vocab] the logits as f32 (one copy to the host)
     uint32_t scratch_gen = 0, graph_gen = 0;
-    std::map<std::tuple<bool, float, bool>, sycl::ext::oneapi::experimental::command_graph<
+    std::map<std::tuple<bool, float, bool, uint32_t>, sycl::ext::oneapi::experimental::command_graph<
         sycl::ext::oneapi::experimental::graph_state::executable>> graphs;
-    std::map<std::tuple<bool, float, bool>, uint32_t> graph_seen;   // a key is recorded on its second step (llama.cpp's warm-up:
+    std::map<std::tuple<bool, float, bool, uint32_t>, uint32_t> graph_seen;   // a key is recorded on its second step (llama.cpp's warm-up:
                                                                     // first-call setup runs outside the recording)
     std::chrono::steady_clock::time_point prof_t;
     void tick(const char* what) {
@@ -829,10 +829,61 @@ struct Raon1Gpu::Impl {
         }
         if (!e.empty()) { free_all(); return e; }
         reset();
+        lanes_init();
         return {};
     }
 
-    void reset() {
+    // ---- request lanes (phase 1): each conversation's state in its own buffers, one lane at a time ----------------------
+    // A lane = the RDA layers' conv tails and S, the MLA layers' latent caches, and its position. select_lane points the layers
+    // at a lane's buffers (the kernels are unchanged); lane 0 is the state allocated at load.
+    struct LaneState {
+        std::vector<float*> conv, S;           // per layer (null outside the RDA layers)
+        std::vector<sycl::half*> cache;        // per layer (null outside the MLA layers)
+        uint32_t pos = 0;
+    };
+    std::vector<LaneState> lanes;
+    uint32_t cur_lane = 0;
+    void lanes_init() {   // lane 0 = the buffers the load allocated
+        LaneState z;
+        for (auto& y : L) { z.conv.push_back(y.conv_state); z.S.push_back(y.S); z.cache.push_back(y.cache); }
+        lanes.assign(1, z);
+        cur_lane = 0;
+    }
+    // Grow to n lanes (each new lane zero, position 0); stops early when the card is out of memory. Returns the lane count.
+    uint32_t add_lanes(uint32_t n) {
+        const uint32_t di = c.d_inner(), K1 = c.conv_k - 1;
+        const size_t cn = size_t(max_ctx + 64) * (c.kv_rank + c.rope_dims);
+        while (lanes.size() < n) {
+            LaneState z;
+            bool ok = true;
+            for (const auto& y : L) {
+                float* cv = nullptr; float* sv = nullptr; sycl::half* ca = nullptr;
+                if (y.conv_state) { cv = dev<float>(size_t(3) * K1 * di); ok = ok && cv; if (cv) Q().memset(cv, 0, size_t(3) * K1 * di * 4); }
+                if (y.S) { sv = dev<float>(size_t(c.n_head) * 128 * 128); ok = ok && sv; if (sv) Q().memset(sv, 0, size_t(c.n_head) * 128 * 128 * 4); }
+                if (y.cache) { ca = dev<sycl::half>(cn); ok = ok && ca; if (ca) Q().memset(ca, 0, cn * 2); }
+                z.conv.push_back(cv); z.S.push_back(sv); z.cache.push_back(ca);
+                if (!ok) break;
+            }
+            Q().wait();
+            if (!ok) {   // give this partial lane's buffers back
+                for (float* p : z.conv) drop(p, size_t(3) * K1 * di * 4);
+                for (float* p : z.S) drop(p, size_t(c.n_head) * 128 * 128 * 4);
+                for (sycl::half* p : z.cache) drop(p, cn * 2);
+                break;
+            }
+            lanes.push_back(z);
+        }
+        return uint32_t(lanes.size());
+    }
+    void select_lane(uint32_t i) {
+        if (i >= lanes.size() || i == cur_lane) return;
+        Q().wait();
+        lanes[cur_lane].pos = pos;
+        for (size_t l = 0; l < L.size(); ++l) { L[l].conv_state = lanes[i].conv[l]; L[l].S = lanes[i].S[l]; L[l].cache = lanes[i].cache[l]; }
+        pos = lanes[i].pos;
+        cur_lane = i;
+    }
+    void reset() {   // the current lane
         pos = 0;
         auto& q = Q();
         const uint32_t di = c.d_inner(), K1 = c.conv_k - 1;
@@ -2123,7 +2174,7 @@ struct Raon1Gpu::Impl {
         else {
             namespace sx = sycl::ext::oneapi::experimental;
             if (graph_gen != scratch_gen) { Q().wait(); graphs.clear(); graph_seen.clear(); graph_gen = scratch_gen; }
-            const auto key = std::make_tuple(flash_dec && pos + 1 > kFdMinPos, alpha, head);
+            const auto key = std::make_tuple(flash_dec && pos + 1 > kFdMinPos, alpha, head, cur_lane);   // (a lane's own buffers)
             auto it = graphs.find(key);
             if (it == graphs.end() && graph_seen[key]++ == 0) {   // first step with this key: launched one by one
                 if (auto e = body(); !e.empty()) return e;
@@ -2170,6 +2221,10 @@ std::string Raon1Gpu::load(DeviceAllocator& a, const GgufReader& g, const Raon1C
     return p_->load(a, g, c, max_ctx, n_layers);
 }
 void Raon1Gpu::reset() { p_->reset(); }
+uint32_t Raon1Gpu::add_lanes(uint32_t n) { return p_->add_lanes(n); }
+void Raon1Gpu::select_lane(uint32_t i) { p_->select_lane(i); }
+uint32_t Raon1Gpu::lane() const noexcept { return p_->cur_lane; }
+uint32_t Raon1Gpu::lane_count() const noexcept { return uint32_t(p_->lanes.size()); }
 uint32_t Raon1Gpu::pos() const noexcept { return p_->pos; }
 uint64_t Raon1Gpu::device_bytes() const noexcept { return p_->bytes; }
 std::string Raon1Gpu::forward(const int32_t* ids, uint32_t T, float alpha, std::vector<float>* logits, std::vector<float>* l_out,

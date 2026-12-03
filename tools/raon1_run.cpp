@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -41,7 +42,8 @@ int main(int argc, char** argv) {
     bool have_prompt = false, cpu = false, warm = false, no_eos = false, stepwise = false, logits_only = false;
     float effort = 0.0f;
     uint32_t gen = 0, ctx = 4096, layers = 0, kprof = 0, piece = 0;
-    bool kprof_prompt = false;   // device time per kernel over the prompt (needs IE_QUEUE_PROFILING=1; the prompt's wall time is slower)
+    bool kprof_prompt = false;
+    bool lane_check = false;     // two request lanes interleaved vs one lane straight: the final call's streams bit for bit   // device time per kernel over the prompt (needs IE_QUEUE_PROFILING=1; the prompt's wall time is slower)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
@@ -74,6 +76,7 @@ int main(int argc, char** argv) {
         else if (a == "--piece") piece = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else if (a == "--kprof") kprof = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else if (a == "--kprof-prompt") kprof_prompt = true;
+        else if (a == "--lane-check") lane_check = true;
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     ie::GgufReader g;
@@ -110,6 +113,39 @@ int main(int argc, char** argv) {
     std::printf("\n");
     std::fflush(stdout);
 
+    if (lane_check) {
+        // A = the prompt, B = the prompt reversed. Straight: A one token at a time on lane 0. Interleaved: lane 0 reads A's first
+        // half, lane 1 reads B's first half, lane 0 reads the rest of A. The last call's outputs (logits with the head, else the
+        // final streams: run with IE_RAON_FUSED_DUMP=1 to keep the fused kernels and graphs) must be equal bit for bit.
+        const size_t T = ids.size(), h = T / 2;
+        const std::vector<int32_t> B(ids.rbegin(), ids.rend());
+        // outputs only from the very last call of a run (asking for per-layer outputs changes that step's path: unfused)
+        auto last = [&](const std::vector<int32_t>& v, size_t from, size_t to, std::vector<float>& lg, std::vector<float>& lo, bool out = true) -> std::string {
+            for (size_t t = from; t < to; ++t) {
+                const bool fin = out && t + 1 == to;
+                if (auto e = m.forward(&v[t], 1, effort, fin ? &lg : nullptr, fin ? &lo : nullptr); !e.empty()) return e;
+            }
+            return {};
+        };
+        std::vector<float> lg0, lo0, lg1, lo1, tmpg, tmpo;
+        if (auto e = last(ids, 0, T, lg0, lo0); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+        m.reset();
+        const uint32_t got = m.add_lanes(2);
+        if (got < 2) { std::fprintf(stderr, "lane-check: only %u lane(s) fit\n", got); return 1; }
+        if (auto e = last(ids, 0, h, tmpg, tmpo, false); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+        m.select_lane(1); m.reset();
+        if (auto e = last(B, 0, h, tmpg, tmpo, false); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+        m.select_lane(0);
+        if (m.pos() != h) { std::fprintf(stderr, "lane-check: lane 0 at %u, expected %zu\n", m.pos(), h); return 1; }
+        if (auto e = last(ids, h, T, lg1, lo1); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
+        size_t dl = 0, ds = 0;
+        for (size_t i = 0; i < std::min(lg0.size(), lg1.size()); ++i) dl += lg0[i] != lg1[i];
+        for (size_t i = 0; i < std::min(lo0.size(), lo1.size()); ++i) ds += std::memcmp(&lo0[i], &lo1[i], 4) != 0;
+        std::printf("lane-check: %zu tokens (switch at %zu): logits %zu of %zu differ, streams %zu of %zu differ\n", T, h, dl, lg0.size(), ds, lo0.size());
+        const bool ok = dl == 0 && ds == 0 && lg0.size() == lg1.size() && lo0.size() == lo1.size() && (lg0.size() + lo0.size()) > 0;
+        std::printf("lane-check: %s\n", ok ? "OK (bit for bit)" : "FAILED");
+        return ok ? 0 : 1;
+    }
     const bool dumps = !out_dir.empty() && !logits_only;   // per-layer dumps (they turn the mHC fusion off)
     std::vector<float> logits, lout;
     std::vector<int32_t> ex;

@@ -76,13 +76,27 @@ GenerateResult raon1_run(Raon1Bundle& b, const std::vector<int32_t>& ids, float 
     if (n >= cap) { r.finish_reason = "context_length_exceeded"; return r; }
     const uint32_t room = cap - n;
     const uint32_t max_new = sp.max_tokens == 0 ? room : std::min(sp.max_tokens, room);
-    auto fail = [&](const std::string& what) { b.live.clear(); b.model.reset(); r.finish_reason = "error: raon1 " + what; return r; };
+    // the lane: the one whose tokens are the longest strict prefix of this prompt, else the least recently used one
+    uint32_t lane = 0;
+    {
+        size_t best = 0;
+        bool found = false;
+        for (uint32_t i = 0; i < b.lives.size(); ++i) {
+            const auto& lv = b.lives[i];
+            if (b.reuse && !lv.empty() && lv.size() < n && lv.size() > best && std::equal(lv.begin(), lv.end(), ids.begin())) { lane = i; best = lv.size(); found = true; }
+        }
+        if (!found) for (uint32_t i = 1; i < b.used.size(); ++i) if (b.used[i] < b.used[lane]) lane = i;
+    }
+    b.model.select_lane(lane);
+    b.used[lane] = ++b.clock;
+    auto& live = b.lives[lane];
+    auto fail = [&](const std::string& what) { live.clear(); b.model.reset(); r.finish_reason = "error: raon1 " + what; return r; };
 
     const auto t_pf = std::chrono::steady_clock::now();
     uint32_t start = 0;
-    if (b.reuse && !b.live.empty() && b.live.size() < n && b.live.size() == b.model.pos() &&
-        std::equal(b.live.begin(), b.live.end(), ids.begin())) { start = uint32_t(b.live.size()); r.cache_source = "live"; }
-    else { b.model.reset(); b.live.clear(); r.cache_source = "none"; }
+    if (b.reuse && !live.empty() && live.size() < n && live.size() == b.model.pos() &&
+        std::equal(live.begin(), live.end(), ids.begin())) { start = uint32_t(live.size()); r.cache_source = "live"; }
+    else { b.model.reset(); live.clear(); r.cache_source = "none"; }
     r.cached_tokens = start;
 
     std::vector<float> logits;
@@ -90,7 +104,7 @@ GenerateResult raon1_run(Raon1Bundle& b, const std::vector<int32_t>& ids, float 
     for (uint32_t at = start; at < n;) {
         const uint32_t m = std::min(kPiece, n - at);
         if (auto e = b.model.forward(ids.data() + at, m, alpha, at + m == n ? &logits : nullptr); !e.empty()) return fail("prefill: " + e);
-        b.live.insert(b.live.end(), ids.begin() + at, ids.begin() + at + m);
+        live.insert(live.end(), ids.begin() + at, ids.begin() + at + m);
         at += m;
         if (at < n && on_token && !on_token(std::string_view{})) { r.finish_reason = "abort"; return r; }
     }
@@ -121,14 +135,14 @@ GenerateResult raon1_run(Raon1Bundle& b, const std::vector<int32_t>& ids, float 
         }
         if (++k == max_new) break;
         if (auto e = b.model.forward(&id, 1, alpha, &logits); !e.empty()) return fail("decode: " + e);
-        b.live.push_back(id);
-        if (!finite()) return fail("non-finite logits at position " + std::to_string(b.live.size() - 1));
+        live.push_back(id);
+        if (!finite()) return fail("non-finite logits at position " + std::to_string(live.size() - 1));
         id = Ds41Generator::sample(logits, recent, p, rng);
     }
     if (!pending.empty()) { r.text += pending; if (on_token) on_token(pending); }
     r.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec).count();
-    std::fprintf(stderr, "[raon1] prompt %u tokens (%u reused, %s), read %u in %.0f ms (%.1f tok/s); %u new in %.0f ms (%.1f tok/s), %s\n",
-                 n, start, r.cache_source.c_str(), n - start, r.prefill_ms, r.prefill_ms > 0 ? (n - start) * 1000.0 / r.prefill_ms : 0.0,
+    std::fprintf(stderr, "[raon1] lane %u: prompt %u tokens (%u reused, %s), read %u in %.0f ms (%.1f tok/s); %u new in %.0f ms (%.1f tok/s), %s\n",
+                 lane, n, start, r.cache_source.c_str(), n - start, r.prefill_ms, r.prefill_ms > 0 ? (n - start) * 1000.0 / r.prefill_ms : 0.0,
                  r.completion_tokens, r.decode_ms, r.decode_ms > 0 ? r.completion_tokens * 1000.0 / r.decode_ms : 0.0, r.finish_reason.c_str());
     return r;
 }
@@ -218,9 +232,8 @@ std::string Engine::raon1_load() {
     auto b = std::make_unique<Raon1Bundle>();
     if (auto e = raon1_config_from_gguf(gguf_, b->cfg); !e.empty()) return e;
     if (auto e = raon1_check_tensors(gguf_, b->cfg); !e.empty()) return e;
-    if (opts_.parallel == kLanesAuto) opts_.parallel = 1;
-    else if (opts_.parallel > 1)
-        std::fprintf(stderr, "[raon1] one request lane in this version; requests take turns (--parallel %u)\n", opts_.parallel);
+    const uint32_t want_lanes = opts_.parallel == kLanesAuto ? 1u : std::max(1u, opts_.parallel);
+    if (opts_.parallel == kLanesAuto) opts_.parallel = 1;   // (as before; requests take turns, each lane keeps its conversation)
     if (opts_.n_gpus > 1) std::fprintf(stderr, "[raon1] one card in this version (--gpus %u): the first one is used\n", opts_.n_gpus);
     opts_.n_gpus = 1;
     if (auto e = b->alloc.init(); !e.empty()) return "raon1: " + e;
@@ -229,6 +242,12 @@ std::string Engine::raon1_load() {
     if (auto e = b->model.load(b->alloc, gguf_, b->cfg, b->ctx); !e.empty()) return e;
     b->reuse = opts_.prompt_cache;
     b->eos = {b->tok.eos_token_id()};
+    if (want_lanes > 1) {
+        const uint32_t got = b->model.add_lanes(want_lanes);
+        b->lives.resize(got); b->used.assign(got, 0);
+        std::fprintf(stderr, "[raon1] %u request lane%s (asked %u; each keeps its conversation's state, requests take turns)\n",
+                     got, got == 1 ? "" : "s", want_lanes);
+    }
     std::fprintf(stderr, "[raon1] ready: Raon-1 mini (text only) on one card, %.1f GiB, ctx %u, prompt reuse %s (the live sequence)\n",
                  double(b->model.device_bytes()) / double(1ull << 30), b->ctx, b->reuse ? "on" : "off");
     arch_ = ModelArch::kRaon1;
