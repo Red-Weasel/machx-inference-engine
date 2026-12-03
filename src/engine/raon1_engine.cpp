@@ -187,6 +187,11 @@ struct Raon1Sched {
     // soon as it holds the lock (before any wait for a free slot), so the stepper never waits on a thread that waits on it.
     std::atomic<int> waiting{0};
     uint64_t passes = 0;
+    // The readers' side: a slot's outbox / finished / finish_reason and `shutdown` are written holding mu and then omu (that
+    // order), and the request threads wait for their tokens on ocv holding only omu -- so a reader no longer needs mu (which
+    // the stepper holds through each step) and tokens reach the client every step, not in bursts.
+    std::mutex omu;
+    std::condition_variable ocv;
     struct Turn {
         Raon1Sched& S;
         std::unique_lock<std::mutex> lk;
@@ -194,8 +199,8 @@ struct Raon1Sched {
         ~Turn() { ++S.passes; lk.unlock(); S.cv.notify_all(); }
     };
     ~Raon1Sched() {
-        { std::lock_guard<std::mutex> lk(mu); shutdown = true; }
-        cv.notify_all();
+        { std::lock_guard<std::mutex> lk(mu); std::lock_guard<std::mutex> lo(omu); shutdown = true; }
+        cv.notify_all(); ocv.notify_all();
         if (th.joinable()) th.join();
     }
     // IE_RAON_STEP_TIMES=1: per batch size, the step's time, the host sampling time and the gap since the previous step (prompts
@@ -232,12 +237,14 @@ struct Raon1Sched {
                 if (shutdown) return;
             }
             int lead = -1;   // the running slot that waited longest sets this step's alpha
+            bool stopped = false;
             for (int i = 0; i < int(slots.size()); ++i) {
                 auto& s = slots[i];
                 if (!s.running || s.finished) continue;
-                if (s.want_stop) { s.finished = true; s.finish_reason = "abort"; continue; }
+                if (s.want_stop) { { std::lock_guard<std::mutex> lo(omu); s.finished = true; s.finish_reason = "abort"; } stopped = true; continue; }
                 if (lead < 0 || s.since < slots[lead].since) lead = i;
             }
+            if (stopped) ocv.notify_all();
             if (lead < 0) { lk.unlock(); cv.notify_all(); continue; }
             const float alpha = slots[lead].alpha;
             std::vector<int32_t> ids;
@@ -254,6 +261,7 @@ struct Raon1Sched {
             ++steps;
             const auto t1 = clk::now();
             const size_t V = b->cfg.vocab;
+            std::unique_lock<std::mutex> lo(omu);
             for (uint32_t r = 0; r < B; ++r) {
                 auto& s = slots[lanes[r]];
                 s.since = steps;
@@ -271,6 +279,8 @@ struct Raon1Sched {
                 if (++s.made >= s.budget) { s.finished = true; s.finish_reason = "length"; continue; }
                 s.pending = id;
             }
+            lo.unlock();
+            ocv.notify_all();
             if (times_on) {
                 const auto t2 = clk::now();
                 auto ms = [](clk::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
@@ -387,9 +397,9 @@ GenerateResult raon1_run_lanes(Raon1Bundle& b, const std::vector<int32_t>& ids, 
             bool fin = false;
             std::string why;
             {
-                std::unique_lock<std::mutex> lk(S.mu);
+                std::unique_lock<std::mutex> lk(S.omu);
                 auto& s = S.slots[lane];
-                S.cv.wait(lk, [&] { return !s.outbox.empty() || s.finished || S.shutdown; });
+                S.ocv.wait(lk, [&] { return !s.outbox.empty() || s.finished || S.shutdown; });
                 if (t_first == t_go0 && !s.outbox.empty()) t_first = std::chrono::steady_clock::now();
                 got.assign(s.outbox.begin(), s.outbox.end()); s.outbox.clear();
                 fin = s.finished || S.shutdown; why = S.shutdown ? std::string("abort") : s.finish_reason;
@@ -397,10 +407,9 @@ GenerateResult raon1_run_lanes(Raon1Bundle& b, const std::vector<int32_t>& ids, 
             bool stop = false;
             for (int32_t t : got) if (!emit(t)) { stop = true; break; }
             if (stop) {
-                { std::lock_guard<std::mutex> lk(S.mu); S.slots[lane].want_stop = true; }
-                S.cv.notify_all();
-                std::unique_lock<std::mutex> lk(S.mu);
-                S.cv.wait(lk, [&] { return S.slots[lane].finished || S.shutdown; });
+                { Raon1Sched::Turn turn(S); S.slots[lane].want_stop = true; }
+                std::unique_lock<std::mutex> lk(S.omu);
+                S.ocv.wait(lk, [&] { return S.slots[lane].finished || S.shutdown; });
                 r.finish_reason = "abort";
                 break;
             }
