@@ -586,7 +586,9 @@ sycl::event i2_linear_bf16_multi(sycl::queue& q, uint32_t n, const I2LinSeg* seg
     if (!no_rows && (T <= 4 || rowwise) && pk.g0[n] * 8 < rows_max && K >= 1024)   // < 512 rows of a long K: a work-group per row
         return T == 1 ? i2_linear_bf16_rows<1>(q, pk, T, K, round) : i2_linear_bf16_rows<4>(q, pk, T, K, round);
     if (T == 1) return i2_linear_bf16_sg<1>(q, pk, T, K, round);
-    if (T <= 4) return i2_linear_bf16_sg<4>(q, pk, T, K, round);
+    // 2..3 rows: sg<4>; 4 rows take the x-first kernel below (bit-identical per row; card 0, 4 rows a step 34.1 -> 30.9 ms;
+    // at 2 rows x-first was slower: 21.0 -> 22.0 ms, at 3 equal)
+    if (T <= 3) return i2_linear_bf16_sg<4>(q, pk, T, K, round);
     static const uint32_t sgmax = [] { const char* e = std::getenv("IE_INKLING2_LINEAR_SGMAX"); return e ? uint32_t(std::atoi(e)) : 0u; }();
     static const uint32_t xf = [] { const char* e = std::getenv("IE_INKLING2_LINEAR_XF"); return e ? uint32_t(std::atoi(e)) : 10812u; }();
     if (xf == 68 && T <= 6) return i2_linear_bf16_xfirst<6, 8>(q, pk, T, K, round);
