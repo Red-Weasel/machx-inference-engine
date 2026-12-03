@@ -10,6 +10,7 @@
 #include "ie/tokenizer.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -28,6 +29,9 @@ struct Raon1Bundle {
     std::vector<std::vector<int32_t>> lives = std::vector<std::vector<int32_t>>(1);
     std::vector<uint64_t> used = std::vector<uint64_t>(1, 0);
     uint64_t clock = 0;
+    // with more than one lane: the scheduler that steps the decoding requests together (src/engine/raon1_engine.cpp); declared
+    // last so it stops (joins its thread) before the model goes
+    std::shared_ptr<struct Raon1Sched> sched;
     std::vector<int32_t> eos;            // <|im_end|>
     uint32_t             ctx = 0;
     bool                 reuse = true;   // --no-prompt-cache: every request reads its whole prompt

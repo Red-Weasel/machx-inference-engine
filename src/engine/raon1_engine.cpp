@@ -12,6 +12,10 @@
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
+#include <thread>
+#include <mutex>
+#include <deque>
+#include <condition_variable>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -148,6 +152,218 @@ GenerateResult raon1_run(Raon1Bundle& b, const std::vector<int32_t>& ids, float 
 }
 }  // namespace
 
+// ---- request lanes, phase 3: concurrent requests decode together -----------------------------------------------------
+// One slot per lane. A request thread takes a free lane (the one whose tokens are the longest prefix of its prompt, else the
+// least recently used), reads its prompt one piece at a time under the model lock (decode steps of the others run between the
+// pieces), samples its first token, enrolls, then drains the tokens the stepper posts and streams them on its own thread.
+// The stepper runs one step at a time for the enrolled slots that share the effort alpha of the longest-waiting one
+// (Raon1Gpu::forward_lanes; one slot alone takes the one-token path with its graphs), samples each row with its request's
+// parameters and posts the picks.
+struct Raon1Sched {
+    struct Slot {
+        bool used = false, running = false, want_stop = false, finished = false, ignore_eos = false;
+        int32_t pending = 0;              // the token to read next (already emitted)
+        float alpha = 0;
+        Ds41SampleParams p{};
+        uint64_t rng = 0, since = 0;      // the sampler state; the step count when it last ran (fairness between alphas)
+        uint32_t made = 0, budget = 0;
+        std::vector<int32_t> recent;
+        std::deque<int32_t> outbox;
+        std::string finish_reason;
+    };
+    Raon1Bundle* b = nullptr;
+    std::mutex mu;                        // the model and the slots
+    std::condition_variable cv;
+    std::vector<Slot> slots;
+    std::thread th;
+    bool shutdown = false;
+    uint64_t steps = 0;
+    ~Raon1Sched() {
+        { std::lock_guard<std::mutex> lk(mu); shutdown = true; }
+        cv.notify_all();
+        if (th.joinable()) th.join();
+    }
+    void loop() {
+        std::vector<float> lg, row;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] {
+                if (shutdown) return true;
+                for (const auto& s : slots) if (s.running && !s.finished) return true;
+                return false;
+            });
+            if (shutdown) return;
+            int lead = -1;   // the running slot that waited longest sets this step's alpha
+            for (int i = 0; i < int(slots.size()); ++i) {
+                auto& s = slots[i];
+                if (!s.running || s.finished) continue;
+                if (s.want_stop) { s.finished = true; s.finish_reason = "abort"; continue; }
+                if (lead < 0 || s.since < slots[lead].since) lead = i;
+            }
+            if (lead < 0) { lk.unlock(); cv.notify_all(); continue; }
+            const float alpha = slots[lead].alpha;
+            std::vector<int32_t> ids;
+            std::vector<uint32_t> lanes;
+            for (uint32_t i = 0; i < slots.size() && lanes.size() < 16; ++i) {
+                auto& s = slots[i];
+                if (s.running && !s.finished && s.alpha == alpha) { ids.push_back(s.pending); lanes.push_back(i); }
+            }
+            const uint32_t B = uint32_t(lanes.size());
+            std::string e;
+            if (B == 1) { b->model.select_lane(lanes[0]); e = b->model.forward(&ids[0], 1, alpha, &lg); }
+            else e = b->model.forward_lanes(ids.data(), lanes.data(), B, alpha, &lg);
+            ++steps;
+            const size_t V = b->cfg.vocab;
+            for (uint32_t r = 0; r < B; ++r) {
+                auto& s = slots[lanes[r]];
+                s.since = steps;
+                if (!e.empty()) { s.finished = true; s.finish_reason = "error: raon1 decode: " + e; b->lives[lanes[r]].clear(); continue; }
+                b->lives[lanes[r]].push_back(s.pending);
+                row.assign(lg.begin() + size_t(r) * V, lg.begin() + size_t(r + 1) * V);
+                bool fin = true;
+                for (float v : row) if (!std::isfinite(v)) { fin = false; break; }
+                if (!fin) { s.finished = true; s.finish_reason = "error: raon1 non-finite logits"; continue; }
+                const int32_t id = Ds41Generator::sample(row, s.recent, s.p, s.rng);
+                if (!s.ignore_eos && std::find(b->eos.begin(), b->eos.end(), id) != b->eos.end()) { s.finished = true; s.finish_reason = "stop"; continue; }
+                s.recent.push_back(id);
+                if (s.recent.size() > 512) s.recent.erase(s.recent.begin());
+                s.outbox.push_back(id);
+                if (++s.made >= s.budget) { s.finished = true; s.finish_reason = "length"; continue; }
+                s.pending = id;
+            }
+            lk.unlock();
+            cv.notify_all();
+        }
+    }
+};
+
+namespace {
+GenerateResult raon1_run_lanes(Raon1Bundle& b, const std::vector<int32_t>& ids, float alpha, const SamplingParams& sp, const TokenCallback& on_token) {
+    GenerateResult r;
+    Raon1Sched& S = *b.sched;
+    const uint32_t cap = b.ctx, n = uint32_t(ids.size());
+    r.prompt_tokens = n;
+    if (ids.empty()) { r.finish_reason = "error: empty prompt"; return r; }
+    if (n >= cap) { r.finish_reason = "context_length_exceeded"; return r; }
+    const uint32_t room = cap - n;
+    const uint32_t max_new = sp.max_tokens == 0 ? room : std::min(sp.max_tokens, room);
+    uint32_t lane = 0, start = 0;
+    {   // a free lane: the longest prefix of this prompt, else the least recently used
+        std::unique_lock<std::mutex> lk(S.mu);
+        S.cv.wait(lk, [&] { for (const auto& s : S.slots) if (!s.used) return true; return S.shutdown; });
+        if (S.shutdown) { r.finish_reason = "abort"; return r; }
+        int best = -1; size_t bl = 0; int lru = -1;
+        for (uint32_t i = 0; i < S.slots.size(); ++i) {
+            if (S.slots[i].used) continue;
+            const auto& lv = b.lives[i];
+            if (b.reuse && !lv.empty() && lv.size() < n && lv.size() > bl && std::equal(lv.begin(), lv.end(), ids.begin())) { best = int(i); bl = lv.size(); }
+            if (lru < 0 || b.used[i] < b.used[uint32_t(lru)]) lru = int(i);
+        }
+        lane = uint32_t(best >= 0 ? best : lru);
+        S.slots[lane] = Raon1Sched::Slot{};
+        S.slots[lane].used = true;
+        b.used[lane] = ++b.clock;
+        b.model.select_lane(lane);
+        auto& live = b.lives[lane];
+        if (b.reuse && !live.empty() && live.size() < n && live.size() == b.model.pos() && std::equal(live.begin(), live.end(), ids.begin())) {
+            start = uint32_t(live.size()); r.cache_source = "live";
+        } else { b.model.reset(); live.clear(); r.cache_source = "none"; }
+    }
+    auto release = [&] {
+        { std::lock_guard<std::mutex> lk(S.mu); S.slots[lane] = Raon1Sched::Slot{}; }
+        S.cv.notify_all();
+    };
+    r.cached_tokens = start;
+    const auto t_pf = std::chrono::steady_clock::now();
+    std::vector<float> logits;
+    constexpr uint32_t kPiece = 256;
+    for (uint32_t at = start; at < n;) {
+        const uint32_t m = std::min(kPiece, n - at);
+        std::string e;
+        {
+            std::lock_guard<std::mutex> lk(S.mu);
+            b.model.select_lane(lane);
+            e = b.model.forward(ids.data() + at, m, alpha, at + m == n ? &logits : nullptr);
+            if (e.empty()) b.lives[lane].insert(b.lives[lane].end(), ids.begin() + at, ids.begin() + at + m);
+            else { b.lives[lane].clear(); b.model.reset(); }
+        }
+        if (!e.empty()) { release(); r.finish_reason = "error: raon1 prefill: " + e; return r; }
+        at += m;
+        if (at < n && on_token && !on_token(std::string_view{})) { release(); r.finish_reason = "abort"; return r; }
+    }
+    r.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf).count();
+    Ds41SampleParams p; p.temperature = sp.temperature; p.top_k = sp.top_k; p.top_p = sp.top_p; p.min_p = sp.min_p;
+    p.repeat_penalty = sp.repeat_penalty; p.repeat_window = sp.repeat_window;
+    p.seed = sp.seed ? sp.seed : uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    uint64_t rng = p.seed;
+    std::vector<int32_t> recent(ids.end() - std::min<size_t>(ids.size(), 512), ids.end());
+    for (float v : logits) if (!std::isfinite(v)) { release(); r.finish_reason = "error: raon1 non-finite logits"; return r; }
+    const auto t_dec = std::chrono::steady_clock::now();
+    std::string pending_text;
+    auto emit = [&](int32_t id) -> bool {   // false: the client stopped
+        ++r.completion_tokens;
+        pending_text += b.tok.decode(std::vector<int32_t>{id});
+        if (const size_t done = utf8_complete(pending_text)) {
+            const std::string piece = pending_text.substr(0, done);
+            pending_text.erase(0, done);
+            r.text += piece;
+            if (on_token && !on_token(piece)) return false;
+        }
+        return true;
+    };
+    int32_t id = Ds41Generator::sample(logits, recent, p, rng);
+    r.finish_reason = "length";
+    bool go = true;
+    if (!sp.ignore_eos && std::find(b.eos.begin(), b.eos.end(), id) != b.eos.end()) { r.finish_reason = "stop"; go = false; }
+    else {
+        recent.push_back(id);
+        if (recent.size() > 512) recent.erase(recent.begin());
+        if (!emit(id)) { r.finish_reason = "abort"; go = false; }
+        else if (max_new <= 1) go = false;
+    }
+    if (go) {
+        {
+            std::lock_guard<std::mutex> lk(S.mu);
+            auto& s = S.slots[lane];
+            s.pending = id; s.alpha = alpha; s.p = p; s.rng = rng; s.recent = recent; s.made = 1; s.budget = max_new;
+            s.since = S.steps; s.running = true;
+            s.ignore_eos = sp.ignore_eos;
+        }
+        S.cv.notify_all();
+        for (;;) {
+            std::vector<int32_t> got;
+            bool fin = false;
+            std::string why;
+            {
+                std::unique_lock<std::mutex> lk(S.mu);
+                auto& s = S.slots[lane];
+                S.cv.wait(lk, [&] { return !s.outbox.empty() || s.finished || S.shutdown; });
+                got.assign(s.outbox.begin(), s.outbox.end()); s.outbox.clear();
+                fin = s.finished || S.shutdown; why = S.shutdown ? std::string("abort") : s.finish_reason;
+            }
+            bool stop = false;
+            for (int32_t t : got) if (!emit(t)) { stop = true; break; }
+            if (stop) {
+                { std::lock_guard<std::mutex> lk(S.mu); S.slots[lane].want_stop = true; }
+                S.cv.notify_all();
+                std::unique_lock<std::mutex> lk(S.mu);
+                S.cv.wait(lk, [&] { return S.slots[lane].finished || S.shutdown; });
+                r.finish_reason = "abort";
+                break;
+            }
+            if (fin) { r.finish_reason = why; break; }
+        }
+    }
+    if (!pending_text.empty()) { r.text += pending_text; if (on_token) on_token(pending_text); }
+    r.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec).count();
+    std::fprintf(stderr, "[raon1] lane %u (stepped together): prompt %u tokens (%u reused, %s), read %u in %.0f ms; %u new in %.0f ms (%.1f tok/s), %s\n",
+                 lane, n, start, r.cache_source.c_str(), n - start, r.prefill_ms, r.completion_tokens, r.decode_ms,
+                 r.decode_ms > 0 ? r.completion_tokens * 1000.0 / r.decode_ms : 0.0, r.finish_reason.c_str());
+    release();
+    return r;
+}
+}  // namespace
+
 float raon1_effort_alpha(const Raon1Config& c, std::string_view effort) {
     if (c.effort_alpha.empty()) return 0.0f;
     if (effort.empty()) return c.effort_default >= 0 ? c.effort_alpha[size_t(c.effort_default)] : 0.0f;
@@ -252,24 +468,36 @@ std::string Engine::raon1_load() {
                  double(b->model.device_bytes()) / double(1ull << 30), b->ctx, b->reuse ? "on" : "off");
     arch_ = ModelArch::kRaon1;
     raon1_ = std::move(b);
+    if (raon1_->lives.size() > 1) {   // several lanes: concurrent requests decode together (Raon1Sched)
+        auto sc = std::make_shared<Raon1Sched>();
+        sc->b = raon1_.get();
+        sc->slots.resize(raon1_->lives.size());
+        raon1_->sched = sc;
+        sc->th = std::thread([p = sc.get()] { p->loop(); });
+        std::fprintf(stderr, "[raon1] concurrent requests decode together on %zu lanes\n", raon1_->lives.size());
+    }
     return {};
 }
 
 GenerateResult Engine::raon1_generate(const std::string& prompt, const SamplingParams& sp, const TokenCallback& on_token) {
+    const auto ids = raon1_->tok.encode(prompt, /*allow_special=*/true);
+    if (raon1_->sched) return raon1_run_lanes(*raon1_, ids, raon1_effort_alpha(raon1_->cfg, {}), sp, on_token);
     std::lock_guard<std::mutex> lk(raon1_mu_);
-    return raon1_run(*raon1_, raon1_->tok.encode(prompt, /*allow_special=*/true), raon1_effort_alpha(raon1_->cfg, {}), sp, on_token);
+    return raon1_run(*raon1_, ids, raon1_effort_alpha(raon1_->cfg, {}), sp, on_token);
 }
 
 GenerateResult Engine::raon1_chat(std::span<const ChatTurn> turns, const SamplingParams& sp, const TokenCallback& on_token,
                                   bool enable_thinking, std::string_view tools_json, std::string_view reasoning_effort) {
-    std::lock_guard<std::mutex> lk(raon1_mu_);
+    std::unique_lock<std::mutex> lk(raon1_mu_, std::defer_lock);
+    if (!raon1_->sched) lk.lock();   // one lane: one request at a time; lanes: the scheduler orders the model's use
     GenerateResult r;
     std::string err;
     std::vector<std::pair<size_t, size_t>> content;
     const std::string prompt = raon1_render_chat(turns, tools_json, enable_thinking, err, &content);
     if (!err.empty()) { r.finish_reason = "error: " + err; return r; }
     const auto ids = raon1_->tok.encode(prompt, /*allow_special=*/true, content);   // a spelling in the request's text stays text
-    r = raon1_run(*raon1_, ids, raon1_effort_alpha(raon1_->cfg, reasoning_effort), sp, on_token);
+    r = raon1_->sched ? raon1_run_lanes(*raon1_, ids, raon1_effort_alpha(raon1_->cfg, reasoning_effort), sp, on_token)
+                      : raon1_run(*raon1_, ids, raon1_effort_alpha(raon1_->cfg, reasoning_effort), sp, on_token);
     if (r.finish_reason == "stop" || r.finish_reason == "length") {
         // thinking: the prompt opened <think>; the reasoning runs to the model's </think>, the answer follows
         std::string_view text = r.text;
