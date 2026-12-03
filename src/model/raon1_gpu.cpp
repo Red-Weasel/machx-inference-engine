@@ -1856,6 +1856,20 @@ struct Raon1Gpu::Impl {
                 const size_t t = id[0], hh = id[1], r = id[2];
                 QL[(t * nh + hh) * R + r] = C[(hh * S + t) * R + r];
             });
+        } else if (lanes_on() && T <= kMaxLaneRows) {   // lanes: each k_b row read once for every row (each row's sum in the same order)
+            float *Qf = q, *KB = y.k_b, *QL = ql;
+            const uint32_t TT = T;
+            pf("raon L723 rows", sycl::range<2>(nh, R), [=](sycl::id<2> id) {
+                const size_t hh = id[0], r = id[1];
+                const float* kb = KB + (hh * R + r) * nn;
+                float a[kMaxLaneRows];
+                for (uint32_t t = 0; t < TT; ++t) a[t] = 0;
+                for (uint32_t i = 0; i < nn; ++i) {
+                    const float w = kb[i];
+                    for (uint32_t t = 0; t < TT; ++t) a[t] += w * Qf[(t * nh + hh) * nk + i];
+                }
+                for (uint32_t t = 0; t < TT; ++t) QL[(t * nh + hh) * R + r] = a[t];
+            });
         } else {   // q_nope -> latent space: ql[t][h][r] = sum_i k_b[h][r][i] q[t][h][i]
             float *Qf = q, *KB = y.k_b, *QL = ql;
             pf("raon L723", sycl::range<3>(T, nh, R), [=](sycl::id<3> id) {
@@ -1893,6 +1907,27 @@ struct Raon1Gpu::Impl {
                 const size_t t = id[0], hh = id[1], d = id[2];
                 const size_t oi = (t * nh + hh) * dv + d;
                 O16[oi] = sycl::half(C[(hh * S + t) * dv + d] * sigm(G[oi]));
+            });
+        } else if (lanes_on() && T <= kMaxLaneRows) {   // lanes: each v_b row read once for every row (each row's sum in the same order)
+            float *OL = ol, *VB = y.v_b, *G = k; sycl::half* O16 = h16;
+            const uint32_t TT = T;
+            // a sub-group per (head, dim): 16 lanes split the R latent dims (coalesced v_b / ol reads), one sum per row
+            pf("raon L823 rows", sycl::nd_range<1>(size_t(nh) * dv * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const size_t gi = it.get_group(0), hh = gi / dv, d = gi % dv;
+                const uint32_t l = uint32_t(it.get_local_id(0));
+                const float* vb = VB + (hh * dv + d) * R;
+                float a[kMaxLaneRows];
+                for (uint32_t t = 0; t < TT; ++t) a[t] = 0;
+                for (uint32_t r = l; r < R; r += 16) {
+                    const float w = vb[r];
+                    for (uint32_t t = 0; t < TT; ++t) a[t] += w * OL[(t * nh + hh) * R + r];
+                }
+                auto sg = it.get_sub_group();
+                for (uint32_t t = 0; t < TT; ++t) {
+                    const float v2 = sycl::reduce_over_group(sg, a[t], sycl::plus<float>());
+                    const size_t oi = (t * nh + hh) * dv + d;
+                    if (l == 0) O16[oi] = sycl::half(v2 * sigm(G[oi]));
+                }
             });
         } else {   // latent -> value per head (v_b), * sigmoid(gate), to f16
             float *OL = ol, *VB = y.v_b, *G = k; sycl::half* O16 = h16;

@@ -46,7 +46,8 @@ int main(int argc, char** argv) {
     bool kprof_prompt = false;
     bool lane_check = false;
     bool lanes_batch_check = false;   // two lanes stepped together (forward_lanes) vs each alone
-    uint32_t lanes_bench = 0;         // B lanes read the prompt, then 3 warm-up + 64 timed batched greedy steps     // two request lanes interleaved vs one lane straight: the final call's streams bit for bit   // device time per kernel over the prompt (needs IE_QUEUE_PROFILING=1; the prompt's wall time is slower)
+    uint32_t lanes_bench = 0;         // B lanes read the prompt, then 3 warm-up + 64 timed batched greedy steps
+    bool lanes_kprof = false;         // with --lanes-bench: device time per kernel over the 64 steps (IE_QUEUE_PROFILING=1)     // two request lanes interleaved vs one lane straight: the final call's streams bit for bit   // device time per kernel over the prompt (needs IE_QUEUE_PROFILING=1; the prompt's wall time is slower)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
@@ -82,6 +83,7 @@ int main(int argc, char** argv) {
         else if (a == "--lane-check") lane_check = true;
         else if (a == "--lanes-batch-check") lanes_batch_check = true;
         else if (a == "--lanes-bench") lanes_bench = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
+        else if (a == "--lanes-kprof") lanes_kprof = true;
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     ie::GgufReader g;
@@ -136,8 +138,9 @@ int main(int argc, char** argv) {
         m.select_lane(0);
         double t0b = 0;
         std::string first;
+        ie::KernelProfiler lprof;
         for (int s2 = 0; s2 < 3 + 64; ++s2) {
-            if (s2 == 3) t0b = now_s();
+            if (s2 == 3) { t0b = now_s(); if (lanes_kprof) { ie::g_profiler = &lprof; lprof.begin_step(); } }
             if (auto e = m.forward_lanes(next.data(), ln.data(), Bn, effort, &lg); !e.empty()) { std::fprintf(stderr, "%s\n", e.c_str()); return 1; }
             for (uint32_t b = 0; b < Bn; ++b) {
                 const float* row = lg.data() + size_t(b) * c.vocab;
@@ -146,6 +149,16 @@ int main(int argc, char** argv) {
             }
         }
         const double sec = now_s() - t0b;
+        if (lanes_kprof) {
+            auto st = lprof.harvest();
+            ie::g_profiler = nullptr;
+            std::sort(st.begin(), st.end(), [](const auto& a2, const auto& b2) { return a2.total_ns > b2.total_ns; });
+            double dev = 0; uint64_t calls = 0;
+            for (const auto& x : st) { dev += x.total_ms(); calls += x.calls; }
+            std::printf("lanes-kprof: %u lanes, 64 steps: wall %.2f ms a step, device busy %.2f ms a step, %.0f kernels a step\n", Bn, sec / 64 * 1e3, dev / 64, double(calls) / 64);
+            for (size_t i = 0; i < st.size() && i < 18; ++i)
+                std::printf("  %-28s %8.1f %10.3f %10.1f %7.1f%%\n", st[i].name.c_str(), double(st[i].calls) / 64, st[i].total_ms() / 64, st[i].avg_ms() * 1e3, 100.0 * st[i].total_ms() / dev);
+        }
         std::printf("lanes-bench: %u lanes x 64 steps at ~%zu tokens: %.1f tok/s in all, %.1f tok/s a lane (%.2f ms a step)\n",
                     Bn, ids.size(), 64.0 * Bn / sec, 64.0 / sec, sec / 64 * 1e3);
         std::printf("lanes-bench: lane 0 continues: %s\n", first.substr(0, 160).c_str());
