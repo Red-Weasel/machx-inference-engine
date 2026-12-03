@@ -47,6 +47,8 @@ int main(int argc, char** argv) {
     bool lane_check = false;
     bool lanes_batch_check = false;   // two lanes stepped together (forward_lanes) vs each alone
     uint32_t lanes_bench = 0;         // B lanes read the prompt, then 3 warm-up + 64 timed batched greedy steps
+    uint32_t split_check = 0;         // --split-check S: the loaded layers again as two stages [0, S) and [S, n); streams must match
+    bool split_card = false;          // --split-card: the second stage on the second card (ordinal 1), as ie serve's split
     bool lanes_kprof = false;         // with --lanes-bench: device time per kernel over the 64 steps (IE_QUEUE_PROFILING=1)     // two request lanes interleaved vs one lane straight: the final call's streams bit for bit   // device time per kernel over the prompt (needs IE_QUEUE_PROFILING=1; the prompt's wall time is slower)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -84,6 +86,8 @@ int main(int argc, char** argv) {
         else if (a == "--lanes-batch-check") lanes_batch_check = true;
         else if (a == "--lanes-bench") lanes_bench = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
         else if (a == "--lanes-kprof") lanes_kprof = true;
+        else if (a == "--split-check") split_check = uint32_t(std::strtoul(next().c_str(), nullptr, 10));
+        else if (a == "--split-card") split_card = true;
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     ie::GgufReader g;
@@ -119,6 +123,66 @@ int main(int argc, char** argv) {
     for (auto id : ids) std::printf(" %d", id);
     std::printf("\n");
     std::fflush(stdout);
+
+    if (split_check) {   // the same layers as two stages on this device: prompt, one-token steps and a 2-lane step, bit for bit
+        const uint32_t n = m.layer_count(), S = split_check;
+        if (S >= n) { std::fprintf(stderr, "split-check: S must be below the %u loaded layers\n", n); return 2; }
+        ie::DeviceAllocator alloc2;   // (declared before the stages: it outlives them)
+        if (split_card) {
+            if (auto e = alloc2.init("B70", 1); !e.empty()) { std::fprintf(stderr, "second card: %s\n", e.c_str()); return 1; }
+            std::printf("split-check: stage 1 on the second card\n");
+        }
+        ie::Raon1Gpu b0, b1;
+        if (auto e = b0.load(alloc, g, c, ctx, S, 0); !e.empty()) { std::fprintf(stderr, "stage 0: %s\n", e.c_str()); return 1; }
+        if (auto e = b1.load(split_card ? alloc2 : alloc, g, c, ctx, n - S, S); !e.empty()) { std::fprintf(stderr, "stage 1: %s\n", e.c_str()); return 1; }
+        const bool head = n == c.n_layer;
+        int bad = 0;
+        auto cmp = [&](const char* what, const std::vector<float>& a, const std::vector<float>& b) {
+            size_t d = 0;
+            if (a.size() != b.size()) d = std::max(a.size(), b.size());
+            else for (size_t i = 0; i < a.size(); ++i) d += std::memcmp(&a[i], &b[i], 4) != 0;
+            std::printf("split-check: %-28s %zu values, differing %zu\n", what, a.size(), d);
+            bad += d != 0 || a.empty();
+        };
+        std::vector<float> xa, x0, xb, la, lb;
+        auto step = [&](const char* what, const int32_t* tk, uint32_t T) -> bool {
+            std::string e = m.forward(tk, T, effort, head ? &la : nullptr, nullptr, nullptr, nullptr, &xa);
+            if (e.empty()) e = b0.forward(tk, T, effort, nullptr, nullptr, nullptr, nullptr, &x0);
+            if (e.empty()) e = b1.forward(tk, T, effort, head ? &lb : nullptr, nullptr, nullptr, x0.data(), &xb);
+            if (!e.empty()) { std::fprintf(stderr, "split-check %s: %s\n", what, e.c_str()); return false; }
+            cmp(what, xa, xb);
+            if (head) cmp("  logits", la, lb);
+            return true;
+        };
+        // the CPU device has no matrix hardware for the multi-token kernels: there the prompt goes one token a call
+        auto prompt = [&](const char* what) -> bool {
+            if (!cpu) return step(what, ids.data(), uint32_t(ids.size()));
+            for (size_t t = 0; t < ids.size(); ++t) if (!step(what, &ids[t], 1)) return false;
+            return true;
+        };
+        if (!prompt("prompt streams")) return 1;
+        for (int i = 0; i < 3; ++i) {
+            const int32_t tk = ids[size_t(i) % ids.size()];
+            if (!step("one-token step streams", &tk, 1)) return 1;
+        }
+        // lanes: lane 1 reads the prompt on all three, then one batched step over lanes {0, 1}
+        for (ie::Raon1Gpu* x : {&m, &b0, &b1}) if (x->add_lanes(2) < 2) { std::fprintf(stderr, "split-check: no room for 2 lanes\n"); return 1; }
+        for (ie::Raon1Gpu* x : {&m, &b0, &b1}) x->select_lane(1);
+        if (!prompt("lane 1 prompt streams")) return 1;
+        for (ie::Raon1Gpu* x : {&m, &b0, &b1}) x->select_lane(0);
+        {
+            const int32_t tk2[2] = {ids[0], ids.back()};
+            const uint32_t ln2[2] = {0, 1};
+            std::string e = m.forward_lanes(tk2, ln2, 2, effort, head ? &la : nullptr, nullptr, nullptr, &xa);
+            if (e.empty()) e = b0.forward_lanes(tk2, ln2, 2, effort, nullptr, nullptr, nullptr, &x0);
+            if (e.empty()) e = b1.forward_lanes(tk2, ln2, 2, effort, head ? &lb : nullptr, nullptr, x0.data(), &xb);
+            if (!e.empty()) { std::fprintf(stderr, "split-check lanes: %s\n", e.c_str()); return 1; }
+            cmp("2-lane step streams", xa, xb);
+            if (head) cmp("  logits", la, lb);
+        }
+        std::printf(bad ? "split-check: FAIL (%d)\n" : "split-check: PASS\n", bad);
+        return bad ? 1 : 0;
+    }
 
     if (lanes_bench) {
         const uint32_t Bn = lanes_bench;
@@ -156,7 +220,7 @@ int main(int argc, char** argv) {
             double dev = 0; uint64_t calls = 0;
             for (const auto& x : st) { dev += x.total_ms(); calls += x.calls; }
             std::printf("lanes-kprof: %u lanes, 64 steps: wall %.2f ms a step, device busy %.2f ms a step, %.0f kernels a step\n", Bn, sec / 64 * 1e3, dev / 64, double(calls) / 64);
-            for (size_t i = 0; i < st.size() && i < 18; ++i)
+            for (size_t i = 0; i < st.size(); ++i)
                 std::printf("  %-28s %8.1f %10.3f %10.1f %7.1f%%\n", st[i].name.c_str(), double(st[i].calls) / 64, st[i].total_ms() / 64, st[i].avg_ms() * 1e3, 100.0 * st[i].total_ms() / dev);
         }
         std::printf("lanes-bench: %u lanes x 64 steps at ~%zu tokens: %.1f tok/s in all, %.1f tok/s a lane (%.2f ms a step)\n",

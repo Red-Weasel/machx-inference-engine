@@ -510,18 +510,59 @@ std::string raon1_render_chat(std::span<const ChatTurn> turns, std::string_view 
     return std::move(p.text);
 }
 
+std::string Raon1Pipe::load(DeviceAllocator& a0, DeviceAllocator* a1, const GgufReader& g, const Raon1Config& c, uint32_t max_ctx,
+                            uint32_t split) {
+    if (!a1) return s0_.load(a0, g, c, max_ctx);
+    if (split == 0 || split >= c.n_layer) return "raon1: the split layer must be in 1.." + std::to_string(c.n_layer - 1);
+    if (auto e = s0_.load(a0, g, c, max_ctx, split, 0); !e.empty()) return "raon1 card 0 (layers 0.." + std::to_string(split - 1) + "): " + e;
+    s1_ = std::make_unique<Raon1Gpu>();
+    if (auto e = s1_->load(*a1, g, c, max_ctx, c.n_layer - split, split); !e.empty())
+        return "raon1 card 1 (layers " + std::to_string(split) + ".." + std::to_string(c.n_layer - 1) + "): " + e;
+    return {};
+}
+
+uint32_t Raon1Pipe::add_lanes(uint32_t n) {
+    uint32_t got = s0_.add_lanes(n);
+    if (s1_) got = std::min(got, s1_->add_lanes(got));   // (lanes past the smaller count stay unused on the first card)
+    return got;
+}
+
+std::string Raon1Pipe::forward(const int32_t* ids, uint32_t T, float alpha, std::vector<float>* logits) {
+    if (!s1_) return s0_.forward(ids, T, alpha, logits);
+    if (auto e = s0_.forward(ids, T, alpha, nullptr, nullptr, nullptr, nullptr, &x_); !e.empty()) return e;
+    return s1_->forward(ids, T, alpha, logits, nullptr, nullptr, x_.data(), nullptr);
+}
+
+std::string Raon1Pipe::forward_lanes(const int32_t* ids, const uint32_t* lanes, uint32_t B, float alpha, std::vector<float>* logits) {
+    if (!s1_) return s0_.forward_lanes(ids, lanes, B, alpha, logits);
+    if (auto e = s0_.forward_lanes(ids, lanes, B, alpha, nullptr, nullptr, nullptr, &x_); !e.empty()) return e;
+    return s1_->forward_lanes(ids, lanes, B, alpha, logits, nullptr, x_.data(), nullptr);
+}
+
 std::string Engine::raon1_load() {
     auto b = std::make_unique<Raon1Bundle>();
     if (auto e = raon1_config_from_gguf(gguf_, b->cfg); !e.empty()) return e;
     if (auto e = raon1_check_tensors(gguf_, b->cfg); !e.empty()) return e;
     const uint32_t want_lanes = opts_.parallel == kLanesAuto ? 1u : std::max(1u, opts_.parallel);
     if (opts_.parallel == kLanesAuto) opts_.parallel = 1;   // (as before; requests take turns, each lane keeps its conversation)
-    if (opts_.n_gpus > 1) std::fprintf(stderr, "[raon1] one card in this version (--gpus %u): the first one is used\n", opts_.n_gpus);
-    opts_.n_gpus = 1;
+    // a layer split over two cards only when asked for twice: IE_RAON_SPLIT=<first layer on the second card> and --gpus 2
+    uint32_t split = 0;
+    if (const char* v = std::getenv("IE_RAON_SPLIT"); v && *v) {
+        char* end = nullptr;
+        const unsigned long s = std::strtoul(v, &end, 10);
+        if (*end || s == 0 || s >= b->cfg.n_layer) return "raon1: IE_RAON_SPLIT must be a layer in 1.." + std::to_string(b->cfg.n_layer - 1);
+        if (opts_.n_gpus == 2) split = uint32_t(s);
+        else std::fprintf(stderr, "[raon1] IE_RAON_SPLIT is ignored without --gpus 2: one card\n");
+    } else if (opts_.n_gpus > 1) std::fprintf(stderr, "[raon1] one card (--gpus %u without IE_RAON_SPLIT): the first one is used\n", opts_.n_gpus);
+    opts_.n_gpus = split ? 2 : 1;
     if (auto e = b->alloc.init(); !e.empty()) return "raon1: " + e;
+    if (split) {
+        b->alloc2 = std::make_unique<DeviceAllocator>();
+        if (auto e = b->alloc2->init("B70", 1); !e.empty()) return "raon1 second card: " + e;
+    }
     if (auto e = b->tok.load_from_gguf(gguf_); !e.empty()) return "raon1 tokenizer: " + e;
     b->ctx = std::min<uint32_t>(opts_.max_ctx ? opts_.max_ctx : 32768u, b->cfg.ctx);
-    if (auto e = b->model.load(b->alloc, gguf_, b->cfg, b->ctx); !e.empty()) return e;
+    if (auto e = b->model.load(b->alloc, b->alloc2.get(), gguf_, b->cfg, b->ctx, split); !e.empty()) return e;
     b->reuse = opts_.prompt_cache;
     b->eos = {b->tok.eos_token_id()};
     if (want_lanes > 1) {
@@ -530,8 +571,10 @@ std::string Engine::raon1_load() {
         std::fprintf(stderr, "[raon1] %u request lane%s (asked %u; each keeps its conversation's state, requests take turns)\n",
                      got, got == 1 ? "" : "s", want_lanes);
     }
-    std::fprintf(stderr, "[raon1] ready: Raon-1 mini (text only) on one card, %.1f GiB, ctx %u, prompt reuse %s (the live sequence)\n",
-                 double(b->model.device_bytes()) / double(1ull << 30), b->ctx, b->reuse ? "on" : "off");
+    if (split) std::fprintf(stderr, "[raon1] layer split: layers 0..%u on the first card, %u..%u and the head on the second\n",
+                            split - 1, split, b->cfg.n_layer - 1);
+    std::fprintf(stderr, "[raon1] ready: Raon-1 mini (text only) on %s, %.1f GiB, ctx %u, prompt reuse %s (the live sequence)\n",
+                 split ? "two cards" : "one card", double(b->model.device_bytes()) / double(1ull << 30), b->ctx, b->reuse ? "on" : "off");
     arch_ = ModelArch::kRaon1;
     raon1_ = std::move(b);
     if (raon1_->lives.size() > 1) {   // several lanes: concurrent requests decode together (Raon1Sched)

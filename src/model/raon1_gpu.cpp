@@ -415,6 +415,8 @@ struct Raon1Gpu::Impl {
     const GgufReader* g = nullptr;
     Raon1Config c;
     uint32_t n_run = 0, max_ctx = 0, pos = 0;
+    uint32_t l0 = 0;   // the first model layer this object runs (a stage of a split: layers [l0, l0 + n_run))
+    bool has_head() const { return l0 + n_run == c.n_layer; }
     uint64_t bytes = 0;
     std::vector<void*> owned;
 
@@ -712,9 +714,12 @@ struct Raon1Gpu::Impl {
         return {};
     }
 
-    std::string load(DeviceAllocator& a, const GgufReader& gg, const Raon1Config& cc, uint32_t ctx, uint32_t n_layers) {
+    std::string load(DeviceAllocator& a, const GgufReader& gg, const Raon1Config& cc, uint32_t ctx, uint32_t n_layers,
+                     uint32_t first_layer) {
         alloc = &a; g = &gg; c = cc; max_ctx = ctx;
-        n_run = n_layers ? std::min(n_layers, c.n_layer) : c.n_layer;
+        if (first_layer >= c.n_layer) return "raon1 gpu: first layer past the model";
+        l0 = first_layer;
+        n_run = n_layers ? std::min(n_layers, c.n_layer - l0) : c.n_layer - l0;
         if (c.hc > uint32_t(kMaxHc)) return "raon1 gpu: more than 8 mHC streams";
         if (c.kda_dim != 128) return "raon1 gpu: the RDA kernels take 128-wide heads only";
         if (!c.expert_norm) return "raon1 gpu: the router kernel always normalizes the expert weights (expert_weights_norm is false)";
@@ -725,7 +730,7 @@ struct Raon1Gpu::Impl {
         auto W = [&](const std::string& n, RawW& w) { if (e.empty()) e = up_raw(n, w); };
         for (uint32_t l = 0; l < n_run && e.empty(); ++l) {
             Layer& y = L[l];
-            const std::string b = "blk." + std::to_string(l) + ".";
+            const std::string b = "blk." + std::to_string(l0 + l) + ".";
             F(b + "attn_norm.weight", y.attn_norm); F(b + "ffn_norm.weight", y.ffn_norm);
             const char* site[2] = {"attn", "ffn"};
             for (int s = 0; s < 2; ++s) {
@@ -733,7 +738,7 @@ struct Raon1Gpu::Impl {
                 F(b + "hc_" + site[s] + "_base.weight", y.hc_base[s]);
                 F(b + "hc_" + site[s] + "_scale.weight", y.hc_scale[s]);
             }
-            if (!c.is_mla[l]) {
+            if (!c.is_mla[l0 + l]) {
                 W(b + "attn_q.weight", y.wq); W(b + "attn_k.weight", y.wk); W(b + "attn_v.weight", y.wv);
                 W(b + "ssm_g.weight", y.wg); W(b + "attn_output.weight", y.wo);
                 F(b + "ssm_conv1d_q.weight", y.conv[0]); F(b + "ssm_conv1d_k.weight", y.conv[1]); F(b + "ssm_conv1d_v.weight", y.conv[2]);
@@ -792,7 +797,7 @@ struct Raon1Gpu::Impl {
                     else Q().memset(y.cache, 0, cn * 2).wait();
                 }
             }
-            if (!c.is_moe(l)) {
+            if (!c.is_moe(l0 + l)) {
                 W(b + "ffn_gate.weight", y.gt); W(b + "ffn_up.weight", y.up); W(b + "ffn_down.weight", y.down);
             } else {
                 F(b + "ffn_gate_inp.weight", y.gate_inp); F(b + "exp_probs_b.bias", y.probs_b);
@@ -805,10 +810,10 @@ struct Raon1Gpu::Impl {
                 }
                 W(b + "ffn_down_exps.weight", y.down_e);
                 W(b + "ffn_gate_shexp.weight", y.gate_s); W(b + "ffn_up_shexp.weight", y.up_s); W(b + "ffn_down_shexp.weight", y.down_s);
-                if (c.steered(l)) F(b + "ffn_effort_steer.weight", y.steer);
+                if (c.steered(l0 + l)) F(b + "ffn_effort_steer.weight", y.steer);
             }
         }
-        if (e.empty() && n_run == c.n_layer) { F("output_norm.weight", out_norm); W("output.weight", output); }
+        if (e.empty() && has_head()) { F("output_norm.weight", out_norm); W("output.weight", output); }
         if (e.empty() && dense_f16) e = make_f16_copies();
         if (e.empty() && use_c32) e = make_c32_copies();
         if (e.empty() && expert_gemv) {
@@ -820,7 +825,7 @@ struct Raon1Gpu::Impl {
             for (uint32_t l = 0; l < n_run && e.empty(); ++l) {
                 Layer& y = L[l];
                 BankQ dk;
-                if (!c.is_moe(l) || !(y.gate_e.dt == DType::kQ4_K && y.up_e.dt == DType::kQ4_K && y.gate_e.N % 64 == 0 &&
+                if (!c.is_moe(l0 + l) || !(y.gate_e.dt == DType::kQ4_K && y.up_e.dt == DType::kQ4_K && y.gate_e.N % 64 == 0 &&
                                       c.hidden % 256 == 0 && qwen4_bank_kind(y.down_e.dt, y.down_e.K, dk))) continue;
                 const uint64_t dslot = uint64_t(y.down_e.N) * y.down_e.col_bytes;
                 if (raon1_down_soa_reorder(Q(), y.down_e.dt, const_cast<uint8_t*>(y.down_e.d), dslot, y.down_e.K, y.down_e.N, c.n_expert))
@@ -2092,7 +2097,7 @@ struct Raon1Gpu::Impl {
     // One token for each of B distinct lanes (B <= kMaxLaneRows) in one step: weights read once for all rows, the state parts per
     // row on each lane's buffers. logits: [B][vocab]; l_out as forward's (B rows). Each lane's position advances by one.
     std::string forward_lanes(const int32_t* ids, const uint32_t* ln, uint32_t B, float alpha, std::vector<float>* logits,
-                              std::vector<float>* l_out) {
+                              std::vector<float>* l_out, const float* x_in = nullptr, std::vector<float>* x_out = nullptr) {
         if (B == 0 || B > kMaxLaneRows) return "raon1 gpu: 1 .. 16 lanes a step";
         lanes[cur_lane].pos = pos;
         std::vector<int32_t> hp(B);
@@ -2103,7 +2108,7 @@ struct Raon1Gpu::Impl {
             hp[r] = int32_t(lanes[ln[r]].pos);
         }
         if (!d_posv) { d_posv = dev<int32_t>(kMaxLaneRows); if (!d_posv) return "raon1 gpu: out of device memory (lane positions)"; }
-        if (logits && n_run == c.n_layer && !ylog16) {
+        if (logits && has_head() && !ylog16) {
             ylog16 = dev<sycl::half>(size_t(kMaxLaneRows) * c.vocab); lg_rows = dev<float>(size_t(kMaxLaneRows) * c.vocab);
             if (!ylog16 || !lg_rows) return "raon1 gpu: out of device memory (lane logits)";
         }
@@ -2121,7 +2126,7 @@ struct Raon1Gpu::Impl {
         }
         row_lane.assign(ln, ln + B);
         row_pos.assign(hp.begin(), hp.end());
-        const std::string e = forward(ids, B, alpha, logits, l_out, nullptr);
+        const std::string e = forward(ids, B, alpha, logits, l_out, nullptr, x_in, x_out);
         row_lane.clear(); row_pos.clear();
         if (!e.empty()) return e;
         for (uint32_t r = 0; r < B; ++r) lanes[ln[r]].pos += 1;
@@ -2132,21 +2137,25 @@ struct Raon1Gpu::Impl {
     bool all_moe_on_card() const {
         BankQ dk;
         for (uint32_t l = 0; l < n_run; ++l) {
-            if (!c.is_moe(l)) continue;
+            if (!c.is_moe(l0 + l)) continue;
             const Layer& y = L[l];
             if (!(y.gate_e.dt == DType::kQ4_K && y.up_e.dt == DType::kQ4_K && y.gate_e.N % 64 == 0 && c.hidden % 256 == 0 &&
                   qwen4_bank_kind(y.down_e.dt, y.down_e.K, dk) && eq8)) return false;
         }
         return true;
     }
+    // x_in: the streams [T][hc][hidden] from the previous stage of a split instead of the embedding (needed when l0 > 0);
+    // x_out: the streams after this object's last layer (its final post-mix done), for the next stage.
     std::string forward(const int32_t* ids, uint32_t T, float alpha, std::vector<float>* logits, std::vector<float>* lout,
-                        std::vector<int32_t>* experts) {
+                        std::vector<int32_t>* experts, const float* x_in = nullptr, std::vector<float>* x_out = nullptr) {
         if (T == 0) return "raon1 gpu: no tokens";
+        if (l0 > 0 && !x_in) return "raon1 gpu: a later stage of a split needs the previous stage's streams";
         if (!lanes_on() && pos + T > max_ctx) return "raon1 gpu: past the context";
         if (auto e = ensure_scratch(T); !e.empty()) return e;
         const uint32_t H = c.hidden, hc = c.hc;
-        // embedding rows from the mmapped file, every stream = the row
-        {
+        // embedding rows from the mmapped file, every stream = the row (a later stage: the previous stage's streams)
+        if (x_in) alloc->h2d(inp, x_in, size_t(T) * hc * H * 4);
+        else {
             const GgufTensorInfo* te = g->find_tensor("token_embd.weight");
             if (!te || te->dtype != DType::kQ4_K) return "raon1 gpu: token_embd is not Q4_K";
             const uint64_t rb = te->nbytes / te->shape[1];
@@ -2168,7 +2177,7 @@ struct Raon1Gpu::Impl {
         std::vector<float> hw(size_t(T) * c.top_k);
         if (prof) { Q().wait(); prof_t = std::chrono::steady_clock::now(); }
         Q().fill(d_pos, int32_t(pos), 1);
-        const bool head = logits && n_run == c.n_layer;
+        const bool head = logits && has_head();
         if (head) logits->assign(size_t(lanes_on() ? T : 1) * c.vocab, 0.0f);
         // the layers, the last post-mix and the head (to lg_all): run now, or recorded once and replayed (IE_RAON_GRAPH)
         // (IE_RAON_FUSED_DUMP=1, a check: the graph runs and the expert dump stays -1, its read-back would wait inside the step)
@@ -2179,7 +2188,7 @@ struct Raon1Gpu::Impl {
         for (uint32_t l = 0; l < n_run; ++l) {
             Layer& y = L[l];
             std::string e;
-            const std::string at = " (layer " + std::to_string(l) + ")";
+            const std::string at = " (layer " + std::to_string(l0 + l) + ")";
             const bool fuse = fuse_ok;   // a per-layer dump needs each layer's post-mix done at its end
             try {
                 if (fuse) hc_fused(l > 0, y.hc_fn[0], y.hc_scale[0], y.hc_base[0], y.attn_norm, T);   // the previous layer's FFN post-mix first
@@ -2188,8 +2197,8 @@ struct Raon1Gpu::Impl {
             }
             catch (const sycl::exception& ex) { return std::string("raon1 gpu: hc_pre / attn_norm") + at + ": " + ex.what(); }
             tick("mhc + norms");
-            try { e = c.is_mla[l] ? mla(y, T) : rda(y, T); check(); }
-            catch (const sycl::exception& ex) { return std::string(c.is_mla[l] ? "raon1 gpu: mla" : "raon1 gpu: rda") + at + ": " + ex.what(); }
+            try { e = c.is_mla[l0 + l] ? mla(y, T) : rda(y, T); check(); }
+            catch (const sycl::exception& ex) { return std::string(c.is_mla[l0 + l] ? "raon1 gpu: mla" : "raon1 gpu: rda") + at + ": " + ex.what(); }
             if (!e.empty()) return e;
             try {
                 if (fuse) hc_fused(true, y.hc_fn[1], y.hc_scale[1], y.hc_base[1], y.ffn_norm, T);
@@ -2199,7 +2208,7 @@ struct Raon1Gpu::Impl {
             catch (const sycl::exception& ex) { return std::string("raon1 gpu: hc_post / hc_pre / ffn_norm") + at + ": " + ex.what(); }
             tick("mhc + norms");
             try {
-            if (!c.is_moe(l)) {
+            if (!c.is_moe(l0 + l)) {
                 if (!(e = situ_ffn(y.gt, y.up, y.down, x16, T, branch)).empty()) return e;
                 tick("dense ffn");
             } else {
@@ -2382,6 +2391,7 @@ struct Raon1Gpu::Impl {
             prof_dec_n = 0;
         }
         if (head) Q().memcpy(logits->data(), lanes_on() ? lg_rows : lg_all, size_t(lanes_on() ? T : 1) * c.vocab * 4).wait();
+        if (x_out) { x_out->resize(size_t(T) * hc * H); Q().memcpy(x_out->data(), inp, x_out->size() * 4).wait(); }
         Q().wait();
         if (!lanes_on()) pos += T;
         return {};
@@ -2390,8 +2400,9 @@ struct Raon1Gpu::Impl {
 
 Raon1Gpu::Raon1Gpu() : p_(std::make_unique<Impl>()) {}
 Raon1Gpu::~Raon1Gpu() = default;
-std::string Raon1Gpu::load(DeviceAllocator& a, const GgufReader& g, const Raon1Config& c, uint32_t max_ctx, uint32_t n_layers) {
-    return p_->load(a, g, c, max_ctx, n_layers);
+std::string Raon1Gpu::load(DeviceAllocator& a, const GgufReader& g, const Raon1Config& c, uint32_t max_ctx, uint32_t n_layers,
+                           uint32_t first_layer) {
+    return p_->load(a, g, c, max_ctx, n_layers, first_layer);
 }
 void Raon1Gpu::reset() { p_->reset(); }
 uint32_t Raon1Gpu::add_lanes(uint32_t n) { return p_->add_lanes(n); }
@@ -2399,12 +2410,16 @@ void Raon1Gpu::select_lane(uint32_t i) { p_->select_lane(i); }
 uint32_t Raon1Gpu::lane() const noexcept { return p_->cur_lane; }
 uint32_t Raon1Gpu::lane_count() const noexcept { return uint32_t(p_->lanes.size()); }
 std::string Raon1Gpu::forward_lanes(const int32_t* ids, const uint32_t* lanes, uint32_t B, float alpha, std::vector<float>* logits,
-                                    std::vector<float>* l_out) { return p_->forward_lanes(ids, lanes, B, alpha, logits, l_out); }
+                                    std::vector<float>* l_out, const float* x_in, std::vector<float>* x_out) {
+    return p_->forward_lanes(ids, lanes, B, alpha, logits, l_out, x_in, x_out);
+}
 uint32_t Raon1Gpu::pos() const noexcept { return p_->pos; }
 uint64_t Raon1Gpu::device_bytes() const noexcept { return p_->bytes; }
 std::string Raon1Gpu::forward(const int32_t* ids, uint32_t T, float alpha, std::vector<float>* logits, std::vector<float>* l_out,
-                              std::vector<int32_t>* experts) {
-    return p_->forward(ids, T, alpha, logits, l_out, experts);
+                              std::vector<int32_t>* experts, const float* x_in, std::vector<float>* x_out) {
+    return p_->forward(ids, T, alpha, logits, l_out, experts, x_in, x_out);
 }
+uint32_t Raon1Gpu::first_layer() const noexcept { return p_->l0; }
+uint32_t Raon1Gpu::layer_count() const noexcept { return p_->n_run; }
 
 }  // namespace ie

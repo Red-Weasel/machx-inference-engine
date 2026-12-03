@@ -19,10 +19,33 @@
 
 namespace ie {
 
+// Raon-1 mini on one card, or as a layer split over two (IE_RAON_SPLIT=S with --gpus 2): layers [0, S) on the first card,
+// [S, n) and the head on the second. Between the stages the streams [T][hc][hidden] f32 pass through the host. The stages
+// run one after the other, so a split is not faster than one card: it is for when one card is too small.
+class Raon1Pipe {
+public:
+    std::string load(DeviceAllocator& a0, DeviceAllocator* a1, const GgufReader& g, const Raon1Config& c, uint32_t max_ctx,
+                     uint32_t split);
+    bool split() const noexcept { return s1_ != nullptr; }
+    void reset() { s0_.reset(); if (s1_) s1_->reset(); }
+    uint32_t add_lanes(uint32_t n);
+    void select_lane(uint32_t i) { s0_.select_lane(i); if (s1_) s1_->select_lane(i); }
+    uint32_t pos() const noexcept { return s0_.pos(); }
+    uint64_t device_bytes() const noexcept { return s0_.device_bytes() + (s1_ ? s1_->device_bytes() : 0); }
+    std::string forward(const int32_t* ids, uint32_t T, float alpha, std::vector<float>* logits);
+    std::string forward_lanes(const int32_t* ids, const uint32_t* lanes, uint32_t B, float alpha, std::vector<float>* logits);
+
+private:
+    Raon1Gpu s0_;
+    std::unique_ptr<Raon1Gpu> s1_;
+    std::vector<float> x_;   // the streams between the stages
+};
+
 struct Raon1Bundle {
-    DeviceAllocator      alloc;          // one card (the first the engine sees)
+    DeviceAllocator      alloc;          // the first card
+    std::unique_ptr<DeviceAllocator> alloc2;   // the second card of a layer split (IE_RAON_SPLIT)
     Raon1Config          cfg;
-    Raon1Gpu             model;          // reads the Engine's GgufReader (the embedding rows): it lives as long as the Engine
+    Raon1Pipe            model;          // reads the Engine's GgufReader (the embedding rows): it lives as long as the Engine
     Tokenizer            tok;
     // per request lane (Raon1Gpu::add_lanes): the tokens that lane has read (prefix reuse: a lane can only continue or restart)
     // and when it was last used (a request without a matching lane takes the least recently used one)

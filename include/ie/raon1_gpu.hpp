@@ -55,8 +55,13 @@ public:
     Raon1Gpu(const Raon1Gpu&) = delete;
     Raon1Gpu& operator=(const Raon1Gpu&) = delete;
 
-    // n_layers: run only the first n layers (0 = all; fewer skips the head: for checks on a small device).
-    std::string load(DeviceAllocator& alloc, const GgufReader& g, const Raon1Config& c, uint32_t max_ctx, uint32_t n_layers = 0);
+    // n_layers: run only n layers (0 = all from first_layer; fewer skips the head: for checks on a small device).
+    // first_layer > 0: a later stage of a layer split (layers [first_layer, first_layer + n)); its forward calls take the
+    // previous stage's streams (x_in) instead of the embedding. The head is loaded only by the stage that ends the model.
+    std::string load(DeviceAllocator& alloc, const GgufReader& g, const Raon1Config& c, uint32_t max_ctx, uint32_t n_layers = 0,
+                     uint32_t first_layer = 0);
+    uint32_t first_layer() const noexcept;
+    uint32_t layer_count() const noexcept;
     void reset();                         // empty state, position 0 (the current lane)
     // Request lanes: each conversation's recurrent state, MLA caches and position in its own buffers (~50 MB + 8.1 KB a token
     // of max_ctx a lane). add_lanes grows to n lanes (new ones empty) and stops early when the card is full: returns the count.
@@ -68,14 +73,16 @@ public:
     // One token each for B distinct lanes (B <= 16) in one step (the batched decode): logits [B][vocab], l_out as forward's for
     // B rows. Each lane's position advances by one; the current lane stays selected.
     std::string forward_lanes(const int32_t* ids, const uint32_t* lanes, uint32_t B, float alpha, std::vector<float>* logits,
-                              std::vector<float>* l_out = nullptr);
+                              std::vector<float>* l_out = nullptr, const float* x_in = nullptr, std::vector<float>* x_out = nullptr);
     uint32_t pos() const noexcept;
     uint64_t device_bytes() const noexcept;
 
     // T tokens at the current position. logits: the last token's [vocab] (only with all layers). l_out: the streams after
     // each layer run, [n_layers][T][hc][hidden] (as raon1_ref's dump). experts: [n_layers][T][top_k], -1 in dense layers.
+    // x_in / x_out (a layer split): the streams [T][hc][hidden] from the previous stage / after this stage's last layer.
     std::string forward(const int32_t* ids, uint32_t T, float effort_alpha, std::vector<float>* logits,
-                        std::vector<float>* l_out = nullptr, std::vector<int32_t>* experts = nullptr);
+                        std::vector<float>* l_out = nullptr, std::vector<int32_t>* experts = nullptr,
+                        const float* x_in = nullptr, std::vector<float>* x_out = nullptr);
 
 private:
     struct Impl;
