@@ -204,6 +204,19 @@ int main(int argc, char** argv) {
                 if (V) {
                     for (size_t i = 0; i < V; ++i) { const double d = double(bg[st][row * V + i]) - ref[0][i]; num += d * d; den += double(ref[0][i]) * ref[0][i]; diff += bg[st][row * V + i] != ref[0][i]; }
                     nval = V;
+                    // what a reader sees: the same top token? KL(alone || batched) of the softmax
+                    const float* gb = bg[st].data() + row * V; const float* rf = ref[0].data();
+                    size_t ar = 0, ab = 0; double mr = rf[0], mb = gb[0];
+                    for (size_t i = 1; i < V; ++i) { if (rf[i] > mr) { mr = rf[i]; ar = i; } if (gb[i] > mb) { mb = gb[i]; ab = i; } }
+                    double zr = 0, zb = 0;
+                    for (size_t i = 0; i < V; ++i) { zr += std::exp(rf[i] - mr); zb += std::exp(gb[i] - mb); }
+                    double kl = 0;
+                    for (size_t i = 0; i < V; ++i) {
+                        const double lr = rf[i] - mr - std::log(zr), lb = gb[i] - mb - std::log(zb);
+                        kl += std::exp(lr) * (lr - lb);
+                    }
+                    std::printf("lanes-batch-check: step %d row %d: top-1 %s (%zu / %zu), KL %.2e, p(top) %.3f / %.3f\n", st, row,
+                                ar == ab ? "same" : "DIFFERENT", ar, ab, kl, 1.0 / zr, 1.0 / zb);
                 } else {
                     const size_t L = layers ? layers : c.n_layer, unit = ref[1].size() / L;   // one row's [hc][H]
                     const float* rr = ref[1].data() + (L - 1) * unit;

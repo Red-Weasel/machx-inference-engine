@@ -14,11 +14,13 @@
 #include <algorithm>
 #include <thread>
 #include <mutex>
+#include <atomic>
 #include <deque>
 #include <condition_variable>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace ie {
 
@@ -178,21 +180,57 @@ struct Raon1Sched {
     std::thread th;
     bool shutdown = false;
     uint64_t steps = 0;
+    // Turns: std::mutex is not fair, and the stepper locks again right after each step, so a request's admission and prompt
+    // pieces waited until every lane had finished (measured: one request decoded alone for 127 steps, then the rest joined).
+    // A request section counts itself in `waiting` until it holds the lock; the stepper, seeing one waiting, lets one section
+    // through (`passes` moves) before its next step: prompt pieces and decode steps take turns. A section stops counting as
+    // soon as it holds the lock (before any wait for a free slot), so the stepper never waits on a thread that waits on it.
+    std::atomic<int> waiting{0};
+    uint64_t passes = 0;
+    struct Turn {
+        Raon1Sched& S;
+        std::unique_lock<std::mutex> lk;
+        explicit Turn(Raon1Sched& s) : S(s), lk((++s.waiting, s.mu)) { --S.waiting; S.cv.notify_all(); }   // the stepper re-checks `waiting`
+        ~Turn() { ++S.passes; lk.unlock(); S.cv.notify_all(); }
+    };
     ~Raon1Sched() {
         { std::lock_guard<std::mutex> lk(mu); shutdown = true; }
         cv.notify_all();
         if (th.joinable()) th.join();
     }
+    // IE_RAON_STEP_TIMES=1: per batch size, the step's time, the host sampling time and the gap since the previous step (prompts
+    // read between steps), printed when the stepper goes idle.
+    struct Times { uint64_t n = 0; double fwd = 0, smp = 0, gap = 0; };
     void loop() {
         std::vector<float> lg, row;
+        static const bool times_on = [] { const char* v = std::getenv("IE_RAON_STEP_TIMES"); return v && *v == '1'; }();
+        using clk = std::chrono::steady_clock;
+        std::vector<Times> tm(17);
+        clk::time_point last_end{};
         for (;;) {
             std::unique_lock<std::mutex> lk(mu);
+            if (times_on) {
+                bool busy = false;
+                for (const auto& s : slots) busy = busy || (s.running && !s.finished);
+                if (!busy) {
+                    for (size_t k = 1; k < tm.size(); ++k)
+                        if (tm[k].n) std::fprintf(stderr, "[raon1] steps of %zu row(s): %llu, step %.2f ms, sampling %.2f ms, gap before %.2f ms (avg)\n", k,
+                                                  (unsigned long long)tm[k].n, tm[k].fwd / tm[k].n, tm[k].smp / tm[k].n, tm[k].gap / tm[k].n);
+                    tm.assign(17, Times{}); last_end = {};
+                }
+            }
             cv.wait(lk, [&] {
                 if (shutdown) return true;
                 for (const auto& s : slots) if (s.running && !s.finished) return true;
                 return false;
             });
             if (shutdown) return;
+            static const bool turns_on = [] { const char* v = std::getenv("IE_RAON_SCHED_TURNS"); return !(v && *v == '0'); }();
+            if (turns_on && waiting.load() > 0) {   // a request section is waiting for the lock: one goes first (IE_RAON_SCHED_TURNS=0: off)
+                const uint64_t p0 = passes;
+                cv.wait(lk, [&] { return passes != p0 || waiting.load() == 0 || shutdown; });
+                if (shutdown) return;
+            }
             int lead = -1;   // the running slot that waited longest sets this step's alpha
             for (int i = 0; i < int(slots.size()); ++i) {
                 auto& s = slots[i];
@@ -210,9 +248,11 @@ struct Raon1Sched {
             }
             const uint32_t B = uint32_t(lanes.size());
             std::string e;
+            const auto t0 = clk::now();
             if (B == 1) { b->model.select_lane(lanes[0]); e = b->model.forward(&ids[0], 1, alpha, &lg); }
             else e = b->model.forward_lanes(ids.data(), lanes.data(), B, alpha, &lg);
             ++steps;
+            const auto t1 = clk::now();
             const size_t V = b->cfg.vocab;
             for (uint32_t r = 0; r < B; ++r) {
                 auto& s = slots[lanes[r]];
@@ -230,6 +270,13 @@ struct Raon1Sched {
                 s.outbox.push_back(id);
                 if (++s.made >= s.budget) { s.finished = true; s.finish_reason = "length"; continue; }
                 s.pending = id;
+            }
+            if (times_on) {
+                const auto t2 = clk::now();
+                auto ms = [](clk::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+                auto& w = tm[B];
+                ++w.n; w.fwd += ms(t1 - t0); w.smp += ms(t2 - t1); if (last_end != clk::time_point{}) w.gap += ms(t0 - last_end);
+                last_end = t2;
             }
             lk.unlock();
             cv.notify_all();
@@ -249,7 +296,8 @@ GenerateResult raon1_run_lanes(Raon1Bundle& b, const std::vector<int32_t>& ids, 
     const uint32_t max_new = sp.max_tokens == 0 ? room : std::min(sp.max_tokens, room);
     uint32_t lane = 0, start = 0;
     {   // a free lane: the longest prefix of this prompt, else the least recently used
-        std::unique_lock<std::mutex> lk(S.mu);
+        Raon1Sched::Turn turn(S);
+        auto& lk = turn.lk;
         S.cv.wait(lk, [&] { for (const auto& s : S.slots) if (!s.used) return true; return S.shutdown; });
         if (S.shutdown) { r.finish_reason = "abort"; return r; }
         int best = -1; size_t bl = 0; int lru = -1;
@@ -281,7 +329,7 @@ GenerateResult raon1_run_lanes(Raon1Bundle& b, const std::vector<int32_t>& ids, 
         const uint32_t m = std::min(kPiece, n - at);
         std::string e;
         {
-            std::lock_guard<std::mutex> lk(S.mu);
+            Raon1Sched::Turn turn(S);
             b.model.select_lane(lane);
             e = b.model.forward(ids.data() + at, m, alpha, at + m == n ? &logits : nullptr);
             if (e.empty()) b.lives[lane].insert(b.lives[lane].end(), ids.begin() + at, ids.begin() + at + m);
@@ -321,9 +369,13 @@ GenerateResult raon1_run_lanes(Raon1Bundle& b, const std::vector<int32_t>& ids, 
         if (!emit(id)) { r.finish_reason = "abort"; go = false; }
         else if (max_new <= 1) go = false;
     }
+    // IE_RAON_STEP_TIMES=1: where the time between the prompt and the first batched token goes
+    const auto t_go0 = std::chrono::steady_clock::now();
+    auto t_go1 = t_go0, t_first = t_go0;
     if (go) {
         {
-            std::lock_guard<std::mutex> lk(S.mu);
+            Raon1Sched::Turn turn(S);
+            t_go1 = std::chrono::steady_clock::now();
             auto& s = S.slots[lane];
             s.pending = id; s.alpha = alpha; s.p = p; s.rng = rng; s.recent = recent; s.made = 1; s.budget = max_new;
             s.since = S.steps; s.running = true;
@@ -338,6 +390,7 @@ GenerateResult raon1_run_lanes(Raon1Bundle& b, const std::vector<int32_t>& ids, 
                 std::unique_lock<std::mutex> lk(S.mu);
                 auto& s = S.slots[lane];
                 S.cv.wait(lk, [&] { return !s.outbox.empty() || s.finished || S.shutdown; });
+                if (t_first == t_go0 && !s.outbox.empty()) t_first = std::chrono::steady_clock::now();
                 got.assign(s.outbox.begin(), s.outbox.end()); s.outbox.clear();
                 fin = s.finished || S.shutdown; why = S.shutdown ? std::string("abort") : s.finish_reason;
             }
@@ -359,6 +412,11 @@ GenerateResult raon1_run_lanes(Raon1Bundle& b, const std::vector<int32_t>& ids, 
     std::fprintf(stderr, "[raon1] lane %u (stepped together): prompt %u tokens (%u reused, %s), read %u in %.0f ms; %u new in %.0f ms (%.1f tok/s), %s\n",
                  lane, n, start, r.cache_source.c_str(), n - start, r.prefill_ms, r.completion_tokens, r.decode_ms,
                  r.decode_ms > 0 ? r.completion_tokens * 1000.0 / r.decode_ms : 0.0, r.finish_reason.c_str());
+    if (const char* v = std::getenv("IE_RAON_STEP_TIMES"); v && *v == '1') {
+        auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        std::fprintf(stderr, "[raon1] lane %u start: first token %.1f ms, waiting to go live %.1f ms, then first batched token %.1f ms\n", lane,
+                     ms(t_go0 - t_dec), ms(t_go1 - t_go0), t_first == t_go0 ? -1.0 : ms(t_first - t_go1));
+    }
     release();
     return r;
 }
