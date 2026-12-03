@@ -846,7 +846,13 @@ int main(int argc, char** argv) {
                         real_next[b] = top_n(row, 1)[0];
                     }
             };
-            for (int w = 0; w < 3; ++w) step(w);
+            for (int w = 0; w < 3; ++w) {
+                step(w);
+                if (const char* dp = std::getenv("IE_INKLING2_BENCH_DUMP"); dp && w == 0) {   // the first step's logits [B][vocab]
+                    const std::string fn = std::string(dp) + ".B" + std::to_string(B) + ".f32";
+                    if (FILE* f = std::fopen(fn.c_str(), "wb")) { std::fwrite(lg.data(), 4, lg.size(), f); std::fclose(f); }
+                }
+            }
             ie::KernelProfiler prof;
             if (profile) { ie::g_profiler = &prof; prof.begin_step(); }
             const auto t1 = std::chrono::steady_clock::now();
