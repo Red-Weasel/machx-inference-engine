@@ -1004,6 +1004,11 @@ set_tests_properties(kda_recurrence_test PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(kda_recurrence_rows_test unit/kda_recurrence_rows_test.cpp)
 target_link_libraries(kda_recurrence_rows_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME kda_recurrence_rows_test COMMAND kda_recurrence_rows_test)
+add_executable(q4k_grouped_dual_fixed_test unit/q4k_grouped_dual_fixed_test.cpp)
+target_link_libraries(q4k_grouped_dual_fixed_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME q4k_grouped_dual_fixed_test COMMAND q4k_grouped_dual_fixed_test)
+add_executable(raon1_gateup_bench unit/raon1_gateup_bench.cpp)   # timing only (no add_test)
+target_link_libraries(raon1_gateup_bench PRIVATE ie_core ie_sycl_flags)
 
 # Shape-specialized indexer sort: exact causal/padding/tie behavior on both B70s.
 add_executable(indexer_topk_test unit/indexer_topk_test.cpp)

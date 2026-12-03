@@ -489,7 +489,8 @@ sycl::event gemv_q4_K_q8_grouped_dual(sycl::queue& q,
                          const int32_t* jobs,
                          sycl::half* g_out, sycl::half* u_out,
                          uint32_t K, uint32_t N, uint32_t P,
-                         const std::vector<sycl::event>& deps = {});
+                         const std::vector<sycl::event>& deps = {},
+                         int fixed = -1);   // K = 2560 compile-time form: -1 unless IE_RAON_GATEUP_FIXED=0, 0 off, 1 on
 
 // BATCHED-T W4A8 GEMV (spec-decode verify): reads each Q4_K weight column ONCE,
 // dots against T staged Q8_1 activation rows → y[T,N] (y[t*N+n]). x_q8 = T
