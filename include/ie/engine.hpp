@@ -700,6 +700,7 @@ private:
     // P4 B18: the 27B split at --parallel N > 1 -- the lanes module over Qwen35SplitModel's request lanes (engine.cpp,
     // Q27LanesModel); requests run through q35m_generate_lanes (the same front half)
     std::string    q27_lanes_init();
+    std::string    dense_lanes_init();   // the same for DenseModelTP (DenseLanesModel)
     // imgs (2026-10-21, the 27B's lanes only): the request's decoded images, encoded here against the prompt's pad runs
     // and staged on the request's lane (LanesRequest::vision); such a request stays out of the prompt cache.
     struct QvisPendingImage;
@@ -765,6 +766,8 @@ private:
     // --parallel 1 AND the lanes; P4 B25).
     std::unique_ptr<Q35mLanes> q27_;
     bool q27_share_ = false;
+    // A one-card dense model's request lanes (IE_DENSE_LANES=1); after tp_model_, the same ordering rule.
+    std::unique_ptr<Q35mLanes> dense_lanes_;
     // DeepSeek-V4-Flash. Owns the bound model (which points into gguf_'s mmap),
     // the per-card runtimes, their pinned host arena and their VRAM expert cache.
     // Declared HERE, after every fleet member and long after gguf_, so it
