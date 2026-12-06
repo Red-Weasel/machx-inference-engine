@@ -783,6 +783,49 @@ add_executable(tokenizer_qwen35_golden_test unit/tokenizer_qwen35_golden_test.cp
 target_link_libraries(tokenizer_qwen35_golden_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME tokenizer_qwen35_golden_test COMMAND tokenizer_qwen35_golden_test)
 set_tests_properties(tokenizer_qwen35_golden_test PROPERTIES SKIP_RETURN_CODE 77)
+# The "raon" pre-tokenizer and its NFC step (Raon-1 mini) against llama.cpp's ids (tests/data/raon_pretok_*); host-only, like
+# tekken_tokenizer_test. The NFC cases always run; the encoding needs the Raon-1 mini GGUF (IE_RAON_GGUF), else exit 77.
+add_executable(tokenizer_raon_golden_test
+  unit/tokenizer_raon_golden_test.cpp
+  ${CMAKE_SOURCE_DIR}/src/tokenizer/tokenizer.cpp
+  ${CMAKE_SOURCE_DIR}/src/loaders/gguf_reader.cpp
+  ${CMAKE_SOURCE_DIR}/src/core/dtype.cpp)
+target_link_libraries(tokenizer_raon_golden_test PRIVATE ie_sycl_flags)
+target_include_directories(tokenizer_raon_golden_test PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_SOURCE_DIR}/third_party)
+target_compile_options(tokenizer_raon_golden_test PRIVATE -UNDEBUG)
+add_test(NAME tokenizer_raon_golden_test COMMAND tokenizer_raon_golden_test)
+set_tests_properties(tokenizer_raon_golden_test PROPERTIES SKIP_RETURN_CODE 77)
+# Raon-1 mini settings and tensor check: a tiny file written by the test (valid + 14 broken copies), and the real GGUF when
+# IE_RAON_GGUF is set (else exit 77). Host-only, like tekken_tokenizer_test.
+add_executable(raon1_config_test
+  unit/raon1_config_test.cpp
+  ${CMAKE_SOURCE_DIR}/src/model/raon1_config.cpp
+  ${CMAKE_SOURCE_DIR}/src/loaders/gguf_reader.cpp
+  ${CMAKE_SOURCE_DIR}/src/loaders/gguf_writer.cpp
+  ${CMAKE_SOURCE_DIR}/src/core/dtype.cpp)
+target_link_libraries(raon1_config_test PRIVATE ie_sycl_flags)
+target_include_directories(raon1_config_test PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_SOURCE_DIR}/third_party)
+target_compile_options(raon1_config_test PRIVATE -UNDEBUG)
+add_test(NAME raon1_config_test COMMAND raon1_config_test)
+set_tests_properties(raon1_config_test PROPERTIES SKIP_RETURN_CODE 77)
+# Raon-1 mini's chat renderer against its own template (jinja2-rendered cases in tests/data/raon1_template_cases.json).
+add_executable(raon1_template_test unit/raon1_template_test.cpp)
+target_link_libraries(raon1_template_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME raon1_template_test COMMAND raon1_template_test)
+# Raon-1 mini's W8A8 / W5A8 grouped expert-down kernel against a host reference (any SYCL device; the CPU device with the
+# GPUs hidden and the portable dot build).
+add_executable(raon1_down_q8_test unit/raon1_down_q8_test.cpp)
+target_link_libraries(raon1_down_q8_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME raon1_down_q8_test COMMAND raon1_down_q8_test)
+set_tests_properties(raon1_down_q8_test PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(raon1_down_dpas_test unit/raon1_down_dpas_test.cpp)
+target_link_libraries(raon1_down_dpas_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME raon1_down_dpas_test COMMAND raon1_down_dpas_test)
+set_tests_properties(raon1_down_dpas_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(glm5_config_test unit/glm5_config_test.cpp)
 target_link_libraries(glm5_config_test PRIVATE ie_core ie_sycl_flags)
@@ -985,6 +1028,14 @@ add_executable(kda_recurrence_test unit/kda_recurrence_test.cpp)
 target_link_libraries(kda_recurrence_test PRIVATE ie_core ie_sycl_flags)
 add_test(NAME kda_recurrence_test COMMAND kda_recurrence_test)
 set_tests_properties(kda_recurrence_test PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(kda_recurrence_rows_test unit/kda_recurrence_rows_test.cpp)
+target_link_libraries(kda_recurrence_rows_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME kda_recurrence_rows_test COMMAND kda_recurrence_rows_test)
+add_executable(q4k_grouped_dual_fixed_test unit/q4k_grouped_dual_fixed_test.cpp)
+target_link_libraries(q4k_grouped_dual_fixed_test PRIVATE ie_core ie_sycl_flags)
+add_test(NAME q4k_grouped_dual_fixed_test COMMAND q4k_grouped_dual_fixed_test)
+add_executable(raon1_gateup_bench unit/raon1_gateup_bench.cpp)   # timing only (no add_test)
+target_link_libraries(raon1_gateup_bench PRIVATE ie_core ie_sycl_flags)
 
 # Shape-specialized indexer sort: exact causal/padding/tie behavior on both B70s.
 add_executable(indexer_topk_test unit/indexer_topk_test.cpp)

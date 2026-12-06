@@ -124,6 +124,9 @@ add_library(ie_core
   model/inkling2_vision.cpp
   model/inkling2_draft.cpp
   model/ling32.cpp
+  model/raon1_config.cpp
+  model/raon1_ref.cpp
+  model/raon1_gpu.cpp
   model/qwen4_vision.cpp
   model/qwen4_image.cpp
   model/ds4_vision.cpp
@@ -182,6 +185,7 @@ add_library(ie_core
   engine/inkling_engine.cpp
   engine/inkling2_engine.cpp
   engine/ling32_engine.cpp
+  engine/raon1_engine.cpp
   engine/glm5_server.cpp
   engine/lanes_serve.cpp
   server/openai_proto.cpp

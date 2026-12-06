@@ -26,6 +26,9 @@ inline ReasoningCapabilities reasoning_capabilities(ModelArch arch, std::string_
         return {true,{}, {},"on/off selects MiMo-V2.6's thinking prompt (off renders <think></think>)"};
     if (arch == ModelArch::kHy4Flash)
         return {true,{"high","max"},"high","on/off selects Hy4-flash's reasoning mode (off = no_think); the effort is the template's high or max"};
+    if (arch == ModelArch::kRaon1)
+        return {true,{"low","medium","high","xhigh","max"},"high",
+                "on/off selects the open or the empty <think>; the effort scales Raon's steering vectors (the GGUF's alphas: low 0.3, medium 0.1, high 0.05, xhigh 0.02, max 0)"};
     if (arch == ModelArch::kLing32)
         return {true,{}, {},"on/off selects Ling's system line (detailed thinking on / off) and the open or closed <think>"};
     if (arch == ModelArch::kLaguna)

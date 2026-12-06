@@ -424,6 +424,16 @@ add_executable(ling32_run ling32_run.cpp)
 target_link_libraries(ling32_run PRIVATE ie_core ie_sycl_flags)
 set_target_properties(ling32_run PROPERTIES OUTPUT_NAME "ie-ling32-run")
 
+# Raon-1 mini's host reference forward pass (no GPU): the numbers the GPU path and llama.cpp are compared with.
+add_executable(raon1_ref raon1_ref.cpp)
+target_link_libraries(raon1_ref PRIVATE ie_core ie_sycl_flags)
+set_target_properties(raon1_ref PROPERTIES OUTPUT_NAME "ie-raon1-ref")
+
+# Raon-1 mini on one device (v0): prompt + greedy decode, the per-layer dump ie-raon1-ref compares with.
+add_executable(raon1_run raon1_run.cpp)
+target_link_libraries(raon1_run PRIVATE ie_core ie_sycl_flags)
+set_target_properties(raon1_run PROPERTIES OUTPUT_NAME "ie-raon1-run")
+
 add_executable(q27_tail_compare q27_tail_compare.cpp)
 target_link_libraries(q27_tail_compare PRIVATE ie_core ie_sycl_flags)
 set_target_properties(q27_tail_compare PROPERTIES OUTPUT_NAME "ie-q27-tail-compare")

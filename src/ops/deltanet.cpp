@@ -1169,4 +1169,97 @@ sycl::event kda_recurrence(sycl::queue& q,
         state, out, B, T, n_heads, k_head_dim, v_head_dim, deps);
 }
 
+// kda_recurrence_rows: B rows of ONE token each, row b's state at state_tab[b] (a device array of B pointers, each to
+// [n_heads][128][128] f32) -- separate allocations, e.g. one per conversation. Each (row, head) work-group runs exactly what
+// kda_recurrence(q_in + b * n_heads * 128, ..., state_tab[b], out + b * n_heads * 128, 1, 1, n_heads, 128, 128) runs.
+template <bool LARGE_GRF>
+static sycl::event kda_recurrence_rows_launch(sycl::queue& q,
+                           const float* q_in, const float* k_in, const float* v_in,
+                           const float* g_in, const float* beta_in,
+                           float* const* state_tab,
+                           float* out,
+                           uint32_t B, uint32_t n_heads,
+                           const std::vector<sycl::event>& deps) {
+    constexpr int K_DIM_MAX = 128;
+    return ie::ps(q, "kda_recurrence rows", [&](sycl::handler& h) {
+        h.depends_on(deps);
+        sycl::local_accessor<float, 1> q_slm(K_DIM_MAX, h);
+        sycl::local_accessor<float, 1> k_slm(K_DIM_MAX, h);
+        sycl::local_accessor<float, 1> v_slm(K_DIM_MAX, h);
+        sycl::local_accessor<float, 1> a_slm(K_DIM_MAX, h);
+        sycl::local_accessor<float, 1> sc_slm(1, h);
+
+        const uint32_t WG_ITEMS = K_DIM_MAX;
+        auto body = [=](sycl::nd_item<2> it) {
+            const uint32_t bh = uint32_t(it.get_group(0));
+            const uint32_t b  = bh / n_heads;
+            const uint32_t hh = bh % n_heads;
+            const uint32_t vv = uint32_t(it.get_local_id(1));
+
+            float* state = state_tab[b];
+            float S_col[K_DIM_MAX];
+            const uint64_t state_base = uint64_t(hh) * K_DIM_MAX * K_DIM_MAX;
+            #pragma unroll
+            for (int kk = 0; kk < K_DIM_MAX; ++kk)
+                S_col[kk] = state[state_base + uint64_t(kk) * K_DIM_MAX + vv];
+
+            const uint64_t row = uint64_t(b) * n_heads + hh;
+            q_slm[vv] = q_in[row * K_DIM_MAX + vv];
+            k_slm[vv] = k_in[row * K_DIM_MAX + vv];
+            v_slm[vv] = v_in[row * K_DIM_MAX + vv];
+            a_slm[vv] = sycl::native::exp(g_in[row * K_DIM_MAX + vv]);
+            if (vv == 0) sc_slm[0] = beta_in[row];
+            sycl::group_barrier(it.get_group());
+
+            const float beta_t = sc_slm[0];
+            const float v_t    = v_slm[vv];
+            float kv_mem = 0.f;
+            #pragma unroll
+            for (int kk = 0; kk < K_DIM_MAX; ++kk) {
+                S_col[kk] *= a_slm[kk];
+                kv_mem += S_col[kk] * k_slm[kk];
+            }
+            const float delta = (v_t - kv_mem) * beta_t;
+            float out_v = 0.f;
+            #pragma unroll
+            for (int kk = 0; kk < K_DIM_MAX; ++kk) {
+                S_col[kk] += k_slm[kk] * delta;
+                out_v += S_col[kk] * q_slm[kk];
+            }
+            out[uint64_t(b) * n_heads * K_DIM_MAX + hh * K_DIM_MAX + vv] = out_v;
+
+            #pragma unroll
+            for (int kk = 0; kk < K_DIM_MAX; ++kk)
+                state[state_base + uint64_t(kk) * K_DIM_MAX + vv] = S_col[kk];
+        };
+        const sycl::nd_range<2> range({uint64_t(B) * n_heads, WG_ITEMS}, {1, WG_ITEMS});
+        if constexpr (LARGE_GRF)
+            h.parallel_for(range, KdaLargeGrfKernel{body});
+        else
+            h.parallel_for(range, body);
+    });
+}
+
+sycl::event kda_recurrence_rows(sycl::queue& q,
+                                const float* q_in, const float* k_in, const float* v_in,
+                                const float* g_in, const float* beta_in,
+                                float* const* state_tab,
+                                float* out,
+                                uint32_t B, uint32_t n_heads,
+                                const std::vector<sycl::event>& deps) {
+    if (B == 0 || n_heads == 0) return q.ext_oneapi_submit_barrier(deps);
+    struct Choice { sycl::device device; bool large_grf; };   // the same target rule as kda_recurrence
+    static thread_local std::optional<Choice> choice;
+    const auto device = q.get_device();
+    if (!choice || choice->device != device) {
+        const bool tuned = device.get_backend() == sycl::backend::ext_oneapi_level_zero &&
+            device.is_gpu() && device.get_info<sycl::info::device::vendor_id>() == 0x8086 &&
+            device.get_info<sycl::info::device::name>().find("B70") != std::string::npos;
+        choice.emplace(Choice{device, tuned});
+    }
+    if (choice->large_grf)
+        return kda_recurrence_rows_launch<true>(q, q_in, k_in, v_in, g_in, beta_in, state_tab, out, B, n_heads, deps);
+    return kda_recurrence_rows_launch<false>(q, q_in, k_in, v_in, g_in, beta_in, state_tab, out, B, n_heads, deps);
+}
+
 }  // namespace ie

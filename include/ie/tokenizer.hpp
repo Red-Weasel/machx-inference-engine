@@ -29,6 +29,10 @@
 
 namespace ie {
 
+// NFC as llama.cpp computes it (unicode_cpts_normalize_nfc; Unicode 16.0.0 tables): bytes that are not valid UTF-8 become
+// U+FFFD, one per byte. The "raon" pre-tokenizer runs it on each text piece before it splits.
+std::string unicode_nfc(std::string_view text);
+
 class Tokenizer {
 public:
     Tokenizer() = default;
@@ -173,6 +177,9 @@ private:
     // runs ( ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*), over real Unicode classes (pretokenize_qwen35_unicode). Before this the
     // GGUF path fell back to pretokenize_simple's byte split with a divergence warning.
     bool        qwen35_        = false;
+    // "raon" (Raon-1 mini; llama.cpp LLAMA_VOCAB_PRE_TYPE_RAON): each text piece is normalized to NFC (unicode_nfc), then
+    // split by pretokenize_raon (letter runs span single spaces, CJK runs apart, digits in threes from the right).
+    bool        raon_          = false;
 
     // Diagnostic for an unimplemented tokenizer.ggml.pre (see pre_warning()).
     std::string pre_warning_;
